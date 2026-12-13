@@ -12,6 +12,7 @@ categories = ["web-programming", "gui"]
 
 [dependencies]
 boa_engine = "0.22"
+boa_gc = "0.22"
 fontdb = "0.24"
 fontdue = "0.9"
 html5ever = "0.39"
