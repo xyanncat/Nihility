@@ -45,7 +45,6 @@ pub struct DecodedAudioTrack {
 
 #[derive(Debug, Clone)]
 pub struct DecodedMedia {
-    pub kind: MediaKind,
     pub duration_secs: f32,
     pub video_frames: Vec<DecodedVideoFrame>,
     pub audio: Option<DecodedAudioTrack>,
@@ -138,7 +137,6 @@ pub fn decode_media_bytes(
     bytes: &[u8],
     content_type: Option<&str>,
     url_hint: Option<&str>,
-    kind: MediaKind,
 ) -> Result<DecodedMedia, String> {
     if bytes.is_empty() {
         return Err("Empty media payload".to_string());
@@ -163,7 +161,7 @@ pub fn decode_media_bytes(
         || ct_lower.contains("matroska")
         || matches!(ext_hint.as_deref(), Some("webm" | "mkv"))
     {
-        if let Ok(decoded) = decode_mkv_webm(bytes, url_hint, kind) {
+        if let Ok(decoded) = decode_mkv_webm(bytes, url_hint) {
             return Ok(decoded);
         }
     }
@@ -172,7 +170,6 @@ pub fn decode_media_bytes(
     let duration_secs = audio.duration_secs;
     let label = format!("Audio {}Hz {}ch", audio.sample_rate, audio.channels);
     Ok(DecodedMedia {
-        kind,
         duration_secs,
         video_frames: Vec::new(),
         audio: Some(audio),
@@ -265,7 +262,6 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
 
     let duration_secs = (last_pts + 1.0 / 30.0).max(0.1);
     Ok(DecodedMedia {
-        kind: MediaKind::Video,
         duration_secs,
         video_frames: frames,
         audio: None,
@@ -273,11 +269,7 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
     })
 }
 
-fn decode_mkv_webm(
-    bytes: &[u8],
-    url_hint: Option<&str>,
-    kind: MediaKind,
-) -> Result<DecodedMedia, String> {
+fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia, String> {
     let mut mkv = MatroskaFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Invalid WebM/MKV container: {e}"))?;
     let ts_scale_ns = mkv.info().timestamp_scale().get() as f64;
@@ -350,7 +342,6 @@ fn decode_mkv_webm(
     };
 
     Ok(DecodedMedia {
-        kind,
         duration_secs,
         video_frames,
         audio,
@@ -479,8 +470,7 @@ fn av1_frame_to_sprite(frame: &Av1Frame) -> Result<RgbaSprite, String> {
                 let cy = py >> sub_y;
                 let u_row = u_p.as_ref().map(|p| p.row(cy.min(p.height().saturating_sub(1))));
                 let v_row = v_p.as_ref().map(|p| p.row(cy.min(p.height().saturating_sub(1))));
-                for px in 0..w_usize {
-                    let y = y_row[px];
+                for (px, &y) in y_row.iter().enumerate().take(w_usize) {
                     let cx = px >> sub_x;
                     let u = u_row.and_then(|r| r.get(cx).copied()).unwrap_or(128);
                     let v = v_row.and_then(|r| r.get(cx).copied()).unwrap_or(128);
@@ -877,7 +867,7 @@ mod tests {
     fn decodes_pcm_wav_and_scrubs_player_safely() {
         let wav = build_wav_pcm16(22_050, 1, 2205);
         let decoded =
-            decode_media_bytes(&wav, Some("audio/wav"), Some("https://example.com/tone.wav"), MediaKind::Audio)
+            decode_media_bytes(&wav, Some("audio/wav"), Some("https://example.com/tone.wav"))
                 .expect("valid wav should decode cleanly");
         let audio = decoded.audio.as_ref().expect("audio track expected");
         assert_eq!(audio.sample_rate, 22_050);
@@ -909,12 +899,11 @@ mod tests {
 
     #[test]
     fn rejects_malformed_containers_and_oversized_ivf_without_panic() {
-        assert!(decode_media_bytes(b"", None, None, MediaKind::Video).is_err());
+        assert!(decode_media_bytes(b"", None, None).is_err());
         assert!(decode_media_bytes(
             b"\x1A\x45\xDF\xA3not_valid_ebml",
             Some("video/webm"),
             Some("https://example.com/bad.webm"),
-            MediaKind::Video
         )
         .is_err());
 
@@ -923,7 +912,7 @@ mod tests {
         bad_ivf[8..12].copy_from_slice(b"AV01");
         bad_ivf[12..14].copy_from_slice(&9999u16.to_le_bytes());
         bad_ivf[14..16].copy_from_slice(&9999u16.to_le_bytes());
-        assert!(decode_media_bytes(&bad_ivf, None, Some("bad.ivf"), MediaKind::Video).is_err());
+        assert!(decode_media_bytes(&bad_ivf, None, Some("bad.ivf")).is_err());
     }
 
     #[test]

@@ -1506,7 +1506,6 @@ pub fn load_page_with_options(
                             &bin.bytes,
                             bin.content_type.as_deref(),
                             Some(&key),
-                            spec.kind,
                         ) {
                             Ok(decoded) => {
                                 network_log.push(NetworkEntry {
