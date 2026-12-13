@@ -53,7 +53,6 @@ pub struct ImageFragment {
 
 #[derive(Debug, Clone)]
 pub struct ControlFragment {
-    pub node_id: NodeId,
     pub rect: Rect,
     pub kind: FormControlKind,
     pub display_text: String,
@@ -1154,7 +1153,6 @@ fn run_inline_pass(
                         kind,
                     });
                     out.controls.push(ControlFragment {
-                        node_id,
                         rect,
                         kind,
                         display_text,

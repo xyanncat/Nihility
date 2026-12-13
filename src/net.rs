@@ -112,6 +112,7 @@ pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Strin
 }
 
 /// Fetch a top-level document while enforcing `ShieldPolicy` on initial URL and every redirect hop.
+#[cfg(test)]
 pub fn fetch_document_checked(
     url: &Url,
     policy: &ShieldPolicy,
@@ -395,7 +396,7 @@ fn fetch_http_bytes_checked(
                     )),
                 )));
             }
-            if matches!(status, 301 | 302 | 303) {
+            if matches!(status, 301..=303) {
                 post_body = None;
             }
             current_url = next_url;
