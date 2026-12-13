@@ -1070,7 +1070,6 @@ fn run_headless_check(target: &str) -> Result<(), String> {
             final_url,
             mut title,
             mut doc,
-            styles: _,
             external_css,
             scripts,
             status,

@@ -884,10 +884,10 @@ fn resolve_vars_opt(
         };
         let replacement = match resolved_var {
             Some(v) => v,
-            None => match fallback {
-                Some(fb) => resolve_vars_opt(fb.trim(), vars, depth + 1, visiting)?,
-                None => return None,
-            },
+            None => {
+                let fb = fallback?;
+                resolve_vars_opt(fb.trim(), vars, depth + 1, visiting)?
+            }
         };
         out.push_str(&replacement);
         pos = cursor + 1;

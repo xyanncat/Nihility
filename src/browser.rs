@@ -55,7 +55,6 @@ pub enum FetchOutcome {
         final_url: Url,
         title: String,
         doc: Document,
-        styles: StyleTree,
         external_css: Vec<String>,
         scripts: Vec<String>,
         status: u16,
@@ -823,12 +822,10 @@ impl BrowserState {
         };
         let doc = parse_html(&html);
         let title = doc.title().unwrap_or_else(|| url.as_str().to_string());
-        let styles = compute_styles(&doc, &[]);
         Some(FetchOutcome::Loaded {
             final_url: url.clone(),
             title,
             doc,
-            styles,
             status: 200,
             images: HashMap::new(),
             animated_images: HashMap::new(),
@@ -1402,7 +1399,6 @@ impl BrowserState {
                 final_url,
                 title,
                 doc,
-                styles: _,
                 external_css,
                 scripts,
                 status,
@@ -1912,13 +1908,10 @@ pub fn load_page_with_options(
                 ),
             });
 
-            let styles = compute_styles(&doc, &css_blocks);
-
             Ok(FetchOutcome::Loaded {
                 final_url: resp.final_url,
                 title,
                 doc,
-                styles,
                 external_css: css_blocks,
                 scripts,
                 status: resp.status,

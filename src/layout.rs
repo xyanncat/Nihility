@@ -198,6 +198,7 @@ impl LayoutOutput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn hit_test_media(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, MediaHitAction)> {
         self.hit_test_media_viewport(doc_x, doc_y, 0.0)
     }
@@ -237,6 +238,7 @@ impl LayoutOutput {
         Some((nid, action))
     }
 
+    #[allow(dead_code)]
     pub fn hit_test_control(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, FormControlKind)> {
         self.hit_test_control_viewport(doc_x, doc_y, 0.0)
     }
@@ -289,6 +291,7 @@ impl LayoutOutput {
         None
     }
 
+    #[allow(dead_code)]
     pub fn hit_test(&self, doc_x: f32, doc_y: f32) -> Option<&str> {
         self.hit_test_viewport(doc_x, doc_y, 0.0)
     }
@@ -1653,7 +1656,7 @@ fn emit_iframe_sublayout(
     for mut b in child_out.boxes {
         b.rect.x += inner.x;
         b.rect.y += inner.y;
-        b.z_index = meta.z_index + b.z_index;
+        b.z_index += meta.z_index;
         b.fixed = meta.fixed;
         b.layer_tier = frame_tier.saturating_add(b.layer_tier).min(200);
         b.clip = merge_clip(
@@ -1670,7 +1673,7 @@ fn emit_iframe_sublayout(
     for mut img in child_out.images {
         img.rect.x += inner.x;
         img.rect.y += inner.y;
-        img.z_index = meta.z_index + img.z_index;
+        img.z_index += meta.z_index;
         img.fixed = meta.fixed;
         img.layer_tier = frame_tier.saturating_add(img.layer_tier).min(200);
         img.clip = merge_clip(
@@ -1687,7 +1690,7 @@ fn emit_iframe_sublayout(
     for mut ctrl in child_out.controls {
         ctrl.rect.x += inner.x;
         ctrl.rect.y += inner.y;
-        ctrl.z_index = meta.z_index + ctrl.z_index;
+        ctrl.z_index += meta.z_index;
         ctrl.fixed = meta.fixed;
         ctrl.layer_tier = frame_tier.saturating_add(ctrl.layer_tier).min(200);
         ctrl.clip = merge_clip(ctrl.clip, inner);
@@ -1696,7 +1699,7 @@ fn emit_iframe_sublayout(
     for mut m in child_out.media_boxes {
         m.rect.x += inner.x;
         m.rect.y += inner.y;
-        m.z_index = meta.z_index + m.z_index;
+        m.z_index += meta.z_index;
         m.fixed = meta.fixed;
         m.layer_tier = frame_tier.saturating_add(m.layer_tier).min(200);
         m.clip = merge_clip(m.clip, inner);
@@ -1705,7 +1708,7 @@ fn emit_iframe_sublayout(
     for mut txt in child_out.texts {
         txt.x += inner.x;
         txt.y += inner.y;
-        txt.z_index = meta.z_index + txt.z_index;
+        txt.z_index += meta.z_index;
         txt.fixed = meta.fixed;
         txt.layer_tier = frame_tier.saturating_add(txt.layer_tier).min(200);
         txt.clip = merge_clip(
@@ -1732,7 +1735,7 @@ fn emit_iframe_sublayout(
         link.href = resolved_href.to_string();
         link.rect.x += inner.x;
         link.rect.y += inner.y;
-        link.z_index = meta.z_index + link.z_index;
+        link.z_index += meta.z_index;
         link.fixed = meta.fixed;
         let clipped = intersect_rect(link.rect, inner);
         if clipped.width > 0.0 && clipped.height > 0.0 {
