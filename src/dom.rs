@@ -110,6 +110,111 @@ impl Document {
         out
     }
 
+    /// Discover `<img src="...">` URLs resolved against `base_url` (deduplicated and capped).
+    pub fn image_urls(&self, base_url: &Url) -> Vec<Url> {
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            if out.len() >= 48 {
+                break;
+            }
+            if let NodeData::Element(el) = &node.data {
+                if el.tag.eq_ignore_ascii_case("img") {
+                    if let Some(src) = el.attr("src") {
+                        let trimmed = src.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(resolved) = base_url.join(trimmed) {
+                                if !out.iter().any(|u| u == &resolved) {
+                                    out.push(resolved);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Serialize an element subtree (such as inline `<svg>`) into bounded XML.
+    pub fn serialize_svg_xml(&self, node_id: NodeId) -> Option<String> {
+        let mut buf = String::new();
+        self.write_svg_node(node_id, 0, &mut buf, 256 * 1024);
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf)
+        }
+    }
+
+    fn write_svg_node(&self, node_id: NodeId, depth: usize, out: &mut String, max_bytes: usize) {
+        if depth > MAX_DOM_DEPTH || out.len() >= max_bytes {
+            return;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        match &node.data {
+            NodeData::Element(el) => {
+                if el.tag.eq_ignore_ascii_case("script") {
+                    return;
+                }
+                out.push('<');
+                out.push_str(&el.tag);
+                if el.tag.eq_ignore_ascii_case("svg")
+                    && !el.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("xmlns"))
+                {
+                    out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+                }
+                for (k, v) in &el.attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    push_escaped_xml(out, v);
+                    out.push('"');
+                }
+                if node.children.is_empty() {
+                    out.push_str("/>");
+                    return;
+                }
+                out.push('>');
+                for &child_id in &node.children {
+                    self.write_svg_node(child_id, depth + 1, out, max_bytes);
+                }
+                out.push_str("</");
+                out.push_str(&el.tag);
+                out.push('>');
+            }
+            NodeData::Text(t) => {
+                push_escaped_xml(out, t);
+            }
+            NodeData::Document | NodeData::Comment => {}
+        }
+    }
+
+    /// Collect readable inline text inside `node_id` up to `max_chars` (for DevTools inspector).
+    pub fn node_text_preview(&self, node_id: NodeId, max_chars: usize) -> String {
+        let mut out = String::new();
+        for &child in &self.nodes[node_id].children {
+            if let NodeData::Text(t) = &self.nodes[child].data {
+                let collapsed: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&collapsed);
+                    if out.chars().count() >= max_chars {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut truncated: String = out.chars().take(max_chars).collect();
+        if out.chars().count() > max_chars {
+            truncated.push_str("...");
+        }
+        truncated
+    }
+
     fn collect_text(&self, ids: &[NodeId], depth: usize) -> String {
         if depth > MAX_DOM_DEPTH {
             return String::new();
@@ -218,19 +323,28 @@ impl TreeSink for DomSink {
         attrs: Vec<Attribute>,
         flags: ElementFlags,
     ) -> Self::Handle {
-        let tag = name.local.to_ascii_lowercase().to_string();
+        let is_svg = name.ns == html5ever::ns!(svg);
+        let tag = if is_svg {
+            name.local.to_string()
+        } else {
+            name.local.to_ascii_lowercase().to_string()
+        };
         let mut attr_pairs = Vec::with_capacity(attrs.len());
         let mut id = None;
         let mut classes = Vec::new();
         for attr in attrs {
-            let k = attr.name.local.to_ascii_lowercase().to_string();
+            let k = if is_svg {
+                attr.name.local.to_string()
+            } else {
+                attr.name.local.to_ascii_lowercase().to_string()
+            };
             let v = attr.value.to_string();
-            if k == "id" && id.is_none() {
+            if k.eq_ignore_ascii_case("id") && id.is_none() {
                 let trimmed = v.trim();
                 if !trimmed.is_empty() {
                     id = Some(trimmed.to_string());
                 }
-            } else if k == "class" {
+            } else if k.eq_ignore_ascii_case("class") {
                 for cls in v.split_whitespace() {
                     classes.push(cls.to_string());
                 }
@@ -381,16 +495,25 @@ impl TreeSink for DomSink {
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
         let mut doc = self.doc.borrow_mut();
         if let NodeData::Element(el) = &mut doc.nodes[*target].data {
+            let is_svg = el.qual_name.ns == html5ever::ns!(svg);
             for attr in attrs {
-                let k = attr.name.local.to_ascii_lowercase().to_string();
-                if !el.attrs.iter().any(|(existing, _)| *existing == k) {
+                let k = if is_svg {
+                    attr.name.local.to_string()
+                } else {
+                    attr.name.local.to_ascii_lowercase().to_string()
+                };
+                if !el
+                    .attrs
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(&k))
+                {
                     let v = attr.value.to_string();
-                    if k == "id" && el.id.is_none() {
+                    if k.eq_ignore_ascii_case("id") && el.id.is_none() {
                         let trimmed = v.trim();
                         if !trimmed.is_empty() {
                             el.id = Some(trimmed.to_string());
                         }
-                    } else if k == "class" {
+                    } else if k.eq_ignore_ascii_case("class") {
                         for cls in v.split_whitespace() {
                             el.classes.push(cls.to_string());
                         }
@@ -412,6 +535,18 @@ impl TreeSink for DomSink {
         for child_id in children {
             doc.nodes[child_id].parent = Some(*new_parent);
             doc.nodes[*new_parent].children.push(child_id);
+        }
+    }
+}
+
+fn push_escaped_xml(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
         }
     }
 }

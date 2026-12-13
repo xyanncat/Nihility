@@ -1,12 +1,11 @@
 [package]
 name = "nihility"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
 license = "MIT"
 repository = "https://github.com/xyanncat/Nihility"
-homepage = "https://github.com/xyanncat/Nihility"
 readme = "README.md"
 keywords = ["browser", "privacy", "engine", "html", "css"]
 categories = ["web-programming", "gui"]
@@ -15,7 +14,8 @@ categories = ["web-programming", "gui"]
 fontdb = "0.24"
 fontdue = "0.9"
 html5ever = "0.39"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+resvg = "0.47"
 serde_json = "1"
 softbuffer = "0.4"
 url = "2"

@@ -1,5 +1,10 @@
-use crate::dom::{Document, NodeData, NodeId, MAX_DOM_DEPTH};
+use crate::dom::{Document, ElementData, NodeData, NodeId, MAX_DOM_DEPTH};
+use crate::image_cache::decode_svg_bytes;
+use crate::paint::RgbaSprite;
 use crate::style::{Color, ComputedStyle, Display, Edges, FontFamilyKind, Length, StyleTree, TextAlign};
+use std::collections::HashMap;
+use std::sync::Arc;
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -37,6 +42,12 @@ pub struct TextFragment {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImageFragment {
+    pub rect: Rect,
+    pub sprite: Arc<RgbaSprite>,
+}
+
+#[derive(Debug, Clone)]
 pub struct LinkHitbox {
     pub rect: Rect,
     pub href: String,
@@ -45,6 +56,7 @@ pub struct LinkHitbox {
 #[derive(Debug, Clone)]
 pub struct LayoutOutput {
     pub boxes: Vec<BoxFragment>,
+    pub images: Vec<ImageFragment>,
     pub texts: Vec<TextFragment>,
     pub links: Vec<LinkHitbox>,
     pub content_height: f32,
@@ -55,6 +67,7 @@ impl LayoutOutput {
     pub fn empty() -> Self {
         Self {
             boxes: Vec::new(),
+            images: Vec::new(),
             texts: Vec::new(),
             links: Vec::new(),
             content_height: 0.0,
@@ -91,6 +104,13 @@ enum InlineAtom {
         style: ComputedStyle,
         href: Option<String>,
     },
+    Image {
+        sprite: Arc<RgbaSprite>,
+        width: f32,
+        height: f32,
+        style: ComputedStyle,
+        href: Option<String>,
+    },
     LineBreak,
 }
 
@@ -113,10 +133,24 @@ pub fn layout_document(
     viewport_width: f32,
     measurer: &dyn TextMeasurer,
 ) -> LayoutOutput {
+    let empty_images = HashMap::new();
+    layout_document_with_images(doc, styles, viewport_width, measurer, None, &empty_images)
+}
+
+/// Layout `doc` while resolving `<img src>` and inline `<svg>` against cached RGBA sprites.
+pub fn layout_document_with_images(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
-    let root_node = build_block_node(doc, doc.root(), styles, None, 0);
+    let root_node = build_block_node(doc, doc.root(), styles, None, base_url, images, 0);
     let mut out = LayoutOutput {
         boxes: Vec::new(),
+        images: Vec::new(),
         texts: Vec::new(),
         links: Vec::new(),
         content_height: 0.0,
@@ -161,6 +195,8 @@ fn build_block_node(
     node_id: NodeId,
     styles: &StyleTree,
     inherited_href: Option<&str>,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
     depth: usize,
 ) -> LayoutNode {
     if depth > MAX_DOM_DEPTH {
@@ -191,6 +227,8 @@ fn build_block_node(
             node_id,
             styles,
             next_href,
+            base_url,
+            images,
             &mut children,
             &mut inline_buf,
             depth + 1,
@@ -201,6 +239,8 @@ fn build_block_node(
             node_id,
             styles,
             inherited_href,
+            base_url,
+            images,
             &mut children,
             &mut inline_buf,
             depth + 1,
@@ -215,11 +255,14 @@ fn build_block_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_children(
     doc: &Document,
     parent_id: NodeId,
     styles: &StyleTree,
     href: Option<&str>,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
     block_children: &mut Vec<LayoutNode>,
     inline_buf: &mut Vec<InlineAtom>,
     depth: usize,
@@ -250,6 +293,27 @@ fn collect_children(
                 } else {
                     href
                 };
+
+                if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
+                    if let Some(atom) =
+                        build_media_atom(doc, child_id, el, child_style, child_href, base_url, images)
+                    {
+                        if matches!(child_style.display, Display::Block | Display::ListItem) {
+                            flush_inline_buf(block_children, inline_buf);
+                            block_children.push(LayoutNode {
+                                kind: BoxKind::Block(child_id),
+                                children: vec![LayoutNode {
+                                    kind: BoxKind::InlineRun(vec![atom]),
+                                    children: Vec::new(),
+                                }],
+                            });
+                        } else {
+                            inline_buf.push(atom);
+                        }
+                    }
+                    continue;
+                }
+
                 match child_style.display {
                     Display::Block | Display::ListItem => {
                         flush_inline_buf(block_children, inline_buf);
@@ -258,6 +322,8 @@ fn collect_children(
                             child_id,
                             styles,
                             child_href,
+                            base_url,
+                            images,
                             depth + 1,
                         ));
                     }
@@ -267,6 +333,8 @@ fn collect_children(
                             child_id,
                             styles,
                             child_href,
+                            base_url,
+                            images,
                             block_children,
                             inline_buf,
                             depth + 1,
@@ -280,13 +348,123 @@ fn collect_children(
     }
 }
 
+fn build_media_atom(
+    doc: &Document,
+    node_id: NodeId,
+    el: &ElementData,
+    style: &ComputedStyle,
+    href: Option<&str>,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+) -> Option<InlineAtom> {
+    if el.tag.eq_ignore_ascii_case("svg") {
+        let key = format!("svg:{node_id}");
+        let sprite = if let Some(cached) = images.get(&key) {
+            cached.clone()
+        } else {
+            let xml = doc.serialize_svg_xml(node_id)?;
+            Arc::new(decode_svg_bytes(xml.as_bytes()).ok()?)
+        };
+        let (w, h) = resolve_media_box(el, style, sprite.width as f32, sprite.height as f32);
+        return Some(InlineAtom::Image {
+            sprite,
+            width: w,
+            height: h,
+            style: style.clone(),
+            href: href.map(str::to_string),
+        });
+    }
+
+    let src = el.attr("src").map(str::trim).unwrap_or("");
+    let sprite = resolve_image_sprite(src, base_url, images);
+    if let Some(sprite) = sprite {
+        let (w, h) = resolve_media_box(el, style, sprite.width as f32, sprite.height as f32);
+        return Some(InlineAtom::Image {
+            sprite,
+            width: w,
+            height: h,
+            style: style.clone(),
+            href: href.map(str::to_string),
+        });
+    }
+
+    let alt = el.attr("alt").map(str::trim).unwrap_or("");
+    if !alt.is_empty() {
+        return Some(InlineAtom::Word {
+            text: format!("[{alt}]"),
+            leading_space: true,
+            style: style.clone(),
+            href: href.map(str::to_string),
+        });
+    }
+    None
+}
+
+fn resolve_image_sprite(
+    src: &str,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+) -> Option<Arc<RgbaSprite>> {
+    if src.is_empty() {
+        return None;
+    }
+    if let Some(s) = images.get(src) {
+        return Some(s.clone());
+    }
+    if let Some(base) = base_url {
+        if let Ok(resolved) = base.join(src) {
+            if let Some(s) = images.get(resolved.as_str()) {
+                return Some(s.clone());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_media_box(
+    el: &ElementData,
+    style: &ComputedStyle,
+    intrinsic_w: f32,
+    intrinsic_h: f32,
+) -> (f32, f32) {
+    let iw = intrinsic_w.max(1.0);
+    let ih = intrinsic_h.max(1.0);
+    let attr_w = parse_dim_attr(el.attr("width")).or(match style.width {
+        Length::Px(px) if px > 0.0 => Some(px),
+        _ => None,
+    });
+    let attr_h = parse_dim_attr(el.attr("height"));
+    match (attr_w, attr_h) {
+        (Some(w), Some(h)) => (w.clamp(1.0, 4096.0), h.clamp(1.0, 4096.0)),
+        (Some(w), None) => {
+            let clamped_w = w.clamp(1.0, 4096.0);
+            (clamped_w, ((ih / iw) * clamped_w).clamp(1.0, 4096.0))
+        }
+        (None, Some(h)) => {
+            let clamped_h = h.clamp(1.0, 4096.0);
+            (((iw / ih) * clamped_h).clamp(1.0, 4096.0), clamped_h)
+        }
+        (None, None) => (iw, ih),
+    }
+}
+
+fn parse_dim_attr(raw: Option<&str>) -> Option<f32> {
+    let s = raw?.trim().trim_end_matches("px").trim();
+    let v: f32 = s.parse().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn flush_inline_buf(block_children: &mut Vec<LayoutNode>, inline_buf: &mut Vec<InlineAtom>) {
     if inline_buf.is_empty() {
         return;
     }
     let has_content = inline_buf.iter().any(|atom| match atom {
         InlineAtom::Word { text, .. } => !text.is_empty(),
-        InlineAtom::LineBreak => true,
+        InlineAtom::Image { .. } | InlineAtom::LineBreak => true,
     });
     if has_content {
         block_children.push(LayoutNode {
@@ -463,12 +641,22 @@ fn layout_block_node(
     }
 }
 
+enum PendingKind {
+    Word {
+        text: String,
+        style: ComputedStyle,
+    },
+    Image {
+        sprite: Arc<RgbaSprite>,
+        draw_h: f32,
+    },
+}
+
 struct PendingLineAtom {
     x_rel: f32,
     width: f32,
     height: f32,
-    text: String,
-    style: ComputedStyle,
+    kind: PendingKind,
     href: Option<String>,
 }
 
@@ -502,7 +690,6 @@ fn layout_inline_run(
         };
         for item in line_items.drain(..) {
             let x = origin_x + align_offset + item.x_rel;
-            let text_y = y_pos + ((line_h - item.height) * 0.5).max(0.0);
             if let Some(href) = item.href {
                 out.links.push(LinkHitbox {
                     rect: Rect {
@@ -514,17 +701,34 @@ fn layout_inline_run(
                     href,
                 });
             }
-            out.texts.push(TextFragment {
-                x,
-                y: text_y,
-                width: item.width,
-                text: item.text,
-                color: item.style.color,
-                font_size: item.style.font_size,
-                bold: item.style.bold,
-                underline: item.style.underline,
-                mono: item.style.font_family == FontFamilyKind::Monospace,
-            });
+            match item.kind {
+                PendingKind::Word { text, style } => {
+                    let text_y = y_pos + ((line_h - item.height) * 0.5).max(0.0);
+                    out.texts.push(TextFragment {
+                        x,
+                        y: text_y,
+                        width: item.width,
+                        text,
+                        color: style.color,
+                        font_size: style.font_size,
+                        bold: style.bold,
+                        underline: style.underline,
+                        mono: style.font_family == FontFamilyKind::Monospace,
+                    });
+                }
+                PendingKind::Image { sprite, draw_h } => {
+                    let img_y = y_pos + (line_h - draw_h).max(0.0);
+                    out.images.push(ImageFragment {
+                        rect: Rect {
+                            x,
+                            y: img_y,
+                            width: item.width,
+                            height: draw_h,
+                        },
+                        sprite,
+                    });
+                }
+            }
         }
     };
 
@@ -536,6 +740,42 @@ fn layout_inline_run(
                 y += lh;
                 line_x = 0.0;
                 line_h = 0.0;
+            }
+            InlineAtom::Image {
+                sprite,
+                width,
+                height,
+                style,
+                href,
+            } => {
+                let mut draw_w = *width;
+                let mut draw_h = *height;
+                if draw_w > max_width && draw_w > 0.0 {
+                    let scale = (max_width / draw_w).max(0.05);
+                    draw_w *= scale;
+                    draw_h *= scale;
+                }
+                if !line_items.is_empty() && line_x + draw_w > max_width {
+                    commit_line(&mut line_items, line_x, line_h, line_align, y, out);
+                    y += line_h;
+                    line_x = 0.0;
+                    line_h = 0.0;
+                } else if !line_items.is_empty() {
+                    line_x += 4.0;
+                }
+                line_align = style.text_align;
+                line_h = line_h.max(draw_h + 4.0);
+                line_items.push(PendingLineAtom {
+                    x_rel: line_x,
+                    width: draw_w,
+                    height: draw_h,
+                    kind: PendingKind::Image {
+                        sprite: sprite.clone(),
+                        draw_h,
+                    },
+                    href: href.clone(),
+                });
+                line_x += draw_w;
             }
             InlineAtom::Word {
                 text,
@@ -567,8 +807,10 @@ fn layout_inline_run(
                     x_rel: line_x,
                     width: word_w,
                     height: style.font_size,
-                    text: text.clone(),
-                    style: style.clone(),
+                    kind: PendingKind::Word {
+                        text: text.clone(),
+                        style: style.clone(),
+                    },
                     href: href.clone(),
                 });
                 line_x += word_w;
@@ -647,5 +889,37 @@ mod tests {
         let styles = compute_styles(&doc, &[]);
         let layout = layout_document(&doc, &styles, 800.0, &FixedMeasurer);
         assert!(layout.content_height.is_finite());
+    }
+
+    #[test]
+    fn lays_out_inline_svg_and_cached_img_with_alt_fallback() {
+        let html = r#"
+            <html><body>
+                <a href="https://example.com/icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" fill="#7c5cff"/></svg>
+                </a>
+                <img src="https://example.com/pic.png" width="80">
+                <img src="https://doubleclick.net/pixel.gif" alt="ad blocked">
+            </body></html>
+        "#;
+        let doc = parse_html(html);
+        let styles = compute_styles(&doc, &[]);
+        let base = Url::parse("https://example.com/").unwrap();
+        let mut images = HashMap::new();
+        images.insert(
+            "https://example.com/pic.png".to_string(),
+            Arc::new(RgbaSprite {
+                width: 40,
+                height: 20,
+                rgba: vec![255u8; 40 * 20 * 4],
+            }),
+        );
+        let layout = layout_document_with_images(&doc, &styles, 600.0, &FixedMeasurer, Some(&base), &images);
+        assert_eq!(layout.images.len(), 2);
+        assert!((layout.images[0].rect.width - 24.0).abs() < 0.5);
+        assert!((layout.images[1].rect.width - 80.0).abs() < 0.5);
+        assert!((layout.images[1].rect.height - 40.0).abs() < 0.5);
+        assert!(layout.hit_test(layout.images[0].rect.x + 2.0, layout.images[0].rect.y + 2.0) == Some("https://example.com/icon"));
+        assert!(layout.texts.iter().any(|t| t.text.contains("ad blocked")));
     }
 }

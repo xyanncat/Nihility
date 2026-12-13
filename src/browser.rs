@@ -1,13 +1,18 @@
+use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
 use crate::dom::{parse_html, Document};
+use crate::image_cache::{decode_image_bytes, ImageCache, MAX_IMAGE_BYTES};
 use crate::importer::{
     import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file,
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
-use crate::layout::{layout_document, LayoutOutput};
-use crate::net::{fetch_document_checked, fetch_stylesheets_checked, normalize_url};
-use crate::paint::FontEngine;
+use crate::layout::{layout_document_with_images, LayoutOutput};
+use crate::net::{
+    fetch_binary_subresource, fetch_document_checked, fetch_stylesheets_checked, normalize_url,
+};
+use crate::paint::{FontEngine, RgbaSprite};
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
 use crate::style::{compute_styles, StyleTree};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,10 +20,12 @@ use url::Url;
 use winit::event_loop::EventLoopProxy;
 
 const MAX_CONCURRENT_FETCHES: usize = 4;
+pub const MAX_TABS: usize = 16;
 
 #[derive(Debug)]
 pub enum AppEvent {
     FetchComplete {
+        tab_id: u64,
         request_id: u64,
         push_history: bool,
         history_target_index: Option<usize>,
@@ -34,7 +41,10 @@ pub enum FetchOutcome {
         doc: Document,
         styles: StyleTree,
         status: u16,
+        images: HashMap<String, Arc<RgbaSprite>>,
         blocked_subresources: Vec<(Url, BlockReason)>,
+        network_log: Vec<NetworkEntry>,
+        console_logs: Vec<ConsoleEntry>,
     },
     Blocked {
         url: Url,
@@ -50,7 +60,8 @@ impl std::fmt::Debug for StyleTree {
     }
 }
 
-pub struct BrowserState {
+pub struct TabState {
+    pub id: u64,
     pub history: Vec<Url>,
     pub history_index: Option<usize>,
     pub current_url: Url,
@@ -59,24 +70,21 @@ pub struct BrowserState {
     pub doc: Document,
     pub styles: StyleTree,
     pub layout: LayoutOutput,
+    pub page_images: HashMap<String, Arc<RgbaSprite>>,
     pub scroll_y: f32,
     pub loading: bool,
     pub hovered_link: Option<String>,
-    pub shield: ShieldState,
-    pub bookmarks: Vec<Bookmark>,
-    pub vault: Vec<VaultEntry>,
-    pub vault_reveal_passwords: bool,
-    pub import_notes: Vec<String>,
-    next_request_id: u64,
+    pub network_log: Vec<NetworkEntry>,
+    pub console_logs: Vec<ConsoleEntry>,
     active_request_id: u64,
-    in_flight_fetches: Arc<AtomicUsize>,
 }
 
-impl BrowserState {
-    pub fn new(initial_url: Url) -> Self {
+impl TabState {
+    fn new(id: u64, initial_url: Url) -> Self {
         let empty_doc = parse_html("");
         let empty_styles = compute_styles(&empty_doc, &[]);
         Self {
+            id,
             history: Vec::new(),
             history_index: None,
             current_url: initial_url,
@@ -85,17 +93,13 @@ impl BrowserState {
             doc: empty_doc,
             styles: empty_styles,
             layout: LayoutOutput::empty(),
+            page_images: HashMap::new(),
             scroll_y: 0.0,
             loading: false,
             hovered_link: None,
-            shield: ShieldState::new(),
-            bookmarks: Vec::new(),
-            vault: Vec::new(),
-            vault_reveal_passwords: false,
-            import_notes: Vec::new(),
-            next_request_id: 1,
+            network_log: Vec::new(),
+            console_logs: Vec::new(),
             active_request_id: 0,
-            in_flight_fetches: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -108,6 +112,158 @@ impl BrowserState {
             Some(i) => i + 1 < self.history.len(),
             None => false,
         }
+    }
+
+    pub fn clamp_scroll(&mut self, viewport_h: f32) {
+        if !self.scroll_y.is_finite() {
+            self.scroll_y = 0.0;
+        }
+        let max_scroll = if self.layout.content_height.is_finite() && viewport_h.is_finite() {
+            (self.layout.content_height - viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+    }
+
+    fn push_history_url(&mut self, url: Url) {
+        if let Some(idx) = self.history_index {
+            if self.history.get(idx) == Some(&url) {
+                return;
+            }
+            self.history.truncate(idx + 1);
+        }
+        self.history.push(url);
+        self.history_index = Some(self.history.len() - 1);
+    }
+}
+
+pub struct BrowserState {
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+    pub shield: ShieldState,
+    pub bookmarks: Vec<Bookmark>,
+    pub vault: Vec<VaultEntry>,
+    pub vault_reveal_passwords: bool,
+    pub import_notes: Vec<String>,
+    pub image_cache: ImageCache,
+    next_tab_id: u64,
+    next_request_id: u64,
+    in_flight_fetches: Arc<AtomicUsize>,
+}
+
+impl BrowserState {
+    pub fn new(initial_url: Url) -> Self {
+        Self {
+            tabs: vec![TabState::new(1, initial_url)],
+            active_tab: 0,
+            shield: ShieldState::new(),
+            bookmarks: Vec::new(),
+            vault: Vec::new(),
+            vault_reveal_passwords: false,
+            import_notes: Vec::new(),
+            image_cache: ImageCache::new(),
+            next_tab_id: 2,
+            next_request_id: 1,
+            in_flight_fetches: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn active(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn active_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.active().can_go_back()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.active().can_go_forward()
+    }
+
+    pub fn new_tab(
+        &mut self,
+        url: Url,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) -> usize {
+        if self.tabs.len() >= MAX_TABS {
+            self.active_mut().status_text = format!("Tab limit ({MAX_TABS}) reached.");
+            return self.active_tab;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(TabState::new(id, url.clone()));
+        self.active_tab = self.tabs.len() - 1;
+        self.navigate_async(url, true, proxy, fonts, viewport_w);
+        self.active_tab
+    }
+
+    pub fn switch_tab(
+        &mut self,
+        idx: usize,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        if idx < self.tabs.len() {
+            self.active_tab = idx;
+            self.relayout(fonts, viewport_w, viewport_h);
+        }
+    }
+
+    pub fn cycle_tab(
+        &mut self,
+        forward: bool,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let next = if forward {
+            (self.active_tab + 1) % self.tabs.len()
+        } else if self.active_tab == 0 {
+            self.tabs.len() - 1
+        } else {
+            self.active_tab - 1
+        };
+        self.switch_tab(next, fonts, viewport_w, viewport_h);
+    }
+
+    pub fn close_tab(
+        &mut self,
+        idx: usize,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            let home = Url::parse("about:nihility").unwrap();
+            self.tabs[0].history.clear();
+            self.tabs[0].history_index = None;
+            self.tabs[0].network_log.clear();
+            self.tabs[0].console_logs.clear();
+            self.navigate_async(home, true, proxy, fonts, viewport_w);
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.relayout(fonts, viewport_w, viewport_h);
     }
 
     pub fn import_bookmarks_from_browsers(&mut self) {
@@ -194,19 +350,21 @@ impl BrowserState {
     ) {
         let trimmed = href.trim();
         if trimmed.starts_with('#') {
-            self.scroll_y = 0.0;
+            self.active_mut().scroll_y = 0.0;
             return;
         }
-        let target = self
-            .current_url
+        let base_url = self.active().current_url.clone();
+        let target = base_url
             .join(trimmed)
             .or_else(|_| normalize_url(trimmed));
         let Ok(url) = target else {
             return;
         };
-        if let Err(reason) = self.shield.check_viewport_navigation(&self.current_url, &url) {
-            self.cancel_pending_requests();
-            self.apply_outcome(
+        if let Err(reason) = self.shield.check_viewport_navigation(&base_url, &url) {
+            let tab_idx = self.active_tab;
+            self.cancel_pending_requests(tab_idx);
+            self.apply_outcome_to_tab(
+                tab_idx,
                 Ok(FetchOutcome::Blocked { url, reason }),
                 false,
                 None,
@@ -218,11 +376,13 @@ impl BrowserState {
         self.navigate_async(url, true, proxy, fonts, viewport_w);
     }
 
-    fn cancel_pending_requests(&mut self) -> u64 {
+    fn cancel_pending_requests(&mut self, tab_idx: usize) -> u64 {
         let id = self.next_request_id;
         self.next_request_id += 1;
-        self.active_request_id = id;
-        self.loading = false;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.active_request_id = id;
+            tab.loading = false;
+        }
         id
     }
 
@@ -246,18 +406,20 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
-        self.scroll_y = 0.0;
-        self.hovered_link = None;
+        let tab_idx = self.active_tab;
+        self.tabs[tab_idx].scroll_y = 0.0;
+        self.tabs[tab_idx].hovered_link = None;
 
         if self.handle_internal_action(&url, fonts, viewport_w) {
             return;
         }
 
         if url.scheme() == "about" {
-            self.cancel_pending_requests();
-            self.current_url = url.clone();
+            self.cancel_pending_requests(tab_idx);
+            self.tabs[tab_idx].current_url = url.clone();
             if let Some(outcome) = self.render_internal_about(&url) {
-                self.apply_outcome(
+                self.apply_outcome_to_tab(
+                    tab_idx,
                     Ok(outcome),
                     push_history,
                     history_target_index,
@@ -267,13 +429,14 @@ impl BrowserState {
                 return;
             }
             let res = load_page_sync(&url, &self.shield.policy);
-            self.apply_outcome(res, push_history, history_target_index, fonts, viewport_w);
+            self.apply_outcome_to_tab(tab_idx, res, push_history, history_target_index, fonts, viewport_w);
             return;
         }
 
         if let Err(reason) = self.shield.check_url(&url) {
-            self.cancel_pending_requests();
-            self.apply_outcome(
+            self.cancel_pending_requests(tab_idx);
+            self.apply_outcome_to_tab(
+                tab_idx,
                 Ok(FetchOutcome::Blocked { url, reason }),
                 push_history,
                 history_target_index,
@@ -284,13 +447,15 @@ impl BrowserState {
         }
 
         if self.in_flight_fetches.load(Ordering::Relaxed) >= MAX_CONCURRENT_FETCHES {
-            self.status_text = "Busy: wait for active network requests to finish.".to_string();
+            self.tabs[tab_idx].status_text =
+                "Busy: wait for active network requests to finish.".to_string();
             return;
         }
 
-        let request_id = self.cancel_pending_requests();
-        self.loading = true;
-        self.status_text = format!("Loading {url}...");
+        let tab_id = self.tabs[tab_idx].id;
+        let request_id = self.cancel_pending_requests(tab_idx);
+        self.tabs[tab_idx].loading = true;
+        self.tabs[tab_idx].status_text = format!("Loading {url}...");
 
         let proxy = proxy.clone();
         let policy = self.shield.policy.clone();
@@ -300,6 +465,7 @@ impl BrowserState {
             let result = load_page_sync(&url, &policy);
             in_flight.fetch_sub(1, Ordering::Relaxed);
             let _ = proxy.send_event(AppEvent::FetchComplete {
+                tab_id,
                 request_id,
                 push_history,
                 history_target_index,
@@ -314,77 +480,84 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) -> bool {
+        let tab_idx = self.active_tab;
         match url.scheme() {
             "import-logins" => {
-                self.cancel_pending_requests();
+                self.cancel_pending_requests(tab_idx);
                 let decoded_path = percent_decode_path(url.path());
                 self.import_logins_csv_path(&decoded_path);
                 let vault_url = Url::parse("about:vault").unwrap();
-                self.current_url = vault_url.clone();
+                self.tabs[tab_idx].current_url = vault_url.clone();
                 if let Some(outcome) = self.render_internal_about(&vault_url) {
-                    self.apply_outcome(Ok(outcome), true, None, fonts, viewport_w);
+                    self.apply_outcome_to_tab(tab_idx, Ok(outcome), true, None, fonts, viewport_w);
                 }
                 true
             }
             "import-bookmarks" => {
-                self.cancel_pending_requests();
+                self.cancel_pending_requests(tab_idx);
                 let decoded_path = percent_decode_path(url.path());
                 self.import_bookmarks_file_path(&decoded_path);
                 let bm_url = Url::parse("about:bookmarks").unwrap();
-                self.current_url = bm_url.clone();
+                self.tabs[tab_idx].current_url = bm_url.clone();
                 if let Some(outcome) = self.render_internal_about(&bm_url) {
-                    self.apply_outcome(Ok(outcome), true, None, fonts, viewport_w);
+                    self.apply_outcome_to_tab(tab_idx, Ok(outcome), true, None, fonts, viewport_w);
                 }
                 true
             }
             "nihility" => {
-                self.cancel_pending_requests();
+                self.cancel_pending_requests(tab_idx);
                 let action = url.host_str().unwrap_or(url.path());
                 match action {
                     "import-bookmarks" => {
                         self.import_bookmarks_from_browsers();
                         let target = Url::parse("about:bookmarks").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "import-logins-downloads" => {
                         self.scan_downloads_for_password_csv();
                         let target = Url::parse("about:vault").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-vault-reveal" => {
                         self.vault_reveal_passwords = !self.vault_reveal_passwords;
                         let target = Url::parse("about:vault").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-https-only" => {
                         self.shield.policy.https_only = !self.shield.policy.https_only;
                         let target = Url::parse("about:shield").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-adblock" => {
                         self.shield.policy.block_ads_and_trackers =
                             !self.shield.policy.block_ads_and_trackers;
                         let target = Url::parse("about:shield").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "clear-session" => {
-                        self.history.clear();
-                        self.history_index = None;
+                        for tab in &mut self.tabs {
+                            tab.history.clear();
+                            tab.history_index = None;
+                            tab.network_log.clear();
+                            tab.console_logs.clear();
+                            tab.page_images.clear();
+                        }
+                        self.image_cache.clear();
                         self.bookmarks.clear();
                         for entry in &mut self.vault {
                             entry.wipe_secret();
@@ -392,14 +565,14 @@ impl BrowserState {
                         self.vault.clear();
                         self.vault_reveal_passwords = false;
                         self.import_notes = vec![
-                            "Session cleared: RAM history, bookmarks, and logins wiped."
+                            "Session cleared: RAM history, bookmarks, image cache, and logins wiped."
                                 .to_string(),
                         ];
                         self.shield.recent_blocked.clear();
                         let target = Url::parse("about:nihility").unwrap();
-                        self.current_url = target.clone();
+                        self.tabs[tab_idx].current_url = target.clone();
                         let res = load_page_sync(&target, &self.shield.policy);
-                        self.apply_outcome(res, true, None, fonts, viewport_w);
+                        self.apply_outcome_to_tab(tab_idx, res, true, None, fonts, viewport_w);
                     }
                     _ => {}
                 }
@@ -487,7 +660,18 @@ impl BrowserState {
             doc,
             styles,
             status: 200,
+            images: HashMap::new(),
             blocked_subresources: Vec::new(),
+            network_log: vec![NetworkEntry {
+                kind: "DOC",
+                status: "200".to_string(),
+                blocked: false,
+                url: url.as_str().to_string(),
+            }],
+            console_logs: vec![ConsoleEntry {
+                level: ConsoleLevel::Info,
+                message: format!("Rendered internal page {url}"),
+            }],
         })
     }
 
@@ -633,10 +817,11 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
-        if let Some(idx) = self.history_index {
+        let tab = self.active();
+        if let Some(idx) = tab.history_index {
             if idx > 0 {
                 let new_idx = idx - 1;
-                let url = self.history[new_idx].clone();
+                let url = tab.history[new_idx].clone();
                 self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
             }
         }
@@ -648,10 +833,11 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
-        if let Some(idx) = self.history_index {
-            if idx + 1 < self.history.len() {
+        let tab = self.active();
+        if let Some(idx) = tab.history_index {
+            if idx + 1 < tab.history.len() {
                 let new_idx = idx + 1;
-                let url = self.history[new_idx].clone();
+                let url = tab.history[new_idx].clone();
                 self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
             }
         }
@@ -663,12 +849,14 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
-        let url = self.current_url.clone();
-        self.navigate_with_target(url, false, self.history_index, proxy, fonts, viewport_w);
+        let url = self.active().current_url.clone();
+        let idx = self.active().history_index;
+        self.navigate_with_target(url, false, idx, proxy, fonts, viewport_w);
     }
 
     pub fn handle_fetch_complete(
         &mut self,
+        tab_id: u64,
         request_id: u64,
         push_history: bool,
         history_target_index: Option<usize>,
@@ -676,47 +864,49 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) -> bool {
-        if request_id != self.active_request_id {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if request_id != self.tabs[tab_idx].active_request_id {
             return false;
         }
-        self.loading = false;
-        self.apply_outcome(
+        self.tabs[tab_idx].loading = false;
+        self.apply_outcome_to_tab(
+            tab_idx,
             result,
             push_history,
             history_target_index,
             fonts,
             viewport_w,
         );
-        true
+        tab_idx == self.active_tab
     }
 
     pub fn relayout(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
-        self.layout = layout_document(&self.doc, &self.styles, viewport_w, fonts);
-        self.clamp_scroll(viewport_h);
+        let tab = &mut self.tabs[self.active_tab];
+        tab.layout = layout_document_with_images(
+            &tab.doc,
+            &tab.styles,
+            viewport_w,
+            fonts,
+            Some(&tab.current_url),
+            &tab.page_images,
+        );
+        tab.clamp_scroll(viewport_h);
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) {
         if !delta_y.is_finite() {
             return;
         }
-        self.scroll_y += delta_y;
-        self.clamp_scroll(viewport_h);
+        let tab = self.active_mut();
+        tab.scroll_y += delta_y;
+        tab.clamp_scroll(viewport_h);
     }
 
-    pub fn clamp_scroll(&mut self, viewport_h: f32) {
-        if !self.scroll_y.is_finite() {
-            self.scroll_y = 0.0;
-        }
-        let max_scroll = if self.layout.content_height.is_finite() && viewport_h.is_finite() {
-            (self.layout.content_height - viewport_h).max(0.0)
-        } else {
-            0.0
-        };
-        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
-    }
-
-    fn apply_outcome(
+    fn apply_outcome_to_tab(
         &mut self,
+        tab_idx: usize,
         result: Result<FetchOutcome, String>,
         push_history: bool,
         history_target_index: Option<usize>,
@@ -724,8 +914,8 @@ impl BrowserState {
         viewport_w: f32,
     ) {
         if let Some(target_idx) = history_target_index {
-            if target_idx < self.history.len() {
-                self.history_index = Some(target_idx);
+            if target_idx < self.tabs[tab_idx].history.len() {
+                self.tabs[tab_idx].history_index = Some(target_idx);
             }
         }
         match result {
@@ -735,18 +925,28 @@ impl BrowserState {
                 doc,
                 styles,
                 status,
+                images,
                 blocked_subresources,
+                network_log,
+                console_logs,
             }) => {
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
                 }
-                self.current_url = final_url.clone();
-                self.page_title = title;
-                self.doc = doc;
-                self.styles = styles;
-                self.status_text = format!("HTTP {status}");
+                for (k, sprite) in &images {
+                    self.image_cache.insert(k.clone(), sprite.clone());
+                }
+                let tab = &mut self.tabs[tab_idx];
+                tab.current_url = final_url.clone();
+                tab.page_title = title;
+                tab.doc = doc;
+                tab.styles = styles;
+                tab.page_images = images;
+                tab.network_log = network_log;
+                tab.console_logs = console_logs;
+                tab.status_text = format!("HTTP {status}");
                 if push_history {
-                    self.push_history_url(final_url);
+                    tab.push_history_url(final_url);
                 }
             }
             Ok(FetchOutcome::Blocked { url, reason }) => {
@@ -754,54 +954,167 @@ impl BrowserState {
                 let blocked_html = render_blocked_html(&url, &reason);
                 let doc = parse_html(&blocked_html);
                 let styles = compute_styles(&doc, &[]);
-                self.current_url = url.clone();
-                self.page_title = "Blocked by Nihility Shield".to_string();
-                self.doc = doc;
-                self.styles = styles;
-                self.status_text = reason.to_string();
+                let tab = &mut self.tabs[tab_idx];
+                tab.current_url = url.clone();
+                tab.page_title = "Blocked by Nihility Shield".to_string();
+                tab.doc = doc;
+                tab.styles = styles;
+                tab.page_images.clear();
+                tab.network_log = vec![NetworkEntry {
+                    kind: "DOC",
+                    status: "BLOCKED".to_string(),
+                    blocked: true,
+                    url: url.as_str().to_string(),
+                }];
+                tab.console_logs = vec![ConsoleEntry {
+                    level: ConsoleLevel::Warn,
+                    message: reason.to_string(),
+                }];
+                tab.status_text = reason.to_string();
                 if push_history {
-                    self.push_history_url(url);
+                    tab.push_history_url(url);
                 }
             }
             Err(err) => {
-                let err_html = render_error_html(&self.current_url, &err);
+                let target_url = self.tabs[tab_idx].current_url.clone();
+                let err_html = render_error_html(&target_url, &err);
                 let doc = parse_html(&err_html);
                 let styles = compute_styles(&doc, &[]);
-                self.page_title = "Navigation Error — Nihility".to_string();
-                self.doc = doc;
-                self.styles = styles;
-                self.status_text = err;
+                let tab = &mut self.tabs[tab_idx];
+                tab.page_title = "Navigation Error — Nihility".to_string();
+                tab.doc = doc;
+                tab.styles = styles;
+                tab.page_images.clear();
+                tab.network_log = vec![NetworkEntry {
+                    kind: "DOC",
+                    status: "ERR".to_string(),
+                    blocked: false,
+                    url: target_url.as_str().to_string(),
+                }];
+                tab.console_logs = vec![ConsoleEntry {
+                    level: ConsoleLevel::Error,
+                    message: err.clone(),
+                }];
+                tab.status_text = err;
                 if push_history {
-                    self.push_history_url(self.current_url.clone());
+                    tab.push_history_url(target_url);
                 }
             }
         }
-        self.layout = layout_document(&self.doc, &self.styles, viewport_w, fonts);
-    }
-
-    fn push_history_url(&mut self, url: Url) {
-        if let Some(idx) = self.history_index {
-            if self.history.get(idx) == Some(&url) {
-                return;
-            }
-            self.history.truncate(idx + 1);
-        }
-        self.history.push(url);
-        self.history_index = Some(self.history.len() - 1);
+        let tab = &mut self.tabs[tab_idx];
+        tab.layout = layout_document_with_images(
+            &tab.doc,
+            &tab.styles,
+            viewport_w,
+            fonts,
+            Some(&tab.current_url),
+            &tab.page_images,
+        );
     }
 }
 
 pub fn load_page_sync(url: &Url, policy: &ShieldPolicy) -> Result<FetchOutcome, String> {
     match fetch_document_checked(url, policy)? {
         Ok(resp) => {
+            let mut network_log = vec![NetworkEntry {
+                kind: "DOC",
+                status: resp.status.to_string(),
+                blocked: false,
+                url: resp.final_url.as_str().to_string(),
+            }];
+            let mut console_logs = Vec::new();
+
             let doc = parse_html(&resp.body);
             let title = doc
                 .title()
                 .unwrap_or_else(|| resp.final_url.as_str().to_string());
 
             let ext_urls = doc.external_stylesheet_urls(&resp.final_url);
-            let (css_blocks, blocked_subresources) =
+            let (css_blocks, mut blocked_subresources) =
                 fetch_stylesheets_checked(&resp.final_url, &ext_urls, policy);
+            for (u, reason) in &blocked_subresources {
+                network_log.push(NetworkEntry {
+                    kind: "CSS",
+                    status: "BLOCKED".to_string(),
+                    blocked: true,
+                    url: u.as_str().to_string(),
+                });
+                console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Warn,
+                    message: format!("Shield blocked CSS {}: {reason}", u.as_str()),
+                });
+            }
+
+            let mut images = HashMap::new();
+            for img_url in doc.image_urls(&resp.final_url) {
+                match fetch_binary_subresource(&resp.final_url, &img_url, policy, MAX_IMAGE_BYTES) {
+                    Ok(Ok(bin)) => {
+                        match decode_image_bytes(
+                            &bin.bytes,
+                            bin.content_type.as_deref(),
+                            Some(img_url.as_str()),
+                        ) {
+                            Ok(sprite) => {
+                                images.insert(img_url.as_str().to_string(), Arc::new(sprite));
+                                network_log.push(NetworkEntry {
+                                    kind: "IMG",
+                                    status: bin.status.to_string(),
+                                    blocked: false,
+                                    url: img_url.as_str().to_string(),
+                                });
+                            }
+                            Err(e) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "IMG",
+                                    status: "DECODE_ERR".to_string(),
+                                    blocked: false,
+                                    url: img_url.as_str().to_string(),
+                                });
+                                console_logs.push(ConsoleEntry {
+                                    level: ConsoleLevel::Warn,
+                                    message: format!("Image decode failed ({img_url}): {e}"),
+                                });
+                            }
+                        }
+                    }
+                    Ok(Err((blocked_url, reason))) => {
+                        network_log.push(NetworkEntry {
+                            kind: "IMG",
+                            status: "BLOCKED".to_string(),
+                            blocked: true,
+                            url: blocked_url.as_str().to_string(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: format!("Shield blocked image {blocked_url}: {reason}"),
+                        });
+                        blocked_subresources.push((blocked_url, reason));
+                    }
+                    Err(err) => {
+                        network_log.push(NetworkEntry {
+                            kind: "IMG",
+                            status: "NET_ERR".to_string(),
+                            blocked: false,
+                            url: img_url.as_str().to_string(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: err,
+                        });
+                    }
+                }
+            }
+
+            console_logs.push(ConsoleEntry {
+                level: ConsoleLevel::Info,
+                message: format!(
+                    "Loaded {} ({} DOM nodes, {} images)",
+                    resp.final_url,
+                    doc.nodes.len(),
+                    images.len()
+                ),
+            });
+
             let styles = compute_styles(&doc, &css_blocks);
 
             Ok(FetchOutcome::Loaded {
@@ -810,7 +1123,10 @@ pub fn load_page_sync(url: &Url, policy: &ShieldPolicy) -> Result<FetchOutcome, 
                 doc,
                 styles,
                 status: resp.status,
+                images,
                 blocked_subresources,
+                network_log,
+                console_logs,
             })
         }
         Err((blocked_url, reason)) => Ok(FetchOutcome::Blocked {
@@ -856,17 +1172,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancels_stale_async_request_and_sanitizes_nan_scroll() {
+    fn cancels_stale_async_request_isolates_tabs_and_sanitizes_nan_scroll() {
         let mut browser = BrowserState::new(Url::parse("about:nihility").unwrap());
-        let stale_id = browser.cancel_pending_requests();
-        browser.loading = true;
+        let tab1_id = browser.active().id;
+        let stale_id = browser.cancel_pending_requests(0);
+        browser.active_mut().loading = true;
 
-        // Simulate user switching to internal about: page before slow fetch returns
-        browser.cancel_pending_requests();
-        assert!(!browser.loading);
+        // Simulate user starting a newer request before slow fetch returns
+        browser.cancel_pending_requests(0);
+        assert!(!browser.active().loading);
 
         let fonts = FontEngine::new();
         let accepted = browser.handle_fetch_complete(
+            tab1_id,
             stale_id,
             true,
             None,
@@ -876,8 +1194,20 @@ mod tests {
         );
         assert!(!accepted);
 
-        browser.scroll_y = f32::NAN;
-        browser.clamp_scroll(600.0);
-        assert_eq!(browser.scroll_y, 0.0);
+        // Unknown/closed tab fetch completes must also be dropped safely
+        let closed_accepted = browser.handle_fetch_complete(
+            9999,
+            1,
+            true,
+            None,
+            Err("closed".to_string()),
+            &fonts,
+            800.0,
+        );
+        assert!(!closed_accepted);
+
+        browser.active_mut().scroll_y = f32::NAN;
+        browser.active_mut().clamp_scroll(600.0);
+        assert_eq!(browser.active().scroll_y, 0.0);
     }
 }

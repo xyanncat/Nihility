@@ -14,6 +14,14 @@ pub struct ResourceResponse {
     pub body: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct BinaryResource {
+    pub final_url: Url,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
 /// Normalize user address-bar input into a valid URL (case-insensitive scheme detection).
 pub fn normalize_url(input: &str) -> Result<Url, String> {
     let trimmed = input.trim();
@@ -172,10 +180,92 @@ pub fn fetch_stylesheets_checked(
     (sheets, blocked)
 }
 
+/// Fetch an image/binary subresource with Shield policy, origin isolation, and bounded payload size.
+pub fn fetch_binary_subresource(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    max_bytes: usize,
+) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
+    if target_url.scheme() == "data" {
+        let (bytes, content_type) = crate::image_cache::decode_data_image_url(target_url.as_str())?;
+        return Ok(Ok(BinaryResource {
+            final_url: target_url.clone(),
+            status: 200,
+            content_type,
+            bytes,
+        }));
+    }
+
+    let base_is_web = matches!(base_url.scheme(), "http" | "https");
+    if base_is_web && target_url.scheme() == "file" {
+        return Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(
+                "web page cannot load local file:// image".to_string(),
+            ),
+        )));
+    }
+
+    let checker = ShieldState {
+        policy: policy.clone(),
+        ..Default::default()
+    };
+    if let Err(reason) = checker.check_url(target_url) {
+        return Ok(Err((target_url.clone(), reason)));
+    }
+
+    match target_url.scheme() {
+        "file" => {
+            let path = target_url
+                .to_file_path()
+                .map_err(|_| format!("Invalid file image URL: {target_url}"))?;
+            let bytes = read_file_bounded(&path, max_bytes)?;
+            Ok(Ok(BinaryResource {
+                final_url: target_url.clone(),
+                status: 200,
+                content_type: None,
+                bytes,
+            }))
+        }
+        "http" | "https" => fetch_http_bytes_checked(
+            target_url,
+            &checker,
+            "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5",
+            max_bytes,
+        ),
+        scheme => Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsupportedScheme(scheme.to_string()),
+        ))),
+    }
+}
+
 fn fetch_http_checked(
     initial_url: &Url,
     checker: &ShieldState,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    match fetch_http_bytes_checked(
+        initial_url,
+        checker,
+        "text/html,text/css,application/xhtml+xml,*/*;q=0.8",
+        MAX_DOCUMENT_BYTES,
+    )? {
+        Ok(bin) => Ok(Ok(ResourceResponse {
+            final_url: bin.final_url,
+            status: bin.status,
+            body: String::from_utf8_lossy(&bin.bytes).into_owned(),
+        })),
+        Err(blocked) => Ok(Err(blocked)),
+    }
+}
+
+fn fetch_http_bytes_checked(
+    initial_url: &Url,
+    checker: &ShieldState,
+    accept_header: &str,
+    max_bytes: usize,
+) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
     let agent = build_agent();
     let mut current_url = initial_url.clone();
     let allow_loopback = is_loopback_host(initial_url.host_str());
@@ -183,8 +273,8 @@ fn fetch_http_checked(
     for hop in 0..=MAX_REDIRECTS {
         let mut resp = agent
             .get(current_url.as_str())
-            .header("User-Agent", "Nihility/0.1 (Private; Rust)")
-            .header("Accept", "text/html,text/css,application/xhtml+xml,*/*;q=0.8")
+            .header("User-Agent", "Nihility/0.2 (Private; Rust)")
+            .header("Accept", accept_header)
             .call()
             .map_err(|e| format!("Network error fetching {current_url}: {e}"))?;
 
@@ -219,17 +309,24 @@ fn fetch_http_checked(
             continue;
         }
 
-        let body = resp
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let bytes = resp
             .body_mut()
             .with_config()
-            .limit(MAX_DOCUMENT_BYTES as u64)
-            .read_to_string()
-            .map_err(|e| format!("Failed to read response body (max 2 MiB): {e}"))?;
+            .limit(max_bytes as u64)
+            .read_to_vec()
+            .map_err(|e| format!("Failed to read response body (max {max_bytes} bytes): {e}"))?;
 
-        return Ok(Ok(ResourceResponse {
+        return Ok(Ok(BinaryResource {
             final_url: current_url,
             status,
-            body,
+            content_type,
+            bytes,
         }));
     }
 
@@ -314,9 +411,14 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="shell">
-    <p class="badge">NIHILITY ENGINE v0.1 • ZERO LOGS • ZERO ADS</p>
+    <svg width="44" height="44" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="32" cy="32" r="28" fill="#171b26" stroke="#8b5cf6" stroke-width="3"/>
+      <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
+      <circle cx="32" cy="32" r="6" fill="#0e1017"/>
+    </svg>
+    <p class="badge">NIHILITY ENGINE v0.2 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">Lightweight pure-Rust browser with zero disk logs, no telemetry, no JavaScript attack surface, built-in ad/malware shield, and Chrome/Brave import.</p>
+    <p class="lead">Lightweight pure-Rust browser with zero disk logs, multi-tab isolation, SVG/web image rendering, DevTools inspector, built-in ad/malware shield, and Chrome/Brave import.</p>
 
     <div class="card">
       <h2>Privacy &amp; Import Controls</h2>
@@ -340,6 +442,8 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
     <div class="card">
       <h2>Shortcuts</h2>
       <ul>
+        <li><code>Ctrl + T</code> / <code>Ctrl + W</code> / <code>Ctrl + Tab</code> — Open, close, and switch tabs</li>
+        <li><code>F12</code> / <code>Ctrl + Shift + I</code> — Toggle Developer Tools (Elements, Network, Console)</li>
         <li><code>Ctrl + L</code> — Focus address bar (supports <code>import-logins:PATH</code>)</li>
         <li><code>Alt + Left</code> / <code>Alt + Right</code> — Back and forward</li>
         <li><code>F5</code> / <code>Ctrl + R</code> — Reload</li>

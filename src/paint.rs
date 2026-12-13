@@ -527,6 +527,73 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+
+    pub fn draw_sprite_scaled(&mut self, sprite: &RgbaSprite, dst: Rect) {
+        if sprite.width == 0
+            || sprite.height == 0
+            || !rect_is_finite(&dst)
+            || dst.width <= 0.0
+            || dst.height <= 0.0
+        {
+            return;
+        }
+        let dst_w = dst.width.round().max(1.0) as usize;
+        let dst_h = dst.height.round().max(1.0) as usize;
+        if dst_w == sprite.width && dst_h == sprite.height {
+            self.draw_sprite(sprite, dst.x.round() as i32, dst.y.round() as i32);
+            return;
+        }
+
+        let x0 = dst.x.max(self.clip.x).floor() as i32;
+        let y0 = dst.y.max(self.clip.y).floor() as i32;
+        let x1 = (dst.x + dst.width)
+            .min(self.clip.x + self.clip.width)
+            .ceil() as i32;
+        let y1 = (dst.y + dst.height)
+            .min(self.clip.y + self.clip.height)
+            .ceil() as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let sw_max = (sprite.width - 1) as f32;
+        let sh_max = (sprite.height - 1) as f32;
+
+        for py in y0..y1 {
+            let v = (((py as f32 + 0.5) - dst.y) / dst.height) * sprite.height as f32 - 0.5;
+            let sy0 = v.clamp(0.0, sh_max).floor() as usize;
+            let sy1 = (sy0 + 1).min(sprite.height - 1);
+            let ty = (v - sy0 as f32).clamp(0.0, 1.0);
+
+            for px in x0..x1 {
+                let u = (((px as f32 + 0.5) - dst.x) / dst.width) * sprite.width as f32 - 0.5;
+                let sx0 = u.clamp(0.0, sw_max).floor() as usize;
+                let sx1 = (sx0 + 1).min(sprite.width - 1);
+                let tx = (u - sx0 as f32).clamp(0.0, 1.0);
+
+                let i00 = (sy0 * sprite.width + sx0) * 4;
+                let i10 = (sy0 * sprite.width + sx1) * 4;
+                let i01 = (sy1 * sprite.width + sx0) * 4;
+                let i11 = (sy1 * sprite.width + sx1) * 4;
+
+                let sample = |ch: usize| -> u8 {
+                    let c00 = sprite.rgba[i00 + ch] as f32;
+                    let c10 = sprite.rgba[i10 + ch] as f32;
+                    let c01 = sprite.rgba[i01 + ch] as f32;
+                    let c11 = sprite.rgba[i11 + ch] as f32;
+                    let top = c00 + (c10 - c00) * tx;
+                    let bot = c01 + (c11 - c01) * tx;
+                    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
+                };
+
+                let a = sample(3);
+                if a > 0 {
+                    let c = Color::rgb(sample(0), sample(1), sample(2));
+                    self.blend_pixel(px, py, c, a);
+                }
+            }
+        }
+    }
 }
 
 fn rect_is_finite(rect: &Rect) -> bool {
@@ -604,6 +671,19 @@ pub fn paint_document(
                 );
             }
         }
+    }
+
+    for img_frag in &layout.images {
+        let r = Rect {
+            x: viewport.x + img_frag.rect.x,
+            y: viewport.y + img_frag.rect.y - scroll_y,
+            width: img_frag.rect.width,
+            height: img_frag.rect.height,
+        };
+        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+            continue;
+        }
+        canvas.draw_sprite_scaled(&img_frag.sprite, r);
     }
 
     for text_frag in &layout.texts {
