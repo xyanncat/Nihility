@@ -858,9 +858,8 @@ mod tests {
     #[test]
     fn cancels_stale_async_request_and_sanitizes_nan_scroll() {
         let mut browser = BrowserState::new(Url::parse("about:nihility").unwrap());
-        browser.active_request_id = 1;
+        let stale_id = browser.cancel_pending_requests();
         browser.loading = true;
-        let stale_id = browser.active_request_id;
 
         // Simulate user switching to internal about: page before slow fetch returns
         browser.cancel_pending_requests();
