@@ -216,12 +216,12 @@ impl TreeSink for DomSink {
         attrs: Vec<Attribute>,
         flags: ElementFlags,
     ) -> Self::Handle {
-        let tag = name.local.to_ascii_lowercase();
+        let tag = name.local.to_ascii_lowercase().to_string();
         let mut attr_pairs = Vec::with_capacity(attrs.len());
         let mut id = None;
         let mut classes = Vec::new();
         for attr in attrs {
-            let k = attr.name.local.to_ascii_lowercase();
+            let k = attr.name.local.to_ascii_lowercase().to_string();
             let v = attr.value.to_string();
             if k == "id" && id.is_none() {
                 let trimmed = v.trim();
@@ -380,7 +380,7 @@ impl TreeSink for DomSink {
         let mut doc = self.doc.borrow_mut();
         if let NodeData::Element(el) = &mut doc.nodes[*target].data {
             for attr in attrs {
-                let k = attr.name.local.to_ascii_lowercase();
+                let k = attr.name.local.to_ascii_lowercase().to_string();
                 if !el.attrs.iter().any(|(existing, _)| *existing == k) {
                     let v = attr.value.to_string();
                     if k == "id" && el.id.is_none() {
