@@ -166,11 +166,14 @@ impl StyleTree {
     }
 }
 
-/// Compute styles for every node in `doc` using UA defaults + author stylesheets + inline `style`.
-pub fn compute_styles(doc: &Document, author_css: &[String]) -> StyleTree {
+/// Compute styles for every node in `doc` using UA defaults + external/inline CSS + inline `style`.
+pub fn compute_styles(doc: &Document, external_css: &[String]) -> StyleTree {
     let mut rules = parse_stylesheet(USER_AGENT_CSS);
-    for css in author_css {
+    for css in external_css {
         rules.extend(parse_stylesheet(css));
+    }
+    for css in doc.inline_style_blocks() {
+        rules.extend(parse_stylesheet(&css));
     }
 
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];

@@ -6,7 +6,6 @@ use url::Url;
 pub struct ResourceResponse {
     pub final_url: Url,
     pub status: u16,
-    pub content_type: String,
     pub body: String,
 }
 
@@ -52,7 +51,6 @@ pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
             Ok(ResourceResponse {
                 final_url: url.clone(),
                 status: 200,
-                content_type: "text/html; charset=utf-8".to_string(),
                 body,
             })
         }
@@ -105,12 +103,6 @@ fn fetch_http(url: &Url) -> Result<ResourceResponse, String> {
 
     let status = resp.status().as_u16();
     let final_url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| url.clone());
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_string();
     let body = resp
         .body_mut()
         .read_to_string()
@@ -119,7 +111,6 @@ fn fetch_http(url: &Url) -> Result<ResourceResponse, String> {
     Ok(ResourceResponse {
         final_url,
         status,
-        content_type,
         body,
     })
 }
@@ -133,7 +124,6 @@ fn fetch_about(url: &Url) -> ResourceResponse {
     ResourceResponse {
         final_url: url.clone(),
         status: 200,
-        content_type: "text/html; charset=utf-8".to_string(),
         body,
     }
 }

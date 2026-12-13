@@ -209,8 +209,7 @@ impl BrowserState {
             Err(err) => {
                 let err_html = render_error_html(&self.current_url, &err);
                 let doc = parse_html(&err_html);
-                let css = doc.inline_style_blocks();
-                let styles = compute_styles(&doc, &css);
+                let styles = compute_styles(&doc, &[]);
                 self.page_title = "Navigation Error — Nihility".to_string();
                 self.doc = doc;
                 self.styles = styles;
@@ -243,8 +242,7 @@ pub fn load_page_sync(url: &Url) -> Result<LoadedPage, String> {
         .unwrap_or_else(|| resp.final_url.as_str().to_string());
 
     let ext_urls = doc.external_stylesheet_urls(&resp.final_url);
-    let mut css_blocks = fetch_stylesheets(&resp.final_url, &ext_urls);
-    css_blocks.extend(doc.inline_style_blocks());
+    let css_blocks = fetch_stylesheets(&resp.final_url, &ext_urls);
     let styles = compute_styles(&doc, &css_blocks);
 
     Ok(LoadedPage {

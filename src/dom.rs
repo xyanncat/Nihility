@@ -54,10 +54,6 @@ impl Document {
         0
     }
 
-    pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id]
-    }
-
     /// Extract the first `<title>` element's text content.
     pub fn title(&self) -> Option<String> {
         for node in &self.nodes {

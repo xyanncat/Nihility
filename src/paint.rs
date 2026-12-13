@@ -173,10 +173,6 @@ impl<'a> Canvas<'a> {
         };
     }
 
-    pub fn clear(&mut self, color: Color) {
-        self.pixels.fill(color.to_u32_rgb());
-    }
-
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
         if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
             return;
@@ -520,8 +516,7 @@ mod tests {
         let fonts = FontEngine::new();
         let resp = fetch_document(&Url::parse("about:nihility").unwrap()).unwrap();
         let doc = parse_html(&resp.body);
-        let css = doc.inline_style_blocks();
-        let styles = compute_styles(&doc, &css);
+        let styles = compute_styles(&doc, &[]);
         let layout = layout_document(&doc, &styles, 800.0, &fonts);
 
         let mut pixels = vec![0u32; 800 * 600];
