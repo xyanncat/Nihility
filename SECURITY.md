@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.x` | Yes |
+| `0.5.x` | Yes |
 
 ## Reporting a Vulnerability
 
@@ -20,7 +20,7 @@ Report vulnerabilities privately through GitHub Security Advisories on [`xyannca
 Nihility enforces the following defaults to minimize attack surface and keep sessions private:
 
 - **Zero Disk Logs & Zero Telemetry**: Browsing history, blocked-domain counters, imported bookmarks, and imported logins stay strictly in RAM and clear on exit (or immediately via `nihility://clear-session`), with secret zeroization on drop.
-- **No JavaScript Engine**: Untrusted web pages cannot execute JavaScript or WebAssembly.
+- **Sandboxed Script & Media Caps**: JS (`boa_engine`) and WebAssembly (`wasmi`) run per-tab with loop iteration, stack depth, and fuel caps; JS `fetch()` routes through Shield; decoded images and video/audio buffers enforce strict byte and dimension caps (`autoplay` off by default).
 - **HTTPS-Only Navigation**: Plaintext `http://` requests are blocked by default (loopback `localhost`, `127.0.0.1`, `[::1]` excepted; remote sites cannot redirect into loopback).
 - **Pre-Dial & Post-Redirect Shield**: Document URLs, up to 5 manual redirect hops, and external CSS `<link>` targets are checked against built-in ad/tracker and malware/cryptojacking domain lists (with trailing-dot normalization) before dialing.
 - **Origin Scheme Isolation**: Viewport links on `http://` and `https://` pages cannot navigate to `nihility://`, `import-logins:`, `import-bookmarks:`, `about:`, or `file://`, and remote pages cannot load `file://` stylesheets.
