@@ -385,7 +385,6 @@ fn fetch_http_checked(
                     body: String::new(),
                     set_cookies: bin.set_cookies,
                     download: Some(PendingDownload {
-                        url: bin.final_url,
                         filename,
                         mime,
                         bytes: bin.bytes,

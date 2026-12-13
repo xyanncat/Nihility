@@ -7,7 +7,6 @@ pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PendingDownload {
-    pub url: Url,
     pub filename: String,
     pub mime: String,
     pub bytes: Vec<u8>,
@@ -199,7 +198,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nihility_dl_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let dl = PendingDownload {
-            url: Url::parse("https://example.com/archive.zip").unwrap(),
             filename: "../archive.zip".to_string(),
             mime: "application/zip".to_string(),
             bytes: b"PK\x03\x04demo".to_vec(),
