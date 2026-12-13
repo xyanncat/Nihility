@@ -346,7 +346,7 @@ fn fetch_about(url: &Url) -> ResourceResponse {
     }
 }
 
-const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
+const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
 <html>
 <head>
   <title>Nihility — Private Browser</title>
@@ -452,7 +452,7 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
   </div>
 </body>
 </html>
-"#;
+"##;
 
 #[cfg(test)]
 mod tests {
