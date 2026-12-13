@@ -2,9 +2,12 @@ use crate::browser::BrowserState;
 use crate::devtools::{
     paint_devtools_drawer, DevToolsAction, DevToolsLayout, DevToolsState,
 };
-use crate::layout::{Rect, TextMeasurer};
+use crate::layout::{Rect, TextFragment, TextMeasurer};
 use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite, TextStyle};
 use crate::style::Color;
+
+pub const MAX_PASTE_BYTES: usize = 16 * 1024;
+pub const MAX_FIND_BYTES: usize = 512;
 
 pub const TABBAR_HEIGHT: f32 = 34.0;
 pub const TOOLBAR_HEIGHT: f32 = 50.0;
@@ -125,7 +128,7 @@ impl ToolbarLayout {
         let dt_w = if w < 560.0 { 32.0 } else { 40.0 };
         let shield_w = if w < 560.0 { 46.0 } else { 68.0 };
         let right_total = right_pill_w * 2.0 + dt_w + shield_w + gap * 3.0 + 10.0;
-        let rx = (w - right_total).max(x + 56.0).min(w - right_total);
+        let rx = (w - right_total).max(x + 56.0);
 
         let bookmarks = Rect { x: rx, y: btn_y, width: right_pill_w, height: btn_sz };
         let vault = Rect {
@@ -185,13 +188,54 @@ impl ToolbarLayout {
         }
     }
 
-    pub fn autofill_rect(&self) -> Rect {
+    pub fn autofill_rect(&self, has_download_bar: bool) -> Rect {
         let w = 230.0f32.min((self.viewport.width - 24.0).max(80.0));
+        let bottom_offset = if has_download_bar { 76.0 } else { 34.0 };
         Rect {
             x: self.viewport.x + self.viewport.width - w - 14.0,
-            y: self.viewport.y + self.viewport.height - 34.0,
+            y: self.viewport.y + self.viewport.height - bottom_offset,
             width: w,
             height: 26.0,
+        }
+    }
+
+    pub fn find_bar_rect(&self) -> Rect {
+        let w = 270.0f32.min((self.viewport.width - 24.0).max(120.0));
+        Rect {
+            x: self.viewport.x + self.viewport.width - w - 16.0,
+            y: self.viewport.y + 10.0,
+            width: w,
+            height: 32.0,
+        }
+    }
+
+    pub fn download_bar_rect(&self) -> Rect {
+        let w = 440.0f32.min((self.viewport.width - 24.0).max(80.0));
+        Rect {
+            x: self.viewport.x + 12.0,
+            y: self.viewport.y + self.viewport.height - 40.0,
+            width: w,
+            height: 30.0,
+        }
+    }
+
+    pub fn download_save_rect(&self) -> Rect {
+        let bar = self.download_bar_rect();
+        Rect {
+            x: bar.x + bar.width - 122.0,
+            y: bar.y + 4.0,
+            width: 56.0,
+            height: 22.0,
+        }
+    }
+
+    pub fn download_cancel_rect(&self) -> Rect {
+        let bar = self.download_bar_rect();
+        Rect {
+            x: bar.x + bar.width - 62.0,
+            y: bar.y + 4.0,
+            width: 56.0,
+            height: 22.0,
         }
     }
 
@@ -247,6 +291,11 @@ pub struct UiState {
     pub url_focused: bool,
     pub url_selected_all: bool,
     pub cursor_pos: (f32, f32),
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_matches: Vec<Rect>,
+    pub find_index: usize,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl UiState {
@@ -256,7 +305,150 @@ impl UiState {
             url_focused: false,
             url_selected_all: false,
             cursor_pos: (0.0, 0.0),
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
+            clipboard: None,
         }
+    }
+
+    pub fn sanitize_clipboard_text(raw: &str, allow_newlines: bool) -> String {
+        let mut out = String::new();
+        for ch in raw.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch.is_control() && !(allow_newlines && ch == '\n') {
+                continue;
+            }
+            if out.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn ensure_clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            if let Ok(cb) = arboard::Clipboard::new() {
+                self.clipboard = Some(cb);
+            }
+        }
+        self.clipboard.as_mut()
+    }
+
+    pub fn copy_text(&mut self, text: &str) -> bool {
+        let clean = Self::sanitize_clipboard_text(text, true);
+        let Some(cb) = self.ensure_clipboard() else {
+            return false;
+        };
+        cb.set_text(clean).is_ok()
+    }
+
+    pub fn paste_text(&mut self, allow_newlines: bool) -> Option<String> {
+        let cb = self.ensure_clipboard()?;
+        let raw = cb.get_text().ok()?;
+        let clean = Self::sanitize_clipboard_text(&raw, allow_newlines);
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+
+    pub fn append_find_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if self.find_query.len() + ch.len_utf8() > MAX_FIND_BYTES {
+                break;
+            }
+            self.find_query.push(ch);
+        }
+    }
+
+    pub fn update_find_matches(&mut self, texts: &[TextFragment]) {
+        self.find_matches.clear();
+        self.find_index = 0;
+        let q = self.find_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        while start < texts.len() && self.find_matches.len() < 256 {
+            let line_y = texts[start].y;
+            let mut end = start + 1;
+            while end < texts.len() && (texts[end].y - line_y).abs() < 2.5 {
+                end += 1;
+            }
+            let line = &texts[start..end];
+            if line.len() == 1 {
+                if line[0].text.to_ascii_lowercase().contains(&q) {
+                    self.find_matches.push(Rect {
+                        x: line[0].x,
+                        y: line[0].y,
+                        width: line[0].width.max(12.0),
+                        height: line[0].font_size * 1.35,
+                    });
+                }
+            } else {
+                let mut joined = String::new();
+                let mut offsets: Vec<(usize, usize, usize)> = Vec::with_capacity(line.len());
+                for (i, tf) in line.iter().enumerate() {
+                    if i > 0 {
+                        joined.push(' ');
+                    }
+                    let s_off = joined.len();
+                    joined.push_str(&tf.text.to_ascii_lowercase());
+                    let e_off = joined.len();
+                    offsets.push((s_off, e_off, i));
+                }
+                let mut search_from = 0usize;
+                while let Some(pos) = joined[search_from..].find(&q) {
+                    let abs_start = search_from + pos;
+                    let abs_end = abs_start + q.len();
+                    let first_i = offsets
+                        .iter()
+                        .find(|&&(_, e, _)| e > abs_start)
+                        .map(|&(_, _, i)| i)
+                        .unwrap_or(0);
+                    let last_i = offsets
+                        .iter()
+                        .rfind(|&&(s, _, _)| s < abs_end)
+                        .map(|&(_, _, i)| i)
+                        .unwrap_or(first_i);
+                    let min_x = line[first_i].x;
+                    let max_x = line[last_i].x + line[last_i].width.max(12.0);
+                    self.find_matches.push(Rect {
+                        x: min_x,
+                        y: line[first_i].y,
+                        width: (max_x - min_x).max(12.0),
+                        height: line[first_i].font_size * 1.35,
+                    });
+                    if self.find_matches.len() >= 256 {
+                        break;
+                    }
+                    search_from = abs_end.max(search_from + 1);
+                }
+            }
+            start = end;
+        }
+    }
+
+    pub fn step_find(&mut self, forward: bool) -> Option<Rect> {
+        let len = self.find_matches.len();
+        if len == 0 {
+            return None;
+        }
+        self.find_index = if forward {
+            (self.find_index + 1) % len
+        } else {
+            (self.find_index + len - 1) % len
+        };
+        self.find_matches.get(self.find_index).copied()
     }
 
     pub fn sync_url(&mut self, url: &str) {
@@ -276,7 +468,15 @@ impl UiState {
             self.url_input.clear();
             self.url_selected_all = false;
         }
-        self.url_input.push_str(text);
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if self.url_input.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+                break;
+            }
+            self.url_input.push(ch);
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -312,17 +512,162 @@ pub fn render_browser_frame(
     // 1. Web document viewport
     paint_document(&mut canvas, fonts, &tab.layout, tb.viewport, tab.scroll_y);
 
+    // 1b. Keyboard Tab link ring & Find-in-Page match highlights
+    canvas.set_clip(tb.viewport);
+    if let Some(link_idx) = tab.focused_link {
+        if let Some(link) = tab.layout.links.get(link_idx) {
+            let r = Rect {
+                x: tb.viewport.x + link.rect.x - 2.0,
+                y: tb.viewport.y + link.rect.y - tab.scroll_y - 1.0,
+                width: link.rect.width + 4.0,
+                height: link.rect.height + 2.0,
+            };
+            canvas.stroke_rect_outline(r, 1.5, ACCENT);
+        }
+    }
+    if ui.find_open && !ui.find_matches.is_empty() {
+        for (idx, m) in ui.find_matches.iter().enumerate() {
+            let r = Rect {
+                x: tb.viewport.x + m.x - 2.0,
+                y: tb.viewport.y + m.y - tab.scroll_y - 1.0,
+                width: m.width + 4.0,
+                height: m.height + 2.0,
+            };
+            if r.y + r.height < tb.viewport.y || r.y > tb.viewport.y + tb.viewport.height {
+                continue;
+            }
+            let col = if idx == ui.find_index {
+                Color::rgb(250, 204, 21)
+            } else {
+                Color::rgb(139, 92, 246)
+            };
+            canvas.stroke_rect_outline(r, 1.5, col);
+        }
+    }
+    canvas.reset_clip();
+
     // 2. Slim custom scrollbar
     paint_scrollbar(&mut canvas, tb.viewport, tab.layout.content_height, tab.scroll_y);
 
+    // 2b. Floating Find-in-Page bar (Ctrl+F)
+    if ui.find_open {
+        let fr = tb.find_bar_rect();
+        canvas.fill_rounded_rect(fr, 7.0, PILL_BG);
+        canvas.stroke_rect_outline(fr, 1.5, ACCENT);
+        let counter = if ui.find_matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", ui.find_index + 1, ui.find_matches.len())
+        };
+        let label = if ui.find_query.is_empty() {
+            "Find on page...".to_string()
+        } else {
+            ui.find_query.clone()
+        };
+        canvas.set_clip(Rect {
+            x: fr.x + 8.0,
+            y: fr.y + 2.0,
+            width: (fr.width - 70.0).max(40.0),
+            height: fr.height - 4.0,
+        });
+        canvas.draw_text(
+            fonts,
+            &label,
+            fr.x + 10.0,
+            fr.y + 8.0,
+            TextStyle {
+                font_size: 13.0,
+                color: if ui.find_query.is_empty() {
+                    BTN_DISABLED_TEXT
+                } else {
+                    BTN_TEXT
+                },
+                bold: false,
+                mono: false,
+            },
+        );
+        canvas.reset_clip();
+        canvas.draw_text(
+            fonts,
+            &counter,
+            fr.x + fr.width - 56.0,
+            fr.y + 9.0,
+            TextStyle {
+                font_size: 12.0,
+                color: Color::rgb(180, 188, 215),
+                bold: true,
+                mono: true,
+            },
+        );
+    }
+
+    // 2c. Prompt-gated download bar
+    let has_dl_bar = tab.pending_download.is_some();
+    if let Some(dl) = &tab.pending_download {
+        let bar = tb.download_bar_rect();
+        let save_r = tb.download_save_rect();
+        let cancel_r = tb.download_cancel_rect();
+        canvas.fill_rounded_rect(bar, 7.0, PILL_BG);
+        canvas.stroke_rect_outline(bar, 1.0, ACCENT);
+        let kb = (dl.bytes.len() as f32 / 1024.0).max(0.1);
+        let msg = format!("Save {} ({:.1} KiB)?", dl.filename, kb);
+        canvas.set_clip(Rect {
+            x: bar.x + 8.0,
+            y: bar.y + 2.0,
+            width: (save_r.x - bar.x - 14.0).max(40.0),
+            height: bar.height - 4.0,
+        });
+        canvas.draw_text(
+            fonts,
+            &msg,
+            bar.x + 10.0,
+            bar.y + 8.0,
+            TextStyle {
+                font_size: 12.0,
+                color: BTN_TEXT,
+                bold: false,
+                mono: false,
+            },
+        );
+        canvas.reset_clip();
+        canvas.fill_rounded_rect(save_r, 5.0, Color::rgb(16, 130, 88));
+        canvas.draw_text(
+            fonts,
+            "Save",
+            save_r.x + 12.0,
+            save_r.y + 4.0,
+            TextStyle {
+                font_size: 12.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: false,
+            },
+        );
+        canvas.fill_rounded_rect(cancel_r, 5.0, BTN_BG);
+        canvas.draw_text(
+            fonts,
+            "Cancel",
+            cancel_r.x + 7.0,
+            cancel_r.y + 4.0,
+            TextStyle {
+                font_size: 12.0,
+                color: BTN_TEXT,
+                bold: false,
+                mono: false,
+            },
+        );
+    }
+
     // 3. Bottom-left link or status preview pill + opt-in Vault Autofill banner
-    if let Some(href) = &tab.hovered_link {
-        paint_bottom_pill(&mut canvas, fonts, tb.viewport, href);
-    } else if tab.loading && !tab.status_text.is_empty() {
-        paint_bottom_pill(&mut canvas, fonts, tb.viewport, &tab.status_text);
+    if !has_dl_bar {
+        if let Some(href) = &tab.hovered_link {
+            paint_bottom_pill(&mut canvas, fonts, tb.viewport, href);
+        } else if tab.loading && !tab.status_text.is_empty() {
+            paint_bottom_pill(&mut canvas, fonts, tb.viewport, &tab.status_text);
+        }
     }
     if let Some(cand) = &tab.forms.autofill {
-        let ar = tb.autofill_rect();
+        let ar = tb.autofill_rect(has_dl_bar);
         let bg = if ar.contains(ui.cursor_pos.0, ui.cursor_pos.1) {
             Color::rgb(139, 92, 246)
         } else {
@@ -733,5 +1078,78 @@ mod tests {
             tb.hit_test(10.0, CHROME_HEIGHT + tb.viewport.height + 10.0),
             UiAction::DevToolsPanel(DevToolsAction::SwitchTab(crate::devtools::DevToolsTab::Elements))
         );
+    }
+
+    #[test]
+    fn sanitizes_clipboard_and_cycles_find_matches() {
+        let dirty = "hello\x00\x07\r\nworld";
+        assert_eq!(UiState::sanitize_clipboard_text(dirty, false), "helloworld");
+        assert_eq!(UiState::sanitize_clipboard_text(dirty, true), "hello\nworld");
+
+        let huge = "a".repeat(MAX_PASTE_BYTES + 128);
+        assert_eq!(UiState::sanitize_clipboard_text(&huge, false).len(), MAX_PASTE_BYTES);
+
+        let mut ui = UiState::new("about:nihility");
+        let texts = vec![
+            TextFragment {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                text: "Privacy Shield".to_string(),
+                color: Color::WHITE,
+                font_size: 14.0,
+                bold: false,
+                underline: false,
+                mono: false,
+            },
+            TextFragment {
+                x: 10.0,
+                y: 60.0,
+                width: 90.0,
+                text: "Another shield match".to_string(),
+                color: Color::WHITE,
+                font_size: 14.0,
+                bold: false,
+                underline: false,
+                mono: false,
+            },
+        ];
+        ui.find_query = "shield".to_string();
+        ui.update_find_matches(&texts);
+        assert_eq!(ui.find_matches.len(), 2);
+        assert_eq!(ui.find_index, 0);
+        let second = ui.step_find(true).unwrap();
+        assert_eq!(second.y, 60.0);
+        let wrapped = ui.step_find(true).unwrap();
+        assert_eq!(wrapped.y, 20.0);
+
+        let split_line = vec![
+            TextFragment {
+                x: 10.0,
+                y: 20.0,
+                width: 40.0,
+                text: "Private".to_string(),
+                color: Color::WHITE,
+                font_size: 14.0,
+                bold: false,
+                underline: false,
+                mono: false,
+            },
+            TextFragment {
+                x: 56.0,
+                y: 20.0,
+                width: 50.0,
+                text: "Browser".to_string(),
+                color: Color::WHITE,
+                font_size: 14.0,
+                bold: false,
+                underline: false,
+                mono: false,
+            },
+        ];
+        ui.find_query = "private browser".to_string();
+        ui.update_find_matches(&split_line);
+        assert_eq!(ui.find_matches.len(), 1);
+        assert!((ui.find_matches[0].width - 96.0).abs() < 0.1);
     }
 }

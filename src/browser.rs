@@ -1,6 +1,9 @@
 use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
 use crate::dom::{parse_html, Document, NodeId, ScriptSource};
+use crate::downloads::{
+    default_downloads_dir, write_confirmed_download, PendingDownload,
+};
 use crate::forms::{FormControlKind, FormMethod, FormState};
 use crate::image_cache::{decode_image_bytes, ImageCache, MAX_IMAGE_BYTES};
 use crate::importer::{
@@ -64,6 +67,12 @@ pub enum FetchOutcome {
         url: Url,
         reason: BlockReason,
     },
+    DownloadOffer {
+        url: Url,
+        pending: PendingDownload,
+        status: u16,
+        set_cookies: Vec<(Url, String)>,
+    },
 }
 
 impl std::fmt::Debug for StyleTree {
@@ -92,6 +101,8 @@ pub struct TabState {
     pub scroll_y: f32,
     pub loading: bool,
     pub hovered_link: Option<String>,
+    pub focused_link: Option<usize>,
+    pub pending_download: Option<PendingDownload>,
     pub network_log: Vec<NetworkEntry>,
     pub console_logs: Vec<ConsoleEntry>,
     active_request_id: u64,
@@ -119,6 +130,8 @@ impl TabState {
             scroll_y: 0.0,
             loading: false,
             hovered_link: None,
+            focused_link: None,
+            pending_download: None,
             network_log: Vec::new(),
             console_logs: Vec::new(),
             active_request_id: 0,
@@ -529,7 +542,6 @@ impl BrowserState {
         viewport_w: f32,
     ) {
         let tab_idx = self.active_tab;
-        self.tabs[tab_idx].scroll_y = 0.0;
         self.tabs[tab_idx].hovered_link = None;
 
         if self.handle_internal_action(&url, fonts, viewport_w) {
@@ -686,9 +698,12 @@ impl BrowserState {
                             tab.console_logs.clear();
                             tab.page_images.clear();
                             tab.media.reset();
+                tab.focused_link = None;
                             tab.external_css.clear();
                             tab.script = None;
                             tab.forms.reset();
+                            tab.focused_link = None;
+                            tab.pending_download = None;
                         }
                         self.image_cache.clear();
                         self.cookie_jar.clear();
@@ -1085,6 +1100,110 @@ impl BrowserState {
         tab.clamp_scroll(viewport_h);
     }
 
+    pub fn scroll_rect_into_view(&mut self, rect_y: f32, rect_h: f32, viewport_h: f32) {
+        if !rect_y.is_finite() || !rect_h.is_finite() || viewport_h <= 0.0 {
+            return;
+        }
+        let tab = self.active_mut();
+        let top = tab.scroll_y;
+        let bottom = top + viewport_h;
+        if rect_y < top + 20.0 {
+            tab.scroll_y = (rect_y - 40.0).max(0.0);
+        } else if rect_y + rect_h > bottom - 20.0 {
+            tab.scroll_y = (rect_y + rect_h - viewport_h + 40.0).max(0.0);
+        }
+        tab.clamp_scroll(viewport_h);
+    }
+
+    pub fn cycle_page_focus(
+        &mut self,
+        forward: bool,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let vault_snapshot = self.vault.clone();
+        let tab = &mut self.tabs[self.active_tab];
+        let ctrl_count = tab.layout.control_hits.len();
+        let link_count = tab.layout.links.len();
+        let total = ctrl_count + link_count;
+        if total == 0 {
+            return;
+        }
+
+        let current_slot = if let Some(fid) = tab.forms.focused {
+            tab.layout.control_hits.iter().position(|c| c.node_id == fid)
+        } else {
+            tab.focused_link.map(|li| ctrl_count + li)
+        };
+
+        let next_slot = match current_slot {
+            Some(idx) if forward => (idx + 1) % total,
+            Some(idx) => (idx + total - 1) % total,
+            None if forward => 0,
+            None => total - 1,
+        };
+
+        let target_rect = if next_slot < ctrl_count {
+            let hit = &tab.layout.control_hits[next_slot];
+            let url_clone = tab.current_url.clone();
+            tab.forms.focus_control(hit.node_id);
+            if matches!(
+                hit.kind,
+                FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea
+            ) {
+                tab.forms
+                    .update_autofill_offer(&tab.doc, &url_clone, &vault_snapshot);
+            } else {
+                tab.forms.autofill = None;
+            }
+            tab.focused_link = None;
+            hit.rect
+        } else {
+            let link_idx = next_slot - ctrl_count;
+            tab.forms.focused = None;
+            tab.forms.autofill = None;
+            tab.focused_link = Some(link_idx);
+            tab.layout.links[link_idx].rect
+        };
+
+        self.relayout(fonts, viewport_w, viewport_h);
+        self.scroll_rect_into_view(target_rect.y, target_rect.height, viewport_h);
+    }
+
+    pub fn confirm_pending_download(&mut self) {
+        let Some(dl) = self.active_mut().pending_download.take() else {
+            return;
+        };
+        let filename = dl.filename.clone();
+        match default_downloads_dir().and_then(|dir| write_confirmed_download(&dl, &dir)) {
+            Ok(saved_path) => {
+                let msg = format!("Saved download: {}", saved_path.display());
+                let tab = self.active_mut();
+                tab.status_text = format!("Saved {filename}");
+                tab.console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Info,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                let tab = self.active_mut();
+                tab.status_text = err.clone();
+                tab.console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Error,
+                    message: format!("Download save failed: {err}"),
+                });
+            }
+        }
+    }
+
+    pub fn dismiss_pending_download(&mut self) {
+        if let Some(dl) = self.active_mut().pending_download.take() {
+            let tab = self.active_mut();
+            tab.status_text = format!("Cancelled {}", dl.filename);
+        }
+    }
+
     pub fn dispatch_click_event(&mut self, node_id: NodeId, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         let tab_idx = self.active_tab;
         let dirty = if let Some(rt) = &mut self.tabs[tab_idx].script {
@@ -1152,6 +1271,7 @@ impl BrowserState {
                 tab.page_title = t;
             }
             tab.doc = new_doc;
+            tab.focused_link = None;
             tab.styles = compute_styles(&tab.doc, &tab.external_css);
             tab.forms.sync_from_dom(&tab.doc);
             tab.layout = layout_document_full(
@@ -1257,6 +1377,8 @@ impl BrowserState {
                 tab.media
                     .populate(&tab.doc, &tab.current_url, &media, &media_errors);
                 tab.forms.reset();
+                tab.focused_link = None;
+                tab.scroll_y = 0.0;
                 tab.forms.sync_from_dom(&tab.doc);
                 tab.network_log = network_log;
                 tab.network_log.extend(extra_net);
@@ -1266,6 +1388,33 @@ impl BrowserState {
                 if push_history {
                     tab.push_history_url(final_url);
                 }
+            }
+            Ok(FetchOutcome::DownloadOffer {
+                url,
+                pending,
+                status,
+                set_cookies,
+            }) => {
+                self.cookie_jar.apply_set_cookies(&set_cookies);
+                let kb = (pending.bytes.len() as f32 / 1024.0).max(0.1);
+                let msg = format!(
+                    "Download ready: {} ({:.1} KiB, {}) — click Save to store in Downloads",
+                    pending.filename, kb, pending.mime
+                );
+                let tab = &mut self.tabs[tab_idx];
+                tab.network_log.push(NetworkEntry {
+                    kind: "DL",
+                    status: status.to_string(),
+                    blocked: false,
+                    url: url.as_str().to_string(),
+                });
+                tab.console_logs.push(ConsoleEntry {
+                    level: ConsoleLevel::Info,
+                    message: msg,
+                });
+                tab.status_text = format!("Download ready: {}", pending.filename);
+                tab.pending_download = Some(pending);
+                return;
             }
             Ok(FetchOutcome::Blocked { url, reason }) => {
                 self.shield.record_block(&url, &reason);
@@ -1281,6 +1430,9 @@ impl BrowserState {
                 tab.script = None;
                 tab.page_images.clear();
                 tab.media.reset();
+                tab.forms.reset();
+                tab.focused_link = None;
+                tab.scroll_y = 0.0;
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
                     status: "BLOCKED".to_string(),
@@ -1309,6 +1461,9 @@ impl BrowserState {
                 tab.script = None;
                 tab.page_images.clear();
                 tab.media.reset();
+                tab.forms.reset();
+                tab.focused_link = None;
+                tab.scroll_y = 0.0;
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
                     status: "ERR".to_string(),
@@ -1354,6 +1509,14 @@ pub fn load_page_with_options(
 ) -> Result<FetchOutcome, String> {
     match fetch_document_with_options(url, policy, jar_snapshot, is_same_site, post_form_body)? {
         Ok(resp) => {
+            if let Some(pending) = resp.download {
+                return Ok(FetchOutcome::DownloadOffer {
+                    url: resp.final_url,
+                    pending,
+                    status: resp.status,
+                    set_cookies: resp.set_cookies,
+                });
+            }
             let mut network_log = vec![NetworkEntry {
                 kind: if post_form_body.is_some() { "POST" } else { "DOC" },
                 status: resp.status.to_string(),

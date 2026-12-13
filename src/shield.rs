@@ -161,8 +161,40 @@ pub fn is_loopback_host(host: Option<&str>) -> bool {
     let Some(h) = host else {
         return false;
     };
-    let clean = h.trim_end_matches('.');
-    matches!(clean, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    let clean = h.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+    if matches!(clean.as_str(), "localhost" | "127.0.0.1" | "::1") || clean.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Detect loopback, link-local (metadata), private RFC1918/ULA, or unspecified IP/host targets.
+pub fn is_private_or_loopback_host(host: Option<&str>) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let Some(h) = host else {
+        return false;
+    };
+    let clean = h.trim_end_matches('.').trim_matches(['[', ']']);
+    let Ok(ip) = clean.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
 }
 
 fn matches_domain_list(host: &str, list: &[&str]) -> bool {

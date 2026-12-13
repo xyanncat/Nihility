@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -11,6 +11,7 @@ keywords = ["browser", "privacy", "engine", "html", "css"]
 categories = ["web-programming", "gui"]
 
 [dependencies]
+arboard = "3"
 boa_engine = "0.22"
 boa_gc = "0.22"
 fontdb = "0.24"

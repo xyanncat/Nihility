@@ -160,6 +160,35 @@ impl FormState {
         ctrl.text.pop().is_some()
     }
 
+    /// Return focused field value for Ctrl+C/X, blocking Password fields to prevent secret leakage.
+    pub fn focused_copy_text(&self) -> Option<String> {
+        let fid = self.focused?;
+        let ctrl = self.controls.get(&fid)?;
+        match ctrl.kind {
+            FormControlKind::Text | FormControlKind::Textarea => Some(ctrl.text.clone()),
+            FormControlKind::Password | FormControlKind::Checkbox | FormControlKind::SubmitButton => {
+                None
+            }
+        }
+    }
+
+    pub fn clear_focused(&mut self) -> bool {
+        let Some(fid) = self.focused else {
+            return false;
+        };
+        let Some(ctrl) = self.controls.get_mut(&fid) else {
+            return false;
+        };
+        if matches!(ctrl.kind, FormControlKind::Text | FormControlKind::Textarea)
+            && !ctrl.text.is_empty()
+        {
+            ctrl.text.clear();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Find an opt-in Vault autofill candidate when focusing a form on a matching HTTPS/loopback host.
     pub fn update_autofill_offer(
         &mut self,

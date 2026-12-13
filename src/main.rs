@@ -2,6 +2,7 @@ mod browser;
 mod cookies;
 mod devtools;
 mod dom;
+mod downloads;
 mod forms;
 mod image_cache;
 mod importer;
@@ -108,6 +109,11 @@ impl NihilityApp {
         let url_str = active.current_url.as_str().to_string();
         let title = active.page_title.clone();
         self.ui.sync_url(&url_str);
+        if self.ui.find_open {
+            self.ui.update_find_matches(&active.layout.texts);
+        } else if !self.ui.find_matches.is_empty() {
+            self.ui.find_matches.clear();
+        }
         if let Some(win) = &self.window {
             win.set_title(&format!("{title} — Nihility"));
             win.request_redraw();
@@ -145,8 +151,24 @@ impl NihilityApp {
                 win.set_cursor(Cursor::Icon(CursorIcon::Default));
             }
             UiAction::Viewport => {
+                let has_dl = self.browser.active().pending_download.is_some();
+                if has_dl
+                    && (tb.download_save_rect().contains(mx, my)
+                        || tb.download_cancel_rect().contains(mx, my))
+                {
+                    self.browser.active_mut().hovered_link = None;
+                    win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
+                    return;
+                }
+                if (has_dl && tb.download_bar_rect().contains(mx, my))
+                    || (self.ui.find_open && tb.find_bar_rect().contains(mx, my))
+                {
+                    self.browser.active_mut().hovered_link = None;
+                    win.set_cursor(Cursor::Icon(CursorIcon::Text));
+                    return;
+                }
                 if self.browser.active().forms.autofill.is_some()
-                    && tb.autofill_rect().contains(mx, my)
+                    && tb.autofill_rect(has_dl).contains(mx, my)
                 {
                     self.browser.active_mut().hovered_link = None;
                     win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
@@ -369,6 +391,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                     }
                     UiAction::UrlBar => {
+                        self.ui.find_open = false;
                         let already_focused = self.ui.url_focused;
                         let url_now = self.browser.active().current_url.as_str().to_string();
                         self.ui.focus_url_bar(&url_now);
@@ -415,8 +438,23 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     UiAction::Viewport => {
                         self.ui.url_focused = false;
                         self.ui.url_selected_all = false;
+                        let has_dl = self.browser.active().pending_download.is_some();
+                        if has_dl && tb.download_bar_rect().contains(mx, my) {
+                            if tb.download_save_rect().contains(mx, my) {
+                                self.browser.confirm_pending_download();
+                                self.sync_window_and_redraw();
+                            } else if tb.download_cancel_rect().contains(mx, my) {
+                                self.browser.dismiss_pending_download();
+                                self.sync_window_and_redraw();
+                            }
+                            return;
+                        }
+                        if self.ui.find_open && tb.find_bar_rect().contains(mx, my) {
+                            self.browser.active_mut().forms.focused = None;
+                            return;
+                        }
                         if self.browser.active().forms.autofill.is_some()
-                            && tb.autofill_rect().contains(mx, my)
+                            && tb.autofill_rect(has_dl).contains(mx, my)
                         {
                             self.browser.apply_autofill(&self.fonts, vw, vh);
                             if let Some(win) = &self.window {
@@ -430,6 +468,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         if let Some((node_id, kind)) =
                             self.browser.active().layout.hit_test_control(doc_x, doc_y)
                         {
+                            self.ui.find_open = false;
                             self.browser
                                 .handle_control_click(node_id, kind, &self.proxy, &self.fonts, vw, vh);
                             if kind != FormControlKind::SubmitButton {
@@ -557,6 +596,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 }
                 if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("l"))
                 {
+                    self.ui.find_open = false;
                     let url_now = self.browser.active().current_url.as_str().to_string();
                     self.ui.focus_url_bar(&url_now);
                     if let Some(win) = &self.window {
@@ -568,21 +608,218 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("r")))
                     || event.logical_key == Key::Named(NamedKey::F5)
                 {
+                    self.ui.url_focused = false;
                     let (vw, _) = self.viewport_dims();
                     self.browser.reload(&self.proxy, &self.fonts, vw);
                     self.sync_window_and_redraw();
                     return;
                 }
                 if alt && event.logical_key == Key::Named(NamedKey::ArrowLeft) {
+                    self.ui.url_focused = false;
                     let (vw, _) = self.viewport_dims();
                     self.browser.go_back(&self.proxy, &self.fonts, vw);
                     self.sync_window_and_redraw();
                     return;
                 }
                 if alt && event.logical_key == Key::Named(NamedKey::ArrowRight) {
+                    self.ui.url_focused = false;
                     let (vw, _) = self.viewport_dims();
                     self.browser.go_forward(&self.proxy, &self.fonts, vw);
                     self.sync_window_and_redraw();
+                    return;
+                }
+                if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f"))
+                {
+                    self.ui.url_focused = false;
+                    if self.browser.active().forms.focused.is_some() {
+                        let (vw, vh) = self.viewport_dims();
+                        self.browser.active_mut().forms.focused = None;
+                        self.browser.active_mut().forms.autofill = None;
+                        self.browser.relayout(&self.fonts, vw, vh);
+                    }
+                    self.ui.find_open = true;
+                    self.ui.update_find_matches(&self.browser.active().layout.texts);
+                    if let Some(first) = self.ui.find_matches.first().copied() {
+                        let (_, vh) = self.viewport_dims();
+                        self.browser.scroll_rect_into_view(first.y, first.height, vh);
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                if event.logical_key == Key::Named(NamedKey::F3) {
+                    if !self.ui.find_matches.is_empty() {
+                        if let Some(hit) = self.ui.step_find(!shift) {
+                            let (_, vh) = self.viewport_dims();
+                            self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
+                        }
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
+                {
+                    if let Some(fid) = self.browser.active().forms.focused {
+                        if let Some(ft) = self.browser.active().forms.focused_copy_text() {
+                            if self.ui.copy_text(&ft) {
+                                self.browser.active_mut().status_text =
+                                    "Copied to clipboard".to_string();
+                            }
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        let _ = fid;
+                        return;
+                    }
+                    let to_copy = if self.ui.url_focused {
+                        Some(self.ui.url_input.clone())
+                    } else if self.ui.find_open && !self.ui.find_query.is_empty() {
+                        Some(self.ui.find_query.clone())
+                    } else {
+                        self.browser
+                            .active()
+                            .hovered_link
+                            .clone()
+                            .or_else(|| Some(self.browser.active().current_url.as_str().to_string()))
+                    };
+                    if let Some(txt) = to_copy {
+                        if self.ui.copy_text(&txt) {
+                            self.browser.active_mut().status_text = "Copied to clipboard".to_string();
+                        }
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("x"))
+                {
+                    if self.ui.url_focused {
+                        let cur = self.ui.url_input.clone();
+                        let _ = self.ui.copy_text(&cur);
+                        self.ui.url_input.clear();
+                        self.ui.url_selected_all = false;
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
+                    if let Some(ft) = self.browser.active().forms.focused_copy_text() {
+                        let _ = self.ui.copy_text(&ft);
+                        if self.browser.active_mut().forms.clear_focused() {
+                            let (vw, vh) = self.viewport_dims();
+                            self.browser.relayout(&self.fonts, vw, vh);
+                        }
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
+                    return;
+                }
+                if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                {
+                    if self.ui.url_focused {
+                        if let Some(pasted) = self.ui.paste_text(false) {
+                            self.ui.push_text(&pasted);
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(fid) = self.browser.active().forms.focused {
+                        let allow_nl = self
+                            .browser
+                            .active()
+                            .forms
+                            .controls
+                            .get(&fid)
+                            .is_some_and(|c| c.kind == FormControlKind::Textarea);
+                        if let Some(pasted) = self.ui.paste_text(allow_nl) {
+                            if self.browser.active_mut().forms.push_text_to_focused(&pasted) {
+                                let (vw, vh) = self.viewport_dims();
+                                self.browser.relayout(&self.fonts, vw, vh);
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if self.ui.find_open {
+                        if let Some(pasted) = self.ui.paste_text(false) {
+                            self.ui.append_find_text(&pasted);
+                            self.ui.update_find_matches(&self.browser.active().layout.texts);
+                            if let Some(first) = self.ui.find_matches.first().copied() {
+                                let (_, vh) = self.viewport_dims();
+                                self.browser.scroll_rect_into_view(first.y, first.height, vh);
+                            }
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        return;
+                    }
+                    return;
+                }
+                if !ctrl && !alt && event.logical_key == Key::Named(NamedKey::Tab) {
+                    self.ui.url_focused = false;
+                    self.ui.find_open = false;
+                    let (vw, vh) = self.viewport_dims();
+                    self.browser.cycle_page_focus(!shift, &self.fonts, vw, vh);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                if self.ui.find_open && !self.ui.url_focused && self.browser.active().forms.focused.is_none()
+                {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.ui.find_open = false;
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if let Some(hit) = self.ui.step_find(!shift) {
+                                let (_, vh) = self.viewport_dims();
+                                self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
+                            }
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.ui.find_query.pop();
+                            self.ui.update_find_matches(&self.browser.active().layout.texts);
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        _ => {
+                            if !ctrl && !alt {
+                                if let Some(txt) = &event.text {
+                                    self.ui.append_find_text(txt);
+                                    self.ui
+                                        .update_find_matches(&self.browser.active().layout.texts);
+                                    if let Some(first) = self.ui.find_matches.first().copied() {
+                                        let (_, vh) = self.viewport_dims();
+                                        self.browser
+                                            .scroll_rect_into_view(first.y, first.height, vh);
+                                    }
+                                    if let Some(win) = &self.window {
+                                        win.request_redraw();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
 
@@ -638,16 +875,24 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 if self.browser.active().forms.focused.is_some() {
                     let (vw, vh) = self.viewport_dims();
                     let focused_id = self.browser.active().forms.focused.unwrap();
-                    let is_textarea = self
+                    let focused_kind = self
                         .browser
                         .active()
                         .forms
                         .controls
                         .get(&focused_id)
-                        .map(|c| c.kind == FormControlKind::Textarea)
-                        .unwrap_or(false);
+                        .map(|c| c.kind);
+                    let is_textarea = focused_kind == Some(FormControlKind::Textarea);
+                    let is_checkbox = focused_kind == Some(FormControlKind::Checkbox);
                     match &event.logical_key {
-                        Key::Named(NamedKey::Enter) if !is_textarea => {
+                        Key::Named(NamedKey::Space) if is_checkbox => {
+                            self.browser.active_mut().forms.toggle_checkbox(focused_id);
+                            self.browser.relayout(&self.fonts, vw, vh);
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) if !is_textarea && !is_checkbox => {
                             self.browser
                                 .submit_form(focused_id, &self.proxy, &self.fonts, vw);
                             self.sync_window_and_redraw();
@@ -693,6 +938,24 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 let (_, vh) = self.viewport_dims();
                 let active_scroll = self.browser.active().scroll_y;
                 let active_h = self.browser.active().layout.content_height;
+                if event.logical_key == Key::Named(NamedKey::Enter) {
+                    if let Some(link_idx) = self.browser.active().focused_link {
+                        if let Some(href) = self
+                            .browser
+                            .active()
+                            .layout
+                            .links
+                            .get(link_idx)
+                            .map(|l| l.href.clone())
+                        {
+                            let (vw, _) = self.viewport_dims();
+                            self.browser
+                                .navigate_viewport_link(&href, &self.proxy, &self.fonts, vw);
+                            self.sync_window_and_redraw();
+                            return;
+                        }
+                    }
+                }
                 let delta = match &event.logical_key {
                     Key::Named(NamedKey::ArrowDown) => Some(48.0),
                     Key::Named(NamedKey::ArrowUp) => Some(-48.0),
@@ -860,6 +1123,20 @@ fn run_headless_check(target: &str) -> Result<(), String> {
         }
         FetchOutcome::Blocked { url, reason } => {
             println!("HEADLESS_BLOCKED url={} reason={:?}", url, reason.to_string());
+        }
+        FetchOutcome::DownloadOffer {
+            url,
+            pending,
+            status,
+            ..
+        } => {
+            println!(
+                "HEADLESS_DOWNLOAD url={} status={} filename={:?} bytes={}",
+                url,
+                status,
+                pending.filename,
+                pending.bytes.len()
+            );
         }
     }
     Ok(())

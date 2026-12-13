@@ -1,5 +1,10 @@
 use crate::cookies::CookieJar;
-use crate::shield::{is_loopback_host, BlockReason, ShieldPolicy, ShieldState};
+use crate::downloads::{
+    infer_download_filename, should_offer_download, PendingDownload, MAX_DOWNLOAD_BYTES,
+};
+use crate::shield::{
+    is_loopback_host, is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState,
+};
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +19,7 @@ pub struct ResourceResponse {
     pub status: u16,
     pub body: String,
     pub set_cookies: Vec<(Url, String)>,
+    pub download: Option<PendingDownload>,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +27,7 @@ pub struct BinaryResource {
     pub final_url: Url,
     pub status: u16,
     pub content_type: Option<String>,
+    pub content_disposition: Option<String>,
     pub bytes: Vec<u8>,
     pub set_cookies: Vec<(Url, String)>,
 }
@@ -150,9 +157,12 @@ pub fn fetch_document_with_options(
                 status: 200,
                 body,
                 set_cookies: Vec::new(),
+                download: None,
             }))
         }
-        "http" | "https" => fetch_http_checked(url, &checker, jar_snapshot, is_same_site, post_form_body),
+        "http" | "https" => {
+            fetch_http_checked(url, &checker, jar_snapshot, is_same_site, post_form_body, true, true)
+        }
         scheme => Ok(Err((
             url.clone(),
             BlockReason::UnsupportedScheme(scheme.to_string()),
@@ -186,6 +196,16 @@ pub fn fetch_text_subresource(
             )),
         )));
     }
+    let base_is_public_web = matches!(base_url.scheme(), "http" | "https")
+        && !is_private_or_loopback_host(base_url.host_str());
+    if base_is_public_web && is_private_or_loopback_host(target_url.host_str()) {
+        return Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(format!(
+                "public origin cannot access private/loopback {kind_label}"
+            )),
+        )));
+    }
     let checker = ShieldState {
         policy: policy.clone(),
         ..Default::default()
@@ -204,11 +224,12 @@ pub fn fetch_text_subresource(
                 status: 200,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
                 set_cookies: Vec::new(),
+                download: None,
             }))
         }
         "http" | "https" => {
             let same_site = base_url.origin() == target_url.origin();
-            fetch_http_checked(target_url, &checker, jar_snapshot, same_site, None)
+            fetch_http_checked(target_url, &checker, jar_snapshot, same_site, None, false, false)
         }
         other => Ok(Err((
             target_url.clone(),
@@ -254,6 +275,7 @@ pub fn fetch_binary_subresource(
             final_url: target_url.clone(),
             status: 200,
             content_type,
+            content_disposition: None,
             bytes,
             set_cookies: Vec::new(),
         }));
@@ -265,6 +287,17 @@ pub fn fetch_binary_subresource(
             target_url.clone(),
             BlockReason::UnsafeOriginTransition(
                 "web page cannot load local file:// image".to_string(),
+            ),
+        )));
+    }
+    if base_is_web
+        && !is_private_or_loopback_host(base_url.host_str())
+        && is_private_or_loopback_host(target_url.host_str())
+    {
+        return Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(
+                "public origin cannot load private/loopback subresource".to_string(),
             ),
         )));
     }
@@ -287,6 +320,7 @@ pub fn fetch_binary_subresource(
                 final_url: target_url.clone(),
                 status: 200,
                 content_type: None,
+                content_disposition: None,
                 bytes,
                 set_cookies: Vec::new(),
             }))
@@ -301,6 +335,8 @@ pub fn fetch_binary_subresource(
                 &empty_jar,
                 true,
                 None,
+                false,
+                false,
             )
         }
         scheme => Ok(Err((
@@ -310,12 +346,15 @@ pub fn fetch_binary_subresource(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_http_checked(
     initial_url: &Url,
     checker: &ShieldState,
     jar_snapshot: &CookieJar,
     is_same_site: bool,
     post_form_body: Option<&str>,
+    allow_download: bool,
+    is_top_level: bool,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
     match fetch_http_bytes_checked(
         initial_url,
@@ -325,17 +364,47 @@ fn fetch_http_checked(
         jar_snapshot,
         is_same_site,
         post_form_body,
+        allow_download,
+        is_top_level,
     )? {
-        Ok(bin) => Ok(Ok(ResourceResponse {
-            final_url: bin.final_url,
-            status: bin.status,
-            body: String::from_utf8_lossy(&bin.bytes).into_owned(),
-            set_cookies: bin.set_cookies,
-        })),
+        Ok(bin) => {
+            if allow_download
+                && should_offer_download(
+                    bin.content_type.as_deref(),
+                    bin.content_disposition.as_deref(),
+                )
+            {
+                let filename =
+                    infer_download_filename(&bin.final_url, bin.content_disposition.as_deref());
+                let mime = bin
+                    .content_type
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                return Ok(Ok(ResourceResponse {
+                    final_url: bin.final_url.clone(),
+                    status: bin.status,
+                    body: String::new(),
+                    set_cookies: bin.set_cookies,
+                    download: Some(PendingDownload {
+                        url: bin.final_url,
+                        filename,
+                        mime,
+                        bytes: bin.bytes,
+                    }),
+                }));
+            }
+            Ok(Ok(ResourceResponse {
+                final_url: bin.final_url,
+                status: bin.status,
+                body: String::from_utf8_lossy(&bin.bytes).into_owned(),
+                set_cookies: bin.set_cookies,
+                download: None,
+            }))
+        }
         Err(blocked) => Ok(Err(blocked)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_http_bytes_checked(
     initial_url: &Url,
     checker: &ShieldState,
@@ -344,6 +413,8 @@ fn fetch_http_bytes_checked(
     jar_snapshot: &CookieJar,
     initial_same_site: bool,
     initial_post_body: Option<&str>,
+    allow_download: bool,
+    is_top_level: bool,
 ) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
     let agent = build_agent();
     let mut current_url = initial_url.clone();
@@ -351,16 +422,17 @@ fn fetch_http_bytes_checked(
     let mut collected_cookies = Vec::new();
     let mut post_body = initial_post_body.map(str::to_string);
     let allow_loopback = is_loopback_host(initial_url.host_str());
+    let origin_is_private = is_private_or_loopback_host(initial_url.host_str());
 
     for hop in 0..=MAX_REDIRECTS {
         let same_site = initial_same_site && current_url.origin() == initial_url.origin();
-        let is_top_level_get = post_body.is_none();
+        let is_top_level_get = is_top_level && post_body.is_none();
         let cookie_hdr = local_jar.cookie_header_for(&current_url, same_site, is_top_level_get);
 
         let mut resp = if let Some(body) = &post_body {
             let mut req = agent
                 .post(current_url.as_str())
-                .header("User-Agent", "Nihility/0.3 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.6 (Private; Rust)")
                 .header("Accept", accept_header)
                 .header("Content-Type", "application/x-www-form-urlencoded");
             if let Some(c) = &cookie_hdr {
@@ -371,7 +443,7 @@ fn fetch_http_bytes_checked(
         } else {
             let mut req = agent
                 .get(current_url.as_str())
-                .header("User-Agent", "Nihility/0.3 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.6 (Private; Rust)")
                 .header("Accept", accept_header);
             if let Some(c) = &cookie_hdr {
                 req = req.header("Cookie", c);
@@ -405,6 +477,14 @@ fn fetch_http_bytes_checked(
             if let Err(reason) = checker.check_url_with_loopback(&next_url, allow_loopback) {
                 return Ok(Err((next_url, reason)));
             }
+            if !origin_is_private && is_private_or_loopback_host(next_url.host_str()) {
+                return Ok(Err((
+                    next_url,
+                    BlockReason::UnsafeOriginTransition(
+                        "public origin cannot redirect to private/loopback host".to_string(),
+                    ),
+                )));
+            }
             if !matches!(next_url.scheme(), "http" | "https") {
                 return Ok(Err((
                     next_url.clone(),
@@ -426,18 +506,34 @@ fn fetch_http_bytes_checked(
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let content_disposition = resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let effective_limit = if allow_download
+            && should_offer_download(content_type.as_deref(), content_disposition.as_deref())
+        {
+            MAX_DOWNLOAD_BYTES
+        } else {
+            max_bytes
+        };
 
         let bytes = resp
             .body_mut()
             .with_config()
-            .limit(max_bytes as u64)
+            .limit(effective_limit as u64)
             .read_to_vec()
-            .map_err(|e| format!("Failed to read response body (max {max_bytes} bytes): {e}"))?;
+            .map_err(|e| {
+                format!("Failed to read response body (max {effective_limit} bytes): {e}")
+            })?;
 
         return Ok(Ok(BinaryResource {
             final_url: current_url,
             status,
             content_type,
+            content_disposition,
             bytes,
             set_cookies: collected_cookies,
         }));
@@ -457,6 +553,7 @@ fn fetch_about(url: &Url) -> ResourceResponse {
         status: 200,
         body,
         set_cookies: Vec::new(),
+        download: None,
     }
 }
 
@@ -530,7 +627,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.5 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.6 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
@@ -559,6 +656,9 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
         <li><code>Ctrl + T</code> / <code>Ctrl + W</code> / <code>Ctrl + Tab</code> — Open, close, and switch tabs</li>
         <li><code>F12</code> / <code>Ctrl + Shift + I</code> — Toggle Developer Tools (Elements, Network, Console)</li>
         <li><code>Ctrl + L</code> — Focus address bar (supports <code>import-logins:PATH</code>)</li>
+        <li><code>Ctrl + F</code> / <code>F3</code> — Find on page</li>
+        <li><code>Ctrl + C</code> / <code>Ctrl + V</code> — Clipboard copy and paste</li>
+        <li><code>Tab</code> / <code>Shift + Tab</code> — Focus forms and links</li>
         <li><code>Alt + Left</code> / <code>Alt + Right</code> — Back and forward</li>
         <li><code>F5</code> / <code>Ctrl + R</code> — Reload</li>
       </ul>
@@ -621,13 +721,16 @@ mod tests {
         assert!(matches!(res, Err((_, BlockReason::AdOrTracker(_)))));
 
         let base = Url::parse("https://example.com/").unwrap();
-        let css = vec![Url::parse("file:///etc/passwd").unwrap()];
+        let css = vec![
+            Url::parse("file:///etc/passwd").unwrap(),
+            Url::parse("https://169.254.169.254/latest/meta-data").unwrap(),
+            Url::parse("https://127.0.0.1:8080/internal.css").unwrap(),
+        ];
         let (sheets, blocked) = fetch_stylesheets_checked(&base, &css, &policy);
         assert!(sheets.is_empty());
-        assert_eq!(blocked.len(), 1);
-        assert!(matches!(
-            blocked[0].1,
-            BlockReason::UnsafeOriginTransition(_)
-        ));
+        assert_eq!(blocked.len(), 3);
+        assert!(blocked
+            .iter()
+            .all(|b| matches!(b.1, BlockReason::UnsafeOriginTransition(_))));
     }
 }
