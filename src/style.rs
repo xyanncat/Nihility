@@ -1540,7 +1540,7 @@ thead, tbody, tfoot { display: block; }
 tr { display: table-row; }
 td, th { display: table-cell; padding: 6px 10px; border-width: 1px; border-color: #d6dce6; }
 th { font-weight: bold; }
-iframe { display: block; border-width: 1px; border-color: #94a3b8; }
+iframe { display: block; box-sizing: border-box; border-width: 1px; border-color: #94a3b8; }
 "#;
 
 #[cfg(test)]
