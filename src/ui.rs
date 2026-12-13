@@ -1,6 +1,6 @@
 use crate::browser::BrowserState;
 use crate::layout::{Rect, TextMeasurer};
-use crate::paint::{paint_document, Canvas, FontEngine};
+use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
 use crate::style::Color;
 
 pub const TOOLBAR_HEIGHT: f32 = 52.0;
@@ -14,25 +14,32 @@ const BTN_DISABLED_TEXT: Color = Color::rgb(90, 96, 118);
 const URL_BG: Color = Color::rgb(25, 29, 40);
 const URL_BORDER: Color = Color::rgb(42, 48, 66);
 const ACCENT: Color = Color::rgb(124, 92, 255);
+const SHIELD_OK: Color = Color::rgb(52, 211, 153);
 const SELECTION_BG: Color = Color::rgb(57, 44, 122);
 const PILL_BG: Color = Color::rgb(20, 23, 34);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
+    Home,
     Back,
     Forward,
     Reload,
-    Home,
     UrlBar,
+    Bookmarks,
+    Vault,
+    Shield,
     Viewport,
 }
 
 pub struct ToolbarLayout {
+    pub home: Rect,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
-    pub home: Rect,
     pub url_bar: Rect,
+    pub bookmarks: Rect,
+    pub vault: Rect,
+    pub shield: Rect,
     pub viewport: Rect,
 }
 
@@ -43,16 +50,35 @@ impl ToolbarLayout {
         let gap = 6.0;
         let mut x = 12.0;
 
+        let home = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
+        x += btn_sz + 8.0;
         let back = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + gap;
         let forward = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + gap;
         let reload = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
-        x += btn_sz + gap;
-        let home = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
-        x += btn_sz + 12.0;
+        x += btn_sz + 10.0;
 
-        let url_w = (width - x - 14.0).max(120.0);
+        let right_pill_w = 56.0;
+        let shield_w = 72.0;
+        let right_total = right_pill_w * 2.0 + shield_w + gap * 2.0 + 12.0;
+        let rx = (width - right_total).max(x + 130.0);
+
+        let bookmarks = Rect { x: rx, y: btn_y, width: right_pill_w, height: btn_sz };
+        let vault = Rect {
+            x: rx + right_pill_w + gap,
+            y: btn_y,
+            width: right_pill_w,
+            height: btn_sz,
+        };
+        let shield = Rect {
+            x: rx + (right_pill_w + gap) * 2.0,
+            y: btn_y,
+            width: shield_w,
+            height: btn_sz,
+        };
+
+        let url_w = (rx - x - 10.0).max(120.0);
         let url_bar = Rect {
             x,
             y: 9.0,
@@ -67,26 +93,35 @@ impl ToolbarLayout {
         };
 
         Self {
+            home,
             back,
             forward,
             reload,
-            home,
             url_bar,
+            bookmarks,
+            vault,
+            shield,
             viewport,
         }
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> UiAction {
-        if self.back.contains(px, py) {
+        if self.home.contains(px, py) {
+            UiAction::Home
+        } else if self.back.contains(px, py) {
             UiAction::Back
         } else if self.forward.contains(px, py) {
             UiAction::Forward
         } else if self.reload.contains(px, py) {
             UiAction::Reload
-        } else if self.home.contains(px, py) {
-            UiAction::Home
         } else if self.url_bar.contains(px, py) {
             UiAction::UrlBar
+        } else if self.bookmarks.contains(px, py) {
+            UiAction::Bookmarks
+        } else if self.vault.contains(px, py) {
+            UiAction::Vault
+        } else if self.shield.contains(px, py) {
+            UiAction::Shield
         } else {
             UiAction::Viewport
         }
@@ -145,6 +180,7 @@ pub fn render_browser_frame(
     width: usize,
     height: usize,
     fonts: &FontEngine,
+    logo: Option<&RgbaSprite>,
     browser: &BrowserState,
     ui: &UiState,
 ) {
@@ -157,9 +193,11 @@ pub fn render_browser_frame(
     // 2. Slim custom scrollbar
     paint_scrollbar(&mut canvas, tb.viewport, browser);
 
-    // 3. Bottom-left link preview pill
+    // 3. Bottom-left link or status preview pill
     if let Some(href) = &browser.hovered_link {
-        paint_hover_pill(&mut canvas, fonts, tb.viewport, href);
+        paint_bottom_pill(&mut canvas, fonts, tb.viewport, href);
+    } else if browser.loading && !browser.status_text.is_empty() {
+        paint_bottom_pill(&mut canvas, fonts, tb.viewport, &browser.status_text);
     }
 
     // 4. Nihility top toolbar chrome
@@ -183,6 +221,18 @@ pub fn render_browser_frame(
     );
 
     let (mx, my) = ui.cursor_pos;
+
+    // Logo Home button
+    let home_bg = if tb.home.contains(mx, my) { BTN_HOVER_BG } else { BTN_BG };
+    canvas.fill_rounded_rect(tb.home, 8.0, home_bg);
+    if let Some(sprite) = logo {
+        let lx = (tb.home.x + (tb.home.width - sprite.width as f32) * 0.5).round() as i32;
+        let ly = (tb.home.y + (tb.home.height - sprite.height as f32) * 0.5).round() as i32;
+        canvas.draw_sprite(sprite, lx, ly);
+    } else {
+        draw_nav_btn(&mut canvas, fonts, tb.home, "N", true, tb.home.contains(mx, my));
+    }
+
     draw_nav_btn(&mut canvas, fonts, tb.back, "<", browser.can_go_back(), tb.back.contains(mx, my));
     draw_nav_btn(
         &mut canvas,
@@ -193,21 +243,63 @@ pub fn render_browser_frame(
         tb.forward.contains(mx, my),
     );
     draw_nav_btn(&mut canvas, fonts, tb.reload, "R", true, tb.reload.contains(mx, my));
-    draw_nav_btn(&mut canvas, fonts, tb.home, "H", true, tb.home.contains(mx, my));
 
-    // 5. Pill URL bar
+    // Right-side privacy & import pills
+    draw_pill_btn(
+        &mut canvas,
+        fonts,
+        tb.bookmarks,
+        "BM",
+        BTN_TEXT,
+        tb.bookmarks.contains(mx, my),
+    );
+    draw_pill_btn(
+        &mut canvas,
+        fonts,
+        tb.vault,
+        "Vault",
+        BTN_TEXT,
+        tb.vault.contains(mx, my),
+    );
+    let shield_label = format!("S:{}", browser.shield.total_blocked());
+    draw_pill_btn(
+        &mut canvas,
+        fonts,
+        tb.shield,
+        &shield_label,
+        SHIELD_OK,
+        tb.shield.contains(mx, my),
+    );
+
+    // 5. Pill URL bar with HTTPS / privacy status indicator dot
     canvas.fill_rounded_rect(tb.url_bar, 10.0, URL_BG);
     let border_col = if ui.url_focused { ACCENT } else { URL_BORDER };
     canvas.stroke_rect_outline(tb.url_bar, 1.0, border_col);
 
+    let dot_col = if browser.current_url.scheme() == "https" || browser.current_url.scheme() == "about" {
+        SHIELD_OK
+    } else {
+        ACCENT
+    };
+    canvas.fill_rounded_rect(
+        Rect {
+            x: tb.url_bar.x + 12.0,
+            y: tb.url_bar.y + 13.0,
+            width: 8.0,
+            height: 8.0,
+        },
+        4.0,
+        dot_col,
+    );
+
     canvas.set_clip(Rect {
-        x: tb.url_bar.x + 10.0,
+        x: tb.url_bar.x + 26.0,
         y: tb.url_bar.y + 4.0,
-        width: (tb.url_bar.width - 20.0).max(1.0),
+        width: (tb.url_bar.width - 36.0).max(1.0),
         height: tb.url_bar.height - 8.0,
     });
 
-    let text_x = tb.url_bar.x + 12.0;
+    let text_x = tb.url_bar.x + 28.0;
     let text_y = tb.url_bar.y + 9.0;
     let url_font_size = 14.0;
     let text_w = fonts.measure(&ui.url_input, url_font_size, false, false);
@@ -279,6 +371,22 @@ fn draw_nav_btn(
     canvas.draw_text(fonts, label, tx, ty, 14.0, fg, true, false);
 }
 
+fn draw_pill_btn(
+    canvas: &mut Canvas<'_>,
+    fonts: &FontEngine,
+    rect: Rect,
+    label: &str,
+    fg: Color,
+    hovered: bool,
+) {
+    let bg = if hovered { BTN_HOVER_BG } else { BTN_BG };
+    canvas.fill_rounded_rect(rect, 8.0, bg);
+    let tw = fonts.measure(label, 12.0, true, false);
+    let tx = rect.x + (rect.width - tw) * 0.5;
+    let ty = rect.y + 9.0;
+    canvas.draw_text(fonts, label, tx, ty, 12.0, fg, true, false);
+}
+
 fn paint_scrollbar(canvas: &mut Canvas<'_>, viewport: Rect, browser: &BrowserState) {
     let content_h = browser.layout.content_height;
     if content_h <= viewport.height + 1.0 {
@@ -303,14 +411,14 @@ fn paint_scrollbar(canvas: &mut Canvas<'_>, viewport: Rect, browser: &BrowserSta
     );
 }
 
-fn paint_hover_pill(canvas: &mut Canvas<'_>, fonts: &FontEngine, viewport: Rect, href: &str) {
+fn paint_bottom_pill(canvas: &mut Canvas<'_>, fonts: &FontEngine, viewport: Rect, text: &str) {
     let max_chars = 88usize;
-    let display: String = if href.chars().count() > max_chars {
-        let mut s: String = href.chars().take(max_chars - 3).collect();
+    let display: String = if text.chars().count() > max_chars {
+        let mut s: String = text.chars().take(max_chars - 3).collect();
         s.push_str("...");
         s
     } else {
-        href.to_string()
+        text.to_string()
     };
     let text_w = fonts.measure(&display, 12.0, false, false);
     let pill = Rect {

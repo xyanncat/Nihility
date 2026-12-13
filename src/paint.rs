@@ -3,6 +3,79 @@ use crate::style::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+const EMBEDDED_LOGO_JPEG: &[u8] = include_bytes!("../assets/nihility_logo.jpg");
+
+#[derive(Debug, Clone)]
+pub struct RgbaSprite {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl RgbaSprite {
+    pub fn load_embedded_logo(size: usize, transparent_black: bool) -> Option<Self> {
+        let img =
+            image::load_from_memory_with_format(EMBEDDED_LOGO_JPEG, image::ImageFormat::Jpeg)
+                .ok()?
+                .to_rgba8();
+        let src_w = img.width() as usize;
+        let src_h = img.height() as usize;
+        let src = img.into_raw();
+        if src_w == 0 || src_h == 0 || size == 0 {
+            return None;
+        }
+
+        let mut out = vec![0u8; size * size * 4];
+        for dy in 0..size {
+            let sy0 = dy * src_h / size;
+            let sy1 = ((dy + 1) * src_h / size).max(sy0 + 1).min(src_h);
+            for dx in 0..size {
+                let sx0 = dx * src_w / size;
+                let sx1 = ((dx + 1) * src_w / size).max(sx0 + 1).min(src_w);
+
+                let mut r_sum = 0u32;
+                let mut g_sum = 0u32;
+                let mut b_sum = 0u32;
+                let mut count = 0u32;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let i = (sy * src_w + sx) * 4;
+                        r_sum += src[i] as u32;
+                        g_sum += src[i + 1] as u32;
+                        b_sum += src[i + 2] as u32;
+                        count += 1;
+                    }
+                }
+                let r = (r_sum / count) as u8;
+                let g = (g_sum / count) as u8;
+                let b = (b_sum / count) as u8;
+                let a = if transparent_black {
+                    let max_c = r.max(g).max(b);
+                    if max_c <= 10 {
+                        0
+                    } else if max_c < 36 {
+                        (((max_c - 10) as f32 / 26.0) * 255.0) as u8
+                    } else {
+                        255
+                    }
+                } else {
+                    255
+                };
+                let dst_i = (dy * size + dx) * 4;
+                out[dst_i] = r;
+                out[dst_i + 1] = g;
+                out[dst_i + 2] = b;
+                out[dst_i + 3] = a;
+            }
+        }
+        Some(Self {
+            width: size,
+            height: size,
+            rgba: out,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     slot: u8,
@@ -395,6 +468,27 @@ impl<'a> Canvas<'a> {
         let b = (fg.b as u32 * a + bg_b * inv) / 255;
         self.pixels[idx] = (r << 16) | (g << 8) | b;
     }
+
+    pub fn draw_sprite(&mut self, sprite: &RgbaSprite, dst_x: i32, dst_y: i32) {
+        for sy in 0..sprite.height {
+            let py = dst_y + sy as i32;
+            if py < self.clip.y as i32 || py >= (self.clip.y + self.clip.height) as i32 {
+                continue;
+            }
+            for sx in 0..sprite.width {
+                let px = dst_x + sx as i32;
+                if px < self.clip.x as i32 || px >= (self.clip.x + self.clip.width) as i32 {
+                    continue;
+                }
+                let i = (sy * sprite.width + sx) * 4;
+                let a = sprite.rgba[i + 3];
+                if a > 0 {
+                    let c = Color::rgb(sprite.rgba[i], sprite.rgba[i + 1], sprite.rgba[i + 2]);
+                    self.blend_pixel(px, py, c, a);
+                }
+            }
+        }
+    }
 }
 
 /// Paint the web document layout into `viewport` on `canvas` with vertical scroll offset `scroll_y`.
@@ -537,5 +631,14 @@ mod tests {
         let bg = layout.page_bg.to_u32_rgb();
         let non_bg_pixels = pixels.iter().filter(|&&p| p != bg).count();
         assert!(non_bg_pixels > 500, "expected rendered cards and text");
+    }
+
+    #[test]
+    fn decodes_embedded_nihility_logo_sprites() {
+        let icon = RgbaSprite::load_embedded_logo(64, false).expect("icon decode failed");
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        let toolbar = RgbaSprite::load_embedded_logo(30, true).expect("toolbar sprite decode failed");
+        let opaque_pixels = toolbar.rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert!(opaque_pixels > 100, "expected visible purple logo pixels");
     }
 }

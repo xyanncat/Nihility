@@ -8,6 +8,8 @@ description = "Nihility: a lightweight pure-Rust web browser inspired by Servo's
 fontdb = "0.24"
 fontdue = "0.9"
 html5ever = "0.39"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1"
 softbuffer = "0.4"
 url = "2"
 winit = "0.30"

@@ -1,15 +1,18 @@
 mod browser;
 mod dom;
+mod importer;
 mod layout;
 mod net;
 mod paint;
+mod shield;
 mod style;
 mod ui;
 
-use crate::browser::{load_page_sync, AppEvent, BrowserState};
+use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
 use crate::layout::layout_document;
 use crate::net::normalize_url;
-use crate::paint::{paint_document, Canvas, FontEngine};
+use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
+use crate::shield::ShieldPolicy;
 use crate::ui::{render_browser_frame, ToolbarLayout, UiAction, UiState};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -19,11 +22,12 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Cursor, CursorIcon, Window, WindowId};
+use winit::window::{Cursor, CursorIcon, Icon, Window, WindowId};
 
 struct NihilityApp {
     proxy: EventLoopProxy<AppEvent>,
     fonts: FontEngine,
+    toolbar_logo: Option<RgbaSprite>,
     browser: BrowserState,
     ui: UiState,
     modifiers: ModifiersState,
@@ -33,12 +37,27 @@ struct NihilityApp {
 }
 
 impl NihilityApp {
-    fn new(proxy: EventLoopProxy<AppEvent>, initial_url: Url) -> Self {
+    fn new(
+        proxy: EventLoopProxy<AppEvent>,
+        initial_url: Url,
+        import_logins_csv: Option<String>,
+        import_bookmarks_json: Option<String>,
+    ) -> Self {
         let initial_str = initial_url.as_str().to_string();
+        let mut browser = BrowserState::new(initial_url);
+        browser.import_bookmarks_from_browsers();
+        if let Some(bm_path) = import_bookmarks_json {
+            browser.import_bookmarks_file_path(&bm_path);
+        }
+        if let Some(csv_path) = import_logins_csv {
+            browser.import_logins_csv_path(&csv_path);
+        }
+
         Self {
             proxy,
             fonts: FontEngine::new(),
-            browser: BrowserState::new(initial_url),
+            toolbar_logo: RgbaSprite::load_embedded_logo(28, true),
+            browser,
             ui: UiState::new(&initial_str),
             modifiers: ModifiersState::default(),
             window: None,
@@ -75,7 +94,13 @@ impl NihilityApp {
                 self.browser.hovered_link = None;
                 win.set_cursor(Cursor::Icon(CursorIcon::Text));
             }
-            UiAction::Back | UiAction::Forward | UiAction::Reload | UiAction::Home => {
+            UiAction::Home
+            | UiAction::Back
+            | UiAction::Forward
+            | UiAction::Reload
+            | UiAction::Bookmarks
+            | UiAction::Vault
+            | UiAction::Shield => {
                 self.browser.hovered_link = None;
                 win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
             }
@@ -107,6 +132,11 @@ impl NihilityApp {
     }
 }
 
+fn load_window_icon() -> Option<Icon> {
+    let sprite = RgbaSprite::load_embedded_logo(64, false)?;
+    Icon::from_rgba(sprite.rgba, sprite.width as u32, sprite.height as u32).ok()
+}
+
 impl ApplicationHandler<AppEvent> for NihilityApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -114,7 +144,8 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
         }
         let attrs = Window::default_attributes()
             .with_title("Nihility")
-            .with_inner_size(LogicalSize::new(1120.0, 760.0));
+            .with_inner_size(LogicalSize::new(1120.0, 760.0))
+            .with_window_icon(load_window_icon());
         let window = Rc::new(
             event_loop
                 .create_window(attrs)
@@ -190,6 +221,11 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 let (mx, my) = self.ui.cursor_pos;
 
                 match tb.hit_test(mx, my) {
+                    UiAction::Home => {
+                        if let Ok(home) = Url::parse("about:nihility") {
+                            self.navigate_to(home, true);
+                        }
+                    }
                     UiAction::Back => {
                         self.ui.url_focused = false;
                         self.browser.go_back(&self.proxy, &self.fonts, vw);
@@ -205,9 +241,19 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         self.browser.reload(&self.proxy, &self.fonts, vw);
                         self.sync_window_and_redraw();
                     }
-                    UiAction::Home => {
-                        if let Ok(home) = Url::parse("about:nihility") {
-                            self.navigate_to(home, true);
+                    UiAction::Bookmarks => {
+                        if let Ok(u) = Url::parse("about:bookmarks") {
+                            self.navigate_to(u, true);
+                        }
+                    }
+                    UiAction::Vault => {
+                        if let Ok(u) = Url::parse("about:vault") {
+                            self.navigate_to(u, true);
+                        }
+                    }
+                    UiAction::Shield => {
+                        if let Ok(u) = Url::parse("about:shield") {
+                            self.navigate_to(u, true);
                         }
                     }
                     UiAction::UrlBar => {
@@ -377,6 +423,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     size.width as usize,
                     size.height as usize,
                     &self.fonts,
+                    self.toolbar_logo.as_ref(),
                     &self.browser,
                     &self.ui,
                 );
@@ -389,37 +436,52 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
 
 fn run_headless_check(target: &str) -> Result<(), String> {
     let url = normalize_url(target)?;
-    let page = load_page_sync(&url)?;
-    let fonts = FontEngine::new();
-    let layout = layout_document(&page.doc, &page.styles, 1120.0, &fonts);
-    let mut pixels = vec![0u32; 1120 * 760];
-    let mut canvas = Canvas::new(&mut pixels, 1120, 760);
-    paint_document(
-        &mut canvas,
-        &fonts,
-        &layout,
-        crate::layout::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 1120.0,
-            height: 760.0,
-        },
-        0.0,
-    );
-    let bg = layout.page_bg.to_u32_rgb();
-    let painted = pixels.iter().filter(|&&p| p != bg).count();
-    println!(
-        "HEADLESS_OK url={} title={:?} status={} nodes={} boxes={} texts={} links={} height={:.1} painted_pixels={}",
-        page.final_url,
-        page.title,
-        page.status,
-        page.doc.nodes.len(),
-        layout.boxes.len(),
-        layout.texts.len(),
-        layout.links.len(),
-        layout.content_height,
-        painted
-    );
+    let policy = ShieldPolicy::default();
+    match load_page_sync(&url, &policy)? {
+        FetchOutcome::Loaded {
+            final_url,
+            title,
+            doc,
+            styles,
+            status,
+            blocked_subresources,
+        } => {
+            let fonts = FontEngine::new();
+            let layout = layout_document(&doc, &styles, 1120.0, &fonts);
+            let mut pixels = vec![0u32; 1120 * 760];
+            let mut canvas = Canvas::new(&mut pixels, 1120, 760);
+            paint_document(
+                &mut canvas,
+                &fonts,
+                &layout,
+                crate::layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1120.0,
+                    height: 760.0,
+                },
+                0.0,
+            );
+            let bg = layout.page_bg.to_u32_rgb();
+            let painted = pixels.iter().filter(|&&p| p != bg).count();
+            println!(
+                "HEADLESS_OK url={} title={:?} status={} nodes={} boxes={} texts={} links={} blocked_sub={} height={:.1} painted_pixels={}",
+                final_url,
+                title,
+                status,
+                doc.nodes.len(),
+                layout.boxes.len(),
+                layout.texts.len(),
+                layout.links.len(),
+                blocked_subresources.len(),
+                layout.content_height,
+                painted
+            );
+        }
+        FetchOutcome::Blocked { url, reason } => {
+            println!("HEADLESS_BLOCKED url={} reason={:?}", url, reason.to_string());
+        }
+    }
     Ok(())
 }
 
@@ -434,16 +496,41 @@ fn main() {
         return;
     }
 
-    let initial_url = args
-        .first()
-        .and_then(|raw| normalize_url(raw).ok())
-        .unwrap_or_else(|| Url::parse("about:nihility").unwrap());
+    let mut initial_url = Url::parse("about:nihility").unwrap();
+    let mut import_logins_csv = None;
+    let mut import_bookmarks_json = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--import-logins" => {
+                if let Some(p) = args.get(i + 1) {
+                    import_logins_csv = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--import-bookmarks" => {
+                if let Some(p) = args.get(i + 1) {
+                    import_bookmarks_json = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            raw => {
+                if let Ok(u) = normalize_url(raw) {
+                    initial_url = u;
+                }
+            }
+        }
+        i += 1;
+    }
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
     let proxy = event_loop.create_proxy();
-    let mut app = NihilityApp::new(proxy, initial_url);
+    let mut app = NihilityApp::new(proxy, initial_url, import_logins_csv, import_bookmarks_json);
     event_loop
         .run_app(&mut app)
         .expect("event loop terminated with error");

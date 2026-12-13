@@ -1,3 +1,4 @@
+use crate::shield::{BlockReason, ShieldPolicy};
 use std::time::Duration;
 use ureq::ResponseExt;
 use url::Url;
@@ -16,6 +17,9 @@ pub fn normalize_url(input: &str) -> Result<Url, String> {
         return Url::parse("about:nihility").map_err(|e| e.to_string());
     }
     if trimmed.starts_with("about:")
+        || trimmed.starts_with("nihility:")
+        || trimmed.starts_with("import-bookmarks:")
+        || trimmed.starts_with("import-logins:")
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("file://")
@@ -36,6 +40,26 @@ fn build_agent() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(15)))
         .build();
     config.into()
+}
+
+/// Fetch a top-level document while enforcing `ShieldPolicy` pre-dial and post-redirect.
+pub fn fetch_document_checked(
+    url: &Url,
+    policy: &ShieldPolicy,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    let checker = crate::shield::ShieldState {
+        policy: policy.clone(),
+        ..Default::default()
+    };
+    if let Err(reason) = checker.check_url(url) {
+        return Ok(Err((url.clone(), reason)));
+    }
+
+    let resp = fetch_document(url)?;
+    if let Err(reason) = checker.check_url(&resp.final_url) {
+        return Ok(Err((resp.final_url, reason)));
+    }
+    Ok(Ok(resp))
 }
 
 /// Fetch a top-level document for `about:`, `file://`, `http://`, or `https://`.
@@ -59,14 +83,28 @@ pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
     }
 }
 
-/// Fetch external `<link rel="stylesheet">` CSS documents, skipping failures gracefully.
-pub fn fetch_stylesheets(base_url: &Url, urls: &[Url]) -> Vec<String> {
+/// Fetch external `<link rel="stylesheet">` CSS documents, blocking ad/tracker/insecure URLs.
+pub fn fetch_stylesheets_checked(
+    base_url: &Url,
+    urls: &[Url],
+    policy: &ShieldPolicy,
+) -> (Vec<String>, Vec<(Url, BlockReason)>) {
     if !matches!(base_url.scheme(), "http" | "https" | "file") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let checker = crate::shield::ShieldState {
+        policy: policy.clone(),
+        ..Default::default()
+    };
     let agent = build_agent();
     let mut sheets = Vec::new();
+    let mut blocked = Vec::new();
+
     for css_url in urls.iter().take(8) {
+        if let Err(reason) = checker.check_url(css_url) {
+            blocked.push((css_url.clone(), reason));
+            continue;
+        }
         match css_url.scheme() {
             "file" => {
                 if let Ok(path) = css_url.to_file_path() {
@@ -76,11 +114,18 @@ pub fn fetch_stylesheets(base_url: &Url, urls: &[Url]) -> Vec<String> {
                 }
             }
             "http" | "https" => {
+                // Privacy: never send Referer or cookies.
                 if let Ok(mut resp) = agent
                     .get(css_url.as_str())
-                    .header("User-Agent", "Nihility/0.1 (Rust; Servo-inspired)")
+                    .header("User-Agent", "Nihility/0.1 (Private; Rust)")
                     .call()
                 {
+                    let final_css_url =
+                        Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| css_url.clone());
+                    if let Err(reason) = checker.check_url(&final_css_url) {
+                        blocked.push((final_css_url, reason));
+                        continue;
+                    }
                     if let Ok(text) = resp.body_mut().read_to_string() {
                         sheets.push(text);
                     }
@@ -89,14 +134,14 @@ pub fn fetch_stylesheets(base_url: &Url, urls: &[Url]) -> Vec<String> {
             _ => {}
         }
     }
-    sheets
+    (sheets, blocked)
 }
 
 fn fetch_http(url: &Url) -> Result<ResourceResponse, String> {
     let agent = build_agent();
     let mut resp = agent
         .get(url.as_str())
-        .header("User-Agent", "Nihility/0.1 (Rust; Servo-inspired)")
+        .header("User-Agent", "Nihility/0.1 (Private; Rust)")
         .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
         .call()
         .map_err(|e| format!("Network error fetching {url}: {e}"))?;
@@ -131,7 +176,7 @@ fn fetch_about(url: &Url) -> ResourceResponse {
 const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
 <html>
 <head>
-  <title>Nihility — New Tab</title>
+  <title>Nihility — Private Browser</title>
   <style>
     body {
       background-color: #0e1017;
@@ -147,7 +192,7 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
     }
     .badge {
       display: inline;
-      color: #9f8cff;
+      color: #b77cff;
       font-size: 13px;
       font-weight: bold;
     }
@@ -174,7 +219,7 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
       margin: 0 0 10px 0;
     }
     a {
-      color: #8b7aff;
+      color: #9f8cff;
       text-decoration: underline;
     }
     ul {
@@ -193,27 +238,35 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="shell">
-    <p class="badge">NIHILITY ENGINE v0.1 • PURE RUST</p>
+    <p class="badge">NIHILITY PRIVATE ENGINE v0.1 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">A minimal, Servo-inspired pure-Rust browser pipeline: net, HTML5 DOM, CSS cascade, block/inline box layout, and software rasterizer.</p>
+    <p class="lead">Lightweight pure-Rust browser with zero disk logs, no telemetry, no JavaScript attack surface, built-in ad/malware shield, and Chrome/Brave import.</p>
 
     <div class="card">
-      <h2>Quick Destinations</h2>
+      <h2>Privacy &amp; Import Controls</h2>
       <ul>
-        <li><a href="https://example.com">https://example.com</a> — Baseline HTML/CSS smoke test</li>
-        <li><a href="https://servo.org">https://servo.org</a> — Servo parallel browser engine project</li>
-        <li><a href="https://www.rust-lang.org">https://www.rust-lang.org</a> — Rust programming language</li>
-        <li><a href="about:blank">about:blank</a> — Empty document</li>
+        <li><a href="about:shield">about:shield</a> — View blocked ads, trackers, malware, and HTTPS-only status</li>
+        <li><a href="about:bookmarks">about:bookmarks</a> — Browse &amp; import Google Chrome / Brave bookmarks</li>
+        <li><a href="about:vault">about:vault</a> — In-memory login vault (import Chrome / Brave Passwords CSV)</li>
+        <li><a href="nihility://clear-session">Clear All Session Data</a> — Wipe RAM history, bookmarks, and logins</li>
       </ul>
     </div>
 
     <div class="card">
-      <h2>Navigation Shortcuts</h2>
+      <h2>Verified HTTPS Destinations</h2>
       <ul>
-        <li><code>Ctrl + L</code> — Focus and select the address bar</li>
-        <li><code>Alt + Left</code> / <code>Alt + Right</code> — Navigate back and forward</li>
-        <li><code>F5</code> or <code>Ctrl + R</code> — Reload current page</li>
-        <li><code>PageUp</code> / <code>PageDown</code> / Mouse Wheel — Scroll document</li>
+        <li><a href="https://example.com">https://example.com</a> — Baseline HTTPS page test</li>
+        <li><a href="https://servo.org">https://servo.org</a> — Servo parallel browser engine project</li>
+        <li><a href="https://www.rust-lang.org">https://www.rust-lang.org</a> — Rust programming language</li>
+      </ul>
+    </div>
+
+    <div class="card">
+      <h2>Shortcuts</h2>
+      <ul>
+        <li><code>Ctrl + L</code> — Focus address bar (supports <code>import-logins:PATH</code>)</li>
+        <li><code>Alt + Left</code> / <code>Alt + Right</code> — Back and forward</li>
+        <li><code>F5</code> / <code>Ctrl + R</code> — Reload</li>
       </ul>
     </div>
   </div>
@@ -239,10 +292,7 @@ mod tests {
             normalize_url("about:nihility").unwrap().as_str(),
             "about:nihility"
         );
-        assert_eq!(
-            normalize_url("  ").unwrap().as_str(),
-            "about:nihility"
-        );
+        assert_eq!(normalize_url("  ").unwrap().as_str(), "about:nihility");
     }
 
     #[test]
@@ -254,5 +304,16 @@ mod tests {
         let blank = fetch_document(&Url::parse("about:blank").unwrap()).unwrap();
         assert_eq!(blank.status, 200);
         assert!(blank.body.contains("<title>about:blank</title>"));
+    }
+
+    #[test]
+    fn shield_blocks_ad_host_before_network_dial() {
+        let policy = ShieldPolicy::default();
+        let res = fetch_document_checked(
+            &Url::parse("https://doubleclick.net/ad.html").unwrap(),
+            &policy,
+        )
+        .unwrap();
+        assert!(matches!(res, Err((_, BlockReason::AdOrTracker(_)))));
     }
 }
