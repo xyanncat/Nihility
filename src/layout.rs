@@ -100,7 +100,7 @@ pub struct MediaHitbox {
 
 /// Shared sub-rectangle layout for the dark `<video>` / `<audio>` control bar.
 pub fn media_control_rects(rect: Rect) -> (Rect, Rect, Rect, Rect) {
-    let bar_h = 34.0.min(rect.height);
+    let bar_h = 34.0_f32.min(rect.height);
     let bar_y = rect.y + rect.height - bar_h;
     let bar_rect = Rect {
         x: rect.x,
@@ -108,8 +108,8 @@ pub fn media_control_rects(rect: Rect) -> (Rect, Rect, Rect, Rect) {
         width: rect.width,
         height: bar_h,
     };
-    let play_w = 40.0.min(rect.width * 0.25);
-    let mute_w = 46.0.min(rect.width * 0.25);
+    let play_w = 40.0_f32.min(rect.width * 0.25);
+    let mute_w = 46.0_f32.min(rect.width * 0.25);
     let play_rect = Rect {
         x: rect.x,
         y: bar_y,

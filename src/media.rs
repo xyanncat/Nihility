@@ -369,11 +369,11 @@ fn decode_audio_symphonia(
     }
 
     let probed = symphonia::default::get_probe()
-        .probe(
+        .format(
             &hint,
             mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
         )
         .map_err(|e| format!("Audio probe failed: {e}"))?;
 
