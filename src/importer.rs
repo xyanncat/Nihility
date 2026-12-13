@@ -1,6 +1,9 @@
+use crate::net::read_file_bounded;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+pub const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserSource {
@@ -33,6 +36,51 @@ pub struct VaultEntry {
     pub password: String,
     pub note: String,
     pub source: BrowserSource,
+}
+
+impl VaultEntry {
+    pub fn wipe_secret(&mut self) {
+        if !self.password.is_empty() {
+            let zeros = "\0".repeat(self.password.len());
+            self.password.replace_range(.., &zeros);
+            std::hint::black_box(&self.password);
+            self.password.clear();
+        }
+    }
+}
+
+impl Drop for VaultEntry {
+    fn drop(&mut self) {
+        self.wipe_secret();
+    }
+}
+
+/// Decode UTF-8 percent-encoded URL path components safely.
+pub fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Discover standard Chrome & Brave `Bookmarks` JSON files on Windows and Linux.
@@ -122,8 +170,9 @@ pub fn import_bookmarks_from_file(
     path: &Path,
     source: BrowserSource,
 ) -> Result<Vec<Bookmark>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{} is not valid UTF-8 JSON", path.display()))?;
     parse_chromium_bookmarks(&text, source)
 }
 
@@ -141,7 +190,7 @@ pub fn parse_chromium_bookmarks(
     let mut out = Vec::new();
     for (root_key, node) in roots {
         if node.is_object() {
-            collect_bookmark_node(node, root_key, source, &mut out);
+            collect_bookmark_node(node, root_key, source, &mut out, 0);
         }
     }
     Ok(out)
@@ -152,7 +201,11 @@ fn collect_bookmark_node(
     folder: &str,
     source: BrowserSource,
     out: &mut Vec<Bookmark>,
+    depth: usize,
 ) {
+    if depth > 64 || out.len() >= 20_000 {
+        return;
+    }
     let kind = node.get("type").and_then(Value::as_str).unwrap_or("");
     let name = node
         .get("name")
@@ -164,7 +217,6 @@ fn collect_bookmark_node(
     if kind == "url" {
         if let Some(url) = node.get("url").and_then(Value::as_str) {
             let trimmed = url.trim();
-            // Reject javascript: bookmarklets for security.
             if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
                 out.push(Bookmark {
                     title: if name.is_empty() {
@@ -188,7 +240,7 @@ fn collect_bookmark_node(
             format!("{folder}/{name}")
         };
         for child in children {
-            collect_bookmark_node(child, &next_folder, source, out);
+            collect_bookmark_node(child, &next_folder, source, out, depth + 1);
         }
     }
 }
@@ -198,8 +250,7 @@ pub fn import_logins_from_file(
     path: &Path,
     source: BrowserSource,
 ) -> Result<Vec<VaultEntry>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
     if bytes.starts_with(b"SQLite format 3") {
         return Err(
             "Encrypted Chromium 'Login Data' SQLite DB cannot be decrypted safely outside Chrome/Brave. Export passwords as CSV (Settings -> Password Manager -> Export passwords) and import the CSV file."
@@ -234,7 +285,7 @@ pub fn parse_passwords_csv(
     let note_col = idx("note");
 
     let mut entries = Vec::new();
-    for row in rows.iter().skip(1) {
+    for row in rows.iter().skip(1).take(20_000) {
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
@@ -350,13 +401,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_rfc4180_passwords_csv_with_quotes_and_commas() {
+    fn parses_rfc4180_passwords_csv_with_quotes_and_commas_and_wipes_secret() {
         let csv = "\u{feff}name,url,username,password,note\r\n\"Example, Inc.\",https://example.com/login,alice,\"p@ss\"\",word\",work\r\n";
-        let entries = parse_passwords_csv(csv, BrowserSource::Chrome).unwrap();
+        let mut entries = parse_passwords_csv(csv, BrowserSource::Chrome).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "Example, Inc.");
         assert_eq!(entries[0].username, "alice");
         assert_eq!(entries[0].password, "p@ss\",word");
         assert_eq!(entries[0].note, "work");
+        entries[0].wipe_secret();
+        assert!(entries[0].password.is_empty());
+    }
+
+    #[test]
+    fn decodes_utf8_percent_encoded_import_paths() {
+        assert_eq!(
+            percent_decode_path("C:/Users/My%20User/Downloads/Caf%C3%A9%231.csv"),
+            "C:/Users/My User/Downloads/Café#1.csv"
+        );
     }
 }

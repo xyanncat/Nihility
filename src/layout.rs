@@ -1,4 +1,4 @@
-use crate::dom::{Document, NodeData, NodeId};
+use crate::dom::{Document, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::style::{Color, ComputedStyle, Display, Edges, FontFamilyKind, Length, StyleTree, TextAlign};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,7 +107,7 @@ pub fn layout_document(
     measurer: &dyn TextMeasurer,
 ) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
-    let root_node = build_block_node(doc, doc.root(), styles, None);
+    let root_node = build_block_node(doc, doc.root(), styles, None, 0);
     let mut out = LayoutOutput {
         boxes: Vec::new(),
         texts: Vec::new(),
@@ -125,8 +125,13 @@ pub fn layout_document(
         viewport_width.max(120.0),
         measurer,
         &mut out,
+        0,
     );
-    out.content_height = content_h;
+    out.content_height = if content_h.is_finite() {
+        content_h.max(0.0)
+    } else {
+        0.0
+    };
     out
 }
 
@@ -153,7 +158,14 @@ fn build_block_node(
     node_id: NodeId,
     styles: &StyleTree,
     inherited_href: Option<&str>,
+    depth: usize,
 ) -> LayoutNode {
+    if depth > MAX_DOM_DEPTH {
+        return LayoutNode {
+            kind: BoxKind::Block(node_id),
+            children: Vec::new(),
+        };
+    }
     let mut children = Vec::new();
     let mut inline_buf = Vec::new();
 
@@ -171,7 +183,15 @@ fn build_block_node(
         } else {
             inherited_href
         };
-        collect_children(doc, node_id, styles, next_href, &mut children, &mut inline_buf);
+        collect_children(
+            doc,
+            node_id,
+            styles,
+            next_href,
+            &mut children,
+            &mut inline_buf,
+            depth + 1,
+        );
     } else {
         collect_children(
             doc,
@@ -180,6 +200,7 @@ fn build_block_node(
             inherited_href,
             &mut children,
             &mut inline_buf,
+            depth + 1,
         );
     }
 
@@ -198,7 +219,11 @@ fn collect_children(
     href: Option<&str>,
     block_children: &mut Vec<LayoutNode>,
     inline_buf: &mut Vec<InlineAtom>,
+    depth: usize,
 ) {
+    if depth > MAX_DOM_DEPTH {
+        return;
+    }
     for &child_id in &doc.nodes[parent_id].children {
         match &doc.nodes[child_id].data {
             NodeData::Text(raw) => {
@@ -225,7 +250,13 @@ fn collect_children(
                 match child_style.display {
                     Display::Block | Display::ListItem => {
                         flush_inline_buf(block_children, inline_buf);
-                        block_children.push(build_block_node(doc, child_id, styles, child_href));
+                        block_children.push(build_block_node(
+                            doc,
+                            child_id,
+                            styles,
+                            child_href,
+                            depth + 1,
+                        ));
                     }
                     Display::Inline => {
                         collect_children(
@@ -235,6 +266,7 @@ fn collect_children(
                             child_href,
                             block_children,
                             inline_buf,
+                            depth + 1,
                         );
                     }
                     Display::None => {}
@@ -345,7 +377,11 @@ fn layout_block_node(
     available_width: f32,
     measurer: &dyn TextMeasurer,
     out: &mut LayoutOutput,
+    depth: usize,
 ) -> f32 {
+    if depth > MAX_DOM_DEPTH {
+        return 0.0;
+    }
     match &node.kind {
         BoxKind::Block(dom_id) => {
             let style = styles.get(*dom_id);
@@ -406,6 +442,7 @@ fn layout_block_node(
                         inner_w,
                         measurer,
                         out,
+                        depth + 1,
                     );
                 }
             }
@@ -418,7 +455,17 @@ fn layout_block_node(
         BoxKind::AnonymousBlock => {
             let mut y = origin_y;
             for child in &node.children {
-                y += layout_block_node(child, doc, styles, origin_x, y, available_width, measurer, out);
+                y += layout_block_node(
+                    child,
+                    doc,
+                    styles,
+                    origin_x,
+                    y,
+                    available_width,
+                    measurer,
+                    out,
+                    depth + 1,
+                );
             }
             y - origin_y
         }
@@ -594,5 +641,23 @@ mod tests {
         let link = layout.links.first().expect("expected link hitbox");
         let hit = layout.hit_test(link.rect.x + 2.0, link.rect.y + 2.0);
         assert_eq!(hit, Some("https://example.com"));
+    }
+
+    #[test]
+    fn survives_5000_nested_divs_load_test() {
+        let mut html = String::from("<html><body>");
+        for _ in 0..5000 {
+            html.push_str("<div>");
+        }
+        html.push_str("ok");
+        for _ in 0..5000 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let doc = parse_html(&html);
+        let styles = compute_styles(&doc, &[]);
+        let layout = layout_document(&doc, &styles, 800.0, &FixedMeasurer);
+        assert!(layout.content_height.is_finite());
     }
 }

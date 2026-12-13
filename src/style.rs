@@ -1,4 +1,7 @@
-use crate::dom::{Document, ElementData, NodeData, NodeId};
+use crate::dom::{Document, ElementData, NodeData, NodeId, MAX_DOM_DEPTH};
+
+const MAX_CSS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CSS_RULES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -177,7 +180,7 @@ pub fn compute_styles(doc: &Document, external_css: &[String]) -> StyleTree {
     }
 
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
-    compute_node(doc, doc.root(), None, &rules, &mut styles);
+    compute_node(doc, doc.root(), None, &rules, &mut styles, 0);
     StyleTree { styles }
 }
 
@@ -187,6 +190,7 @@ fn compute_node(
     parent_style: Option<&ComputedStyle>,
     rules: &[Rule],
     out: &mut [ComputedStyle],
+    depth: usize,
 ) {
     let mut style = match parent_style {
         Some(parent) => inherit_from(parent),
@@ -195,6 +199,10 @@ fn compute_node(
             ..ComputedStyle::default()
         },
     };
+    if depth > MAX_DOM_DEPTH {
+        out[node_id] = style;
+        return;
+    }
 
     if let NodeData::Element(el) = &doc.nodes[node_id].data {
         let mut matched: Vec<((u8, u32, u32, u32, usize), &Declaration)> = Vec::new();
@@ -235,7 +243,7 @@ fn compute_node(
 
     out[node_id] = style.clone();
     for &child_id in &doc.nodes[node_id].children {
-        compute_node(doc, child_id, Some(&style), rules, out);
+        compute_node(doc, child_id, Some(&style), rules, out, depth + 1);
     }
 }
 
@@ -333,12 +341,16 @@ fn strip_comments(css: &str) -> String {
 }
 
 fn parse_stylesheet(css: &str) -> Vec<Rule> {
-    let clean = strip_comments(css);
+    let mut end = css.len().min(MAX_CSS_BYTES);
+    while !css.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clean = strip_comments(&css[..end]);
     let mut rules = Vec::new();
     let chars: Vec<char> = clean.chars().collect();
     let mut i = 0;
 
-    while i < chars.len() {
+    while i < chars.len() && rules.len() < MAX_CSS_RULES {
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
@@ -650,10 +662,13 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font_
             }
         }
         "line-height" => {
-            if let Ok(mult) = v.parse::<f32>() {
+            if let Some(mult) = parse_finite_f32(v) {
                 style.line_height_factor = mult.clamp(1.0, 3.0);
             } else if let Some(px) = parse_px(v, style.font_size) {
-                style.line_height_factor = (px / style.font_size.max(1.0)).clamp(1.0, 3.0);
+                let ratio = px / style.font_size.max(1.0);
+                if ratio.is_finite() {
+                    style.line_height_factor = ratio.clamp(1.0, 3.0);
+                }
             }
         }
         "font-weight" => {
@@ -702,12 +717,21 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font_
     }
 }
 
+fn parse_finite_f32(s: &str) -> Option<f32> {
+    let v = s.trim().parse::<f32>().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn parse_font_size(v: &str, parent_size: f32) -> Option<f32> {
     let lower = v.trim().to_ascii_lowercase();
     if let Some(pct) = lower.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|p| parent_size * (p / 100.0));
+        return parse_finite_f32(pct).map(|p| (parent_size * (p / 100.0)).clamp(8.0, 96.0));
     }
-    parse_px(&lower, parent_size)
+    parse_px(&lower, parent_size).map(|p| p.clamp(8.0, 96.0))
 }
 
 fn parse_length(v: &str, font_size: f32) -> Option<Length> {
@@ -716,9 +740,9 @@ fn parse_length(v: &str, font_size: f32) -> Option<Length> {
         return Some(Length::Auto);
     }
     if let Some(pct) = lower.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(Length::Percent);
+        return parse_finite_f32(pct).map(|p| Length::Percent(p.clamp(0.0, 1000.0)));
     }
-    parse_px(&lower, font_size).map(Length::Px)
+    parse_px(&lower, font_size).map(|px| Length::Px(px.clamp(0.0, 10_000.0)))
 }
 
 fn parse_px(v: &str, font_size: f32) -> Option<f32> {
@@ -726,19 +750,22 @@ fn parse_px(v: &str, font_size: f32) -> Option<f32> {
     if lower == "0" {
         return Some(0.0);
     }
-    if let Some(num) = lower.strip_suffix("px") {
-        return num.trim().parse::<f32>().ok();
+    let raw = if let Some(num) = lower.strip_suffix("px") {
+        parse_finite_f32(num)
+    } else if let Some(num) = lower.strip_suffix("rem") {
+        parse_finite_f32(num).map(|n| n * 16.0)
+    } else if let Some(num) = lower.strip_suffix("em") {
+        parse_finite_f32(num).map(|n| n * font_size)
+    } else if let Some(num) = lower.strip_suffix("pt") {
+        parse_finite_f32(num).map(|n| n * (96.0 / 72.0))
+    } else {
+        parse_finite_f32(&lower)
+    }?;
+    if raw.is_finite() {
+        Some(raw.clamp(-10_000.0, 10_000.0))
+    } else {
+        None
     }
-    if let Some(num) = lower.strip_suffix("rem") {
-        return num.trim().parse::<f32>().ok().map(|n| n * 16.0);
-    }
-    if let Some(num) = lower.strip_suffix("em") {
-        return num.trim().parse::<f32>().ok().map(|n| n * font_size);
-    }
-    if let Some(num) = lower.strip_suffix("pt") {
-        return num.trim().parse::<f32>().ok().map(|n| n * (96.0 / 72.0));
-    }
-    lower.parse::<f32>().ok()
 }
 
 fn parse_edges(v: &str, font_size: f32) -> Option<(Edges, bool, bool)> {
@@ -936,5 +963,30 @@ mod tests {
             }
         }
         assert!(saw_script && saw_hero && saw_inline);
+    }
+
+    #[test]
+    fn rejects_non_finite_css_numbers_and_caps_deep_dom() {
+        let mut deep_html = String::from(
+            r#"<html><head><style>
+            p { font-size: nan%; line-height: inf; margin-top: NaNpx; width: infinity; }
+            </style></head><body><p id="target">Hi</p>"#,
+        );
+        for _ in 0..3000 {
+            deep_html.push_str("<div>");
+        }
+        deep_html.push_str("deep");
+        for _ in 0..3000 {
+            deep_html.push_str("</div>");
+        }
+        deep_html.push_str("</body></html>");
+
+        let doc = parse_html(&deep_html);
+        let styles = compute_styles(&doc, &[]);
+        for st in &styles.styles {
+            assert!(st.font_size.is_finite());
+            assert!(st.line_height_factor.is_finite());
+            assert!(st.margin.top.is_finite());
+        }
     }
 }

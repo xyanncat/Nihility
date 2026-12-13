@@ -31,6 +31,7 @@ struct NihilityApp {
     browser: BrowserState,
     ui: UiState,
     modifiers: ModifiersState,
+    was_in_toolbar: bool,
     window: Option<Rc<Window>>,
     _context: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -45,7 +46,6 @@ impl NihilityApp {
     ) -> Self {
         let initial_str = initial_url.as_str().to_string();
         let mut browser = BrowserState::new(initial_url);
-        browser.import_bookmarks_from_browsers();
         if let Some(bm_path) = import_bookmarks_json {
             browser.import_bookmarks_file_path(&bm_path);
         }
@@ -60,6 +60,7 @@ impl NihilityApp {
             browser,
             ui: UiState::new(&initial_str),
             modifiers: ModifiersState::default(),
+            was_in_toolbar: false,
             window: None,
             _context: None,
             surface: None,
@@ -103,6 +104,10 @@ impl NihilityApp {
             | UiAction::Shield => {
                 self.browser.hovered_link = None;
                 win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
+            }
+            UiAction::Toolbar => {
+                self.browser.hovered_link = None;
+                win.set_cursor(Cursor::Icon(CursorIcon::Default));
             }
             UiAction::Viewport => {
                 let doc_x = mx - tb.viewport.x;
@@ -169,13 +174,18 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
             AppEvent::FetchComplete {
                 request_id,
                 push_history,
+                history_target_index,
                 result,
             } => {
                 let (vw, _) = self.viewport_dims();
-                if self
-                    .browser
-                    .handle_fetch_complete(request_id, push_history, result, &self.fonts, vw)
-                {
+                if self.browser.handle_fetch_complete(
+                    request_id,
+                    push_history,
+                    history_target_index,
+                    result,
+                    &self.fonts,
+                    vw,
+                ) {
                     self.sync_window_and_redraw();
                 }
             }
@@ -203,11 +213,13 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.ui.cursor_pos = (position.x as f32, position.y as f32);
                 self.update_hover();
+                let in_toolbar = self.ui.cursor_pos.1 <= crate::ui::TOOLBAR_HEIGHT;
                 if let Some(win) = &self.window {
-                    if self.ui.cursor_pos.1 <= crate::ui::TOOLBAR_HEIGHT {
+                    if in_toolbar || self.was_in_toolbar {
                         win.request_redraw();
                     }
                 }
+                self.was_in_toolbar = in_toolbar;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -264,21 +276,23 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         win.request_redraw();
                     }
+                    UiAction::Toolbar => {
+                        self.ui.url_focused = false;
+                        self.ui.url_selected_all = false;
+                        win.request_redraw();
+                    }
                     UiAction::Viewport => {
                         self.ui.url_focused = false;
                         self.ui.url_selected_all = false;
                         let doc_x = mx - tb.viewport.x;
                         let doc_y = (my - tb.viewport.y) + self.browser.scroll_y;
-                        if let Some(href) = self.browser.layout.hit_test(doc_x, doc_y) {
-                            let target = self
-                                .browser
-                                .current_url
-                                .join(href)
-                                .or_else(|_| normalize_url(href));
-                            if let Ok(url) = target {
-                                self.navigate_to(url, true);
-                                return;
-                            }
+                        if let Some(href) =
+                            self.browser.layout.hit_test(doc_x, doc_y).map(str::to_string)
+                        {
+                            self.browser
+                                .navigate_viewport_link(&href, &self.proxy, &self.fonts, vw);
+                            self.sync_window_and_redraw();
+                            return;
                         }
                         win.request_redraw();
                     }

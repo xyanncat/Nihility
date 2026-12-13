@@ -1,7 +1,11 @@
-use crate::shield::{BlockReason, ShieldPolicy};
+use crate::shield::{is_loopback_host, BlockReason, ShieldPolicy, ShieldState};
+use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
-use ureq::ResponseExt;
 use url::Url;
+
+pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct ResourceResponse {
@@ -10,25 +14,26 @@ pub struct ResourceResponse {
     pub body: String,
 }
 
-/// Normalize user address-bar input into a valid URL.
+/// Normalize user address-bar input into a valid URL (case-insensitive scheme detection).
 pub fn normalize_url(input: &str) -> Result<Url, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Url::parse("about:nihility").map_err(|e| e.to_string());
     }
-    if trimmed.starts_with("about:")
-        || trimmed.starts_with("nihility:")
-        || trimmed.starts_with("import-bookmarks:")
-        || trimmed.starts_with("import-logins:")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("about:")
+        || lower.starts_with("nihility:")
+        || lower.starts_with("import-bookmarks:")
+        || lower.starts_with("import-logins:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
     {
         return Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"));
     }
-    if trimmed.starts_with("localhost")
-        || trimmed.starts_with("127.0.0.1")
-        || trimmed.starts_with("[::1]")
+    if lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("[::1]")
     {
         return Url::parse(&format!("http://{trimmed}")).map_err(|e| format!("Invalid URL: {e}"));
     }
@@ -38,16 +43,44 @@ pub fn normalize_url(input: &str) -> Result<Url, String> {
 fn build_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
+        .max_redirects(0)
         .build();
     config.into()
 }
 
-/// Fetch a top-level document while enforcing `ShieldPolicy` pre-dial and post-redirect.
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "File {} exceeds {} byte safety limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let n = file
+        .take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if n > max_bytes {
+        return Err(format!(
+            "File {} exceeds {} byte safety limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+/// Fetch a top-level document while enforcing `ShieldPolicy` on initial URL and every redirect hop.
 pub fn fetch_document_checked(
     url: &Url,
     policy: &ShieldPolicy,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
-    let checker = crate::shield::ShieldState {
+    let checker = ShieldState {
         policy: policy.clone(),
         ..Default::default()
     };
@@ -55,35 +88,37 @@ pub fn fetch_document_checked(
         return Ok(Err((url.clone(), reason)));
     }
 
-    let resp = fetch_document(url)?;
-    if let Err(reason) = checker.check_url(&resp.final_url) {
-        return Ok(Err((resp.final_url, reason)));
-    }
-    Ok(Ok(resp))
-}
-
-/// Fetch a top-level document for `about:`, `file://`, `http://`, or `https://`.
-pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
     match url.scheme() {
-        "about" => Ok(fetch_about(url)),
+        "about" => Ok(Ok(fetch_about(url))),
         "file" => {
             let path = url
                 .to_file_path()
                 .map_err(|_| format!("Invalid file URL: {url}"))?;
-            let body = std::fs::read_to_string(&path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            Ok(ResourceResponse {
+            let bytes = read_file_bounded(&path, MAX_DOCUMENT_BYTES)?;
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(Ok(ResourceResponse {
                 final_url: url.clone(),
                 status: 200,
                 body,
-            })
+            }))
         }
-        "http" | "https" => fetch_http(url),
-        scheme => Err(format!("Unsupported URL scheme: {scheme}")),
+        "http" | "https" => fetch_http_checked(url, &checker),
+        scheme => Ok(Err((
+            url.clone(),
+            BlockReason::UnsupportedScheme(scheme.to_string()),
+        ))),
     }
 }
 
-/// Fetch external `<link rel="stylesheet">` CSS documents, blocking ad/tracker/insecure URLs.
+/// Fetch a built-in `about:` document directly.
+pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
+    match fetch_document_checked(url, &ShieldPolicy::default())? {
+        Ok(resp) => Ok(resp),
+        Err((_, reason)) => Err(reason.to_string()),
+    }
+}
+
+/// Fetch external `<link rel="stylesheet">` CSS documents, blocking ad/tracker/insecure/file URLs.
 pub fn fetch_stylesheets_checked(
     base_url: &Url,
     urls: &[Url],
@@ -92,15 +127,24 @@ pub fn fetch_stylesheets_checked(
     if !matches!(base_url.scheme(), "http" | "https" | "file") {
         return (Vec::new(), Vec::new());
     }
-    let checker = crate::shield::ShieldState {
+    let base_is_web = matches!(base_url.scheme(), "http" | "https");
+    let checker = ShieldState {
         policy: policy.clone(),
         ..Default::default()
     };
-    let agent = build_agent();
     let mut sheets = Vec::new();
     let mut blocked = Vec::new();
 
     for css_url in urls.iter().take(8) {
+        if base_is_web && css_url.scheme() == "file" {
+            blocked.push((
+                css_url.clone(),
+                BlockReason::UnsafeOriginTransition(
+                    "web page cannot load local file:// stylesheet".to_string(),
+                ),
+            ));
+            continue;
+        }
         if let Err(reason) = checker.check_url(css_url) {
             blocked.push((css_url.clone(), reason));
             continue;
@@ -108,26 +152,16 @@ pub fn fetch_stylesheets_checked(
         match css_url.scheme() {
             "file" => {
                 if let Ok(path) = css_url.to_file_path() {
-                    if let Ok(text) = std::fs::read_to_string(path) {
-                        sheets.push(text);
+                    if let Ok(bytes) = read_file_bounded(&path, MAX_DOCUMENT_BYTES) {
+                        sheets.push(String::from_utf8_lossy(&bytes).into_owned());
                     }
                 }
             }
             "http" | "https" => {
-                // Privacy: never send Referer or cookies.
-                if let Ok(mut resp) = agent
-                    .get(css_url.as_str())
-                    .header("User-Agent", "Nihility/0.1 (Private; Rust)")
-                    .call()
-                {
-                    let final_css_url =
-                        Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| css_url.clone());
-                    if let Err(reason) = checker.check_url(&final_css_url) {
-                        blocked.push((final_css_url, reason));
-                        continue;
-                    }
-                    if let Ok(text) = resp.body_mut().read_to_string() {
-                        sheets.push(text);
+                if let Ok(outcome) = fetch_http_checked(css_url, &checker) {
+                    match outcome {
+                        Ok(resp) => sheets.push(resp.body),
+                        Err((blocked_url, reason)) => blocked.push((blocked_url, reason)),
                     }
                 }
             }
@@ -137,27 +171,68 @@ pub fn fetch_stylesheets_checked(
     (sheets, blocked)
 }
 
-fn fetch_http(url: &Url) -> Result<ResourceResponse, String> {
+fn fetch_http_checked(
+    initial_url: &Url,
+    checker: &ShieldState,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
     let agent = build_agent();
-    let mut resp = agent
-        .get(url.as_str())
-        .header("User-Agent", "Nihility/0.1 (Private; Rust)")
-        .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-        .call()
-        .map_err(|e| format!("Network error fetching {url}: {e}"))?;
+    let mut current_url = initial_url.clone();
+    let allow_loopback = is_loopback_host(initial_url.host_str());
 
-    let status = resp.status().as_u16();
-    let final_url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| url.clone());
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed to decode response body: {e}"))?;
+    for hop in 0..=MAX_REDIRECTS {
+        let mut resp = agent
+            .get(current_url.as_str())
+            .header("User-Agent", "Nihility/0.1 (Private; Rust)")
+            .header("Accept", "text/html,text/css,application/xhtml+xml,*/*;q=0.8")
+            .call()
+            .map_err(|e| format!("Network error fetching {current_url}: {e}"))?;
 
-    Ok(ResourceResponse {
-        final_url,
-        status,
-        body,
-    })
+        let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(format!("Too many redirects fetching {initial_url}"));
+            }
+            let Some(location) = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(format!("Redirect response ({status}) missing Location header"));
+            };
+            let next_url = current_url
+                .join(location.trim())
+                .map_err(|e| format!("Invalid redirect URL: {e}"))?;
+            if let Err(reason) = checker.check_url_with_loopback(&next_url, allow_loopback) {
+                return Ok(Err((next_url, reason)));
+            }
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Ok(Err((
+                    next_url.clone(),
+                    BlockReason::UnsafeOriginTransition(format!(
+                        "redirect to {}:",
+                        next_url.scheme()
+                    )),
+                )));
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_DOCUMENT_BYTES as u64)
+            .read_to_string()
+            .map_err(|e| format!("Failed to read response body (max 2 MiB): {e}"))?;
+
+        return Ok(Ok(ResourceResponse {
+            final_url: current_url,
+            status,
+            body,
+        }));
+    }
+
+    Err(format!("Too many redirects fetching {initial_url}"))
 }
 
 fn fetch_about(url: &Url) -> ResourceResponse {
@@ -238,7 +313,7 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="shell">
-    <p class="badge">NIHILITY PRIVATE ENGINE v0.1 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.1 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with zero disk logs, no telemetry, no JavaScript attack surface, built-in ad/malware shield, and Chrome/Brave import.</p>
 
@@ -279,18 +354,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_bare_domain_and_localhost() {
+    fn normalizes_schemes_case_insensitively() {
         assert_eq!(
             normalize_url("example.com").unwrap().as_str(),
             "https://example.com/"
         );
         assert_eq!(
-            normalize_url("localhost:8080/test").unwrap().as_str(),
-            "http://localhost:8080/test"
+            normalize_url("HTTPS://Example.COM/Path").unwrap().as_str(),
+            "https://example.com/Path"
         );
         assert_eq!(
-            normalize_url("about:nihility").unwrap().as_str(),
+            normalize_url("ABOUT:nihility").unwrap().as_str(),
             "about:nihility"
+        );
+        assert_eq!(
+            normalize_url("localhost:8080/test").unwrap().as_str(),
+            "http://localhost:8080/test"
         );
         assert_eq!(normalize_url("  ").unwrap().as_str(), "about:nihility");
     }
@@ -307,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn shield_blocks_ad_host_before_network_dial() {
+    fn shield_blocks_ad_host_and_file_stylesheets_from_web() {
         let policy = ShieldPolicy::default();
         let res = fetch_document_checked(
             &Url::parse("https://doubleclick.net/ad.html").unwrap(),
@@ -315,5 +394,15 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(res, Err((_, BlockReason::AdOrTracker(_)))));
+
+        let base = Url::parse("https://example.com/").unwrap();
+        let css = vec![Url::parse("file:///etc/passwd").unwrap()];
+        let (sheets, blocked) = fetch_stylesheets_checked(&base, &css, &policy);
+        assert!(sheets.is_empty());
+        assert_eq!(blocked.len(), 1);
+        assert!(matches!(
+            blocked[0].1,
+            BlockReason::UnsafeOriginTransition(_)
+        ));
     }
 }

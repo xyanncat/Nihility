@@ -5,15 +5,25 @@ pub enum BlockReason {
     AdOrTracker(String),
     MalwareOrPhishing(String),
     InsecureHttp,
+    UnsupportedScheme(String),
+    UnsafeOriginTransition(String),
 }
 
 impl std::fmt::Display for BlockReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BlockReason::AdOrTracker(host) => write!(f, "Blocked ad/tracker domain: {host}"),
-            BlockReason::MalwareOrPhishing(host) => write!(f, "Blocked malware/phishing domain: {host}"),
+            BlockReason::MalwareOrPhishing(host) => {
+                write!(f, "Blocked malware/phishing domain: {host}")
+            }
             BlockReason::InsecureHttp => {
                 write!(f, "Blocked insecure HTTP connection (HTTPS-only shield active)")
+            }
+            BlockReason::UnsupportedScheme(scheme) => {
+                write!(f, "Blocked unsupported URL scheme: {scheme}:")
+            }
+            BlockReason::UnsafeOriginTransition(msg) => {
+                write!(f, "Blocked unsafe cross-origin navigation: {msg}")
             }
         }
     }
@@ -67,19 +77,29 @@ impl ShieldState {
     }
 
     pub fn check_url(&self, url: &Url) -> Result<(), BlockReason> {
+        self.check_url_with_loopback(url, true)
+    }
+
+    pub fn check_url_with_loopback(
+        &self,
+        url: &Url,
+        allow_loopback_http: bool,
+    ) -> Result<(), BlockReason> {
         match url.scheme() {
             "about" | "file" => return Ok(()),
             "http" => {
-                if self.policy.https_only && !is_loopback_host(url.host_str()) {
+                if self.policy.https_only
+                    && !(allow_loopback_http && is_loopback_host(url.host_str()))
+                {
                     return Err(BlockReason::InsecureHttp);
                 }
             }
             "https" => {}
-            _ => return Err(BlockReason::InsecureHttp),
+            other => return Err(BlockReason::UnsupportedScheme(other.to_string())),
         }
 
         if let Some(host) = url.host_str() {
-            let lower = host.to_ascii_lowercase();
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
             if self.policy.block_malware && matches_domain_list(&lower, MALWARE_DOMAINS) {
                 return Err(BlockReason::MalwareOrPhishing(lower));
             }
@@ -92,11 +112,42 @@ impl ShieldState {
         Ok(())
     }
 
+    /// Enforce origin isolation for viewport link clicks (blocks remote pages from calling internal or local schemes).
+    pub fn check_viewport_navigation(&self, origin: &Url, target: &Url) -> Result<(), BlockReason> {
+        let origin_is_internal = origin.scheme() == "about";
+        let origin_is_web = matches!(origin.scheme(), "http" | "https");
+
+        match target.scheme() {
+            "nihility" | "import-logins" | "import-bookmarks" | "about" => {
+                if !origin_is_internal {
+                    return Err(BlockReason::UnsafeOriginTransition(format!(
+                        "{} cannot navigate to {}:",
+                        origin.scheme(),
+                        target.scheme()
+                    )));
+                }
+                Ok(())
+            }
+            "file" => {
+                if origin_is_web {
+                    return Err(BlockReason::UnsafeOriginTransition(format!(
+                        "{} cannot open local file:// URL",
+                        origin.scheme()
+                    )));
+                }
+                Ok(())
+            }
+            _ => self.check_url(target),
+        }
+    }
+
     pub fn record_block(&mut self, url: &Url, reason: &BlockReason) {
         match reason {
             BlockReason::AdOrTracker(_) => self.blocked_ads += 1,
             BlockReason::MalwareOrPhishing(_) => self.blocked_malware += 1,
-            BlockReason::InsecureHttp => self.blocked_http += 1,
+            BlockReason::InsecureHttp
+            | BlockReason::UnsupportedScheme(_)
+            | BlockReason::UnsafeOriginTransition(_) => self.blocked_http += 1,
         }
         if self.recent_blocked.len() >= 32 {
             self.recent_blocked.remove(0);
@@ -106,16 +157,24 @@ impl ShieldState {
     }
 }
 
-fn is_loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(h) = host else {
+        return false;
+    };
+    let clean = h.trim_end_matches('.');
+    matches!(clean, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
 fn matches_domain_list(host: &str, list: &[&str]) -> bool {
+    let clean = host.trim_end_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
     list.iter().any(|&domain| {
-        host == domain
-            || (host.len() > domain.len()
-                && host.ends_with(domain)
-                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+        clean == domain
+            || (clean.len() > domain.len()
+                && clean.ends_with(domain)
+                && clean.as_bytes()[clean.len() - domain.len() - 1] == b'.')
     })
 }
 
@@ -158,6 +217,7 @@ pub fn escape_html(input: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 const AD_TRACKER_DOMAINS: &[&str] = &[
@@ -220,7 +280,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_ads_malware_and_plaintext_http_but_allows_https_and_localhost() {
+    fn blocks_ads_malware_trailing_dots_and_plaintext_http() {
         let shield = ShieldState::new();
 
         assert!(matches!(
@@ -228,16 +288,59 @@ mod tests {
             Err(BlockReason::AdOrTracker(_))
         ));
         assert!(matches!(
-            shield.check_url(&Url::parse("https://coinhive.com/lib/coinhive.min.js").unwrap()),
+            shield.check_url(&Url::parse("https://doubleclick.net./pixel").unwrap()),
+            Err(BlockReason::AdOrTracker(_))
+        ));
+        assert!(matches!(
+            shield.check_url(&Url::parse("https://coinhive.com./lib/coinhive.min.js").unwrap()),
             Err(BlockReason::MalwareOrPhishing(_))
         ));
         assert!(matches!(
             shield.check_url(&Url::parse("http://example.com").unwrap()),
             Err(BlockReason::InsecureHttp)
         ));
+        assert!(matches!(
+            shield.check_url(&Url::parse("javascript:alert(1)").unwrap()),
+            Err(BlockReason::UnsupportedScheme(_))
+        ));
 
         assert!(shield.check_url(&Url::parse("http://localhost:8080/").unwrap()).is_ok());
         assert!(shield.check_url(&Url::parse("https://example.com/").unwrap()).is_ok());
         assert!(shield.check_url(&Url::parse("about:nihility").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn blocks_cross_origin_escalation_from_web_pages() {
+        let shield = ShieldState::new();
+        let web_origin = Url::parse("https://untrusted.example/page").unwrap();
+        let internal_origin = Url::parse("about:nihility").unwrap();
+
+        assert!(matches!(
+            shield.check_viewport_navigation(
+                &web_origin,
+                &Url::parse("nihility://toggle-https-only").unwrap()
+            ),
+            Err(BlockReason::UnsafeOriginTransition(_))
+        ));
+        assert!(matches!(
+            shield.check_viewport_navigation(
+                &web_origin,
+                &Url::parse("import-logins:C:/Passwords.csv").unwrap()
+            ),
+            Err(BlockReason::UnsafeOriginTransition(_))
+        ));
+        assert!(matches!(
+            shield.check_viewport_navigation(
+                &web_origin,
+                &Url::parse("file:///etc/passwd").unwrap()
+            ),
+            Err(BlockReason::UnsafeOriginTransition(_))
+        ));
+        assert!(shield
+            .check_viewport_navigation(
+                &internal_origin,
+                &Url::parse("nihility://import-bookmarks").unwrap()
+            )
+            .is_ok());
     }
 }

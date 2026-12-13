@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use url::Url;
 
 pub type NodeId = usize;
+pub const MAX_DOM_DEPTH: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct ElementData {
@@ -59,7 +60,7 @@ impl Document {
         for node in &self.nodes {
             if let NodeData::Element(el) = &node.data {
                 if el.tag == "title" {
-                    let text = self.collect_text(node.children.as_slice());
+                    let text = self.collect_text(node.children.as_slice(), 0);
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         return Some(trimmed.to_string());
@@ -76,7 +77,7 @@ impl Document {
         for node in &self.nodes {
             if let NodeData::Element(el) = &node.data {
                 if el.tag == "style" {
-                    let css = self.collect_text(&node.children);
+                    let css = self.collect_text(&node.children, 0);
                     if !css.trim().is_empty() {
                         blocks.push(css);
                     }
@@ -109,12 +110,17 @@ impl Document {
         out
     }
 
-    fn collect_text(&self, ids: &[NodeId]) -> String {
+    fn collect_text(&self, ids: &[NodeId], depth: usize) -> String {
+        if depth > MAX_DOM_DEPTH {
+            return String::new();
+        }
         let mut out = String::new();
         for &id in ids {
             match &self.nodes[id].data {
                 NodeData::Text(t) => out.push_str(t),
-                NodeData::Element(_) => out.push_str(&self.collect_text(&self.nodes[id].children)),
+                NodeData::Element(_) => {
+                    out.push_str(&self.collect_text(&self.nodes[id].children, depth + 1))
+                }
                 _ => {}
             }
         }

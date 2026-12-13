@@ -1,22 +1,27 @@
 use crate::dom::{parse_html, Document};
 use crate::importer::{
-    import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file, Bookmark,
-    BrowserSource, VaultEntry,
+    import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file,
+    percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
 use crate::layout::{layout_document, LayoutOutput};
-use crate::net::{fetch_document_checked, fetch_stylesheets_checked};
+use crate::net::{fetch_document_checked, fetch_stylesheets_checked, normalize_url};
 use crate::paint::FontEngine;
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
 use crate::style::{compute_styles, StyleTree};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
+
+const MAX_CONCURRENT_FETCHES: usize = 4;
 
 #[derive(Debug)]
 pub enum AppEvent {
     FetchComplete {
         request_id: u64,
         push_history: bool,
+        history_target_index: Option<usize>,
         result: Result<FetchOutcome, String>,
     },
 }
@@ -64,6 +69,7 @@ pub struct BrowserState {
     pub import_notes: Vec<String>,
     next_request_id: u64,
     active_request_id: u64,
+    in_flight_fetches: Arc<AtomicUsize>,
 }
 
 impl BrowserState {
@@ -89,6 +95,7 @@ impl BrowserState {
             import_notes: Vec::new(),
             next_request_id: 1,
             active_request_id: 0,
+            in_flight_fetches: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -105,15 +112,13 @@ impl BrowserState {
 
     pub fn import_bookmarks_from_browsers(&mut self) {
         let (list, notes) = import_bookmarks_auto();
-        if !list.is_empty() {
-            for bm in list {
-                if !self
-                    .bookmarks
-                    .iter()
-                    .any(|e| e.url == bm.url && e.title == bm.title)
-                {
-                    self.bookmarks.push(bm);
-                }
+        for bm in list {
+            if !self
+                .bookmarks
+                .iter()
+                .any(|e| e.url == bm.url && e.title == bm.title)
+            {
+                self.bookmarks.push(bm);
             }
         }
         self.import_notes = notes;
@@ -179,10 +184,64 @@ impl BrowserState {
         }
     }
 
+    /// Navigate from an untrusted/internal viewport `<a>` click with origin isolation.
+    pub fn navigate_viewport_link(
+        &mut self,
+        href: &str,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) {
+        let trimmed = href.trim();
+        if trimmed.starts_with('#') {
+            self.scroll_y = 0.0;
+            return;
+        }
+        let target = self
+            .current_url
+            .join(trimmed)
+            .or_else(|_| normalize_url(trimmed));
+        let Ok(url) = target else {
+            return;
+        };
+        if let Err(reason) = self.shield.check_viewport_navigation(&self.current_url, &url) {
+            self.cancel_pending_requests();
+            self.apply_outcome(
+                Ok(FetchOutcome::Blocked { url, reason }),
+                false,
+                None,
+                fonts,
+                viewport_w,
+            );
+            return;
+        }
+        self.navigate_async(url, true, proxy, fonts, viewport_w);
+    }
+
+    fn cancel_pending_requests(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.active_request_id = id;
+        self.loading = false;
+        id
+    }
+
     pub fn navigate_async(
         &mut self,
         url: Url,
         push_history: bool,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) {
+        self.navigate_with_target(url, push_history, None, proxy, fonts, viewport_w);
+    }
+
+    fn navigate_with_target(
+        &mut self,
+        url: Url,
+        push_history: bool,
+        history_target_index: Option<usize>,
         proxy: &EventLoopProxy<AppEvent>,
         fonts: &FontEngine,
         viewport_w: f32,
@@ -194,31 +253,56 @@ impl BrowserState {
             return;
         }
 
-        self.current_url = url.clone();
-
         if url.scheme() == "about" {
+            self.cancel_pending_requests();
+            self.current_url = url.clone();
             if let Some(outcome) = self.render_internal_about(&url) {
-                self.apply_outcome(Ok(outcome), push_history, fonts, viewport_w);
+                self.apply_outcome(
+                    Ok(outcome),
+                    push_history,
+                    history_target_index,
+                    fonts,
+                    viewport_w,
+                );
                 return;
             }
             let res = load_page_sync(&url, &self.shield.policy);
-            self.apply_outcome(res, push_history, fonts, viewport_w);
+            self.apply_outcome(res, push_history, history_target_index, fonts, viewport_w);
             return;
         }
 
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
-        self.active_request_id = request_id;
+        if let Err(reason) = self.shield.check_url(&url) {
+            self.cancel_pending_requests();
+            self.apply_outcome(
+                Ok(FetchOutcome::Blocked { url, reason }),
+                push_history,
+                history_target_index,
+                fonts,
+                viewport_w,
+            );
+            return;
+        }
+
+        if self.in_flight_fetches.load(Ordering::Relaxed) >= MAX_CONCURRENT_FETCHES {
+            self.status_text = "Busy: wait for active network requests to finish.".to_string();
+            return;
+        }
+
+        let request_id = self.cancel_pending_requests();
         self.loading = true;
         self.status_text = format!("Loading {url}...");
 
         let proxy = proxy.clone();
         let policy = self.shield.policy.clone();
+        let in_flight = self.in_flight_fetches.clone();
+        in_flight.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let result = load_page_sync(&url, &policy);
+            in_flight.fetch_sub(1, Ordering::Relaxed);
             let _ = proxy.send_event(AppEvent::FetchComplete {
                 request_id,
                 push_history,
+                history_target_index,
                 result,
             });
         });
@@ -232,26 +316,29 @@ impl BrowserState {
     ) -> bool {
         match url.scheme() {
             "import-logins" => {
-                let raw_path = url.path().replace("%20", " ");
-                self.import_logins_csv_path(&raw_path);
+                self.cancel_pending_requests();
+                let decoded_path = percent_decode_path(url.path());
+                self.import_logins_csv_path(&decoded_path);
                 let vault_url = Url::parse("about:vault").unwrap();
                 self.current_url = vault_url.clone();
                 if let Some(outcome) = self.render_internal_about(&vault_url) {
-                    self.apply_outcome(Ok(outcome), true, fonts, viewport_w);
+                    self.apply_outcome(Ok(outcome), true, None, fonts, viewport_w);
                 }
                 true
             }
             "import-bookmarks" => {
-                let raw_path = url.path().replace("%20", " ");
-                self.import_bookmarks_file_path(&raw_path);
+                self.cancel_pending_requests();
+                let decoded_path = percent_decode_path(url.path());
+                self.import_bookmarks_file_path(&decoded_path);
                 let bm_url = Url::parse("about:bookmarks").unwrap();
                 self.current_url = bm_url.clone();
                 if let Some(outcome) = self.render_internal_about(&bm_url) {
-                    self.apply_outcome(Ok(outcome), true, fonts, viewport_w);
+                    self.apply_outcome(Ok(outcome), true, None, fonts, viewport_w);
                 }
                 true
             }
             "nihility" => {
+                self.cancel_pending_requests();
                 let action = url.host_str().unwrap_or(url.path());
                 match action {
                     "import-bookmarks" => {
@@ -259,7 +346,7 @@ impl BrowserState {
                         let target = Url::parse("about:bookmarks").unwrap();
                         self.current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, fonts, viewport_w);
+                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "import-logins-downloads" => {
@@ -267,7 +354,7 @@ impl BrowserState {
                         let target = Url::parse("about:vault").unwrap();
                         self.current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, fonts, viewport_w);
+                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-vault-reveal" => {
@@ -275,7 +362,7 @@ impl BrowserState {
                         let target = Url::parse("about:vault").unwrap();
                         self.current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, fonts, viewport_w);
+                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-https-only" => {
@@ -283,7 +370,7 @@ impl BrowserState {
                         let target = Url::parse("about:shield").unwrap();
                         self.current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, fonts, viewport_w);
+                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "toggle-adblock" => {
@@ -292,22 +379,27 @@ impl BrowserState {
                         let target = Url::parse("about:shield").unwrap();
                         self.current_url = target.clone();
                         if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome(Ok(outcome), false, fonts, viewport_w);
+                            self.apply_outcome(Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
                     "clear-session" => {
                         self.history.clear();
                         self.history_index = None;
                         self.bookmarks.clear();
+                        for entry in &mut self.vault {
+                            entry.wipe_secret();
+                        }
                         self.vault.clear();
                         self.vault_reveal_passwords = false;
-                        self.import_notes =
-                            vec!["Session cleared: RAM history, bookmarks, and logins wiped.".to_string()];
+                        self.import_notes = vec![
+                            "Session cleared: RAM history, bookmarks, and logins wiped."
+                                .to_string(),
+                        ];
                         self.shield.recent_blocked.clear();
                         let target = Url::parse("about:nihility").unwrap();
                         self.current_url = target.clone();
                         let res = load_page_sync(&target, &self.shield.policy);
-                        self.apply_outcome(res, true, fonts, viewport_w);
+                        self.apply_outcome(res, true, None, fonts, viewport_w);
                     }
                     _ => {}
                 }
@@ -330,7 +422,9 @@ impl BrowserState {
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                         let lower = name.to_ascii_lowercase();
                         if lower.ends_with(".csv")
-                            && (lower.contains("password") || lower.contains("brave") || lower.contains("chrome"))
+                            && (lower.contains("password")
+                                || lower.contains("brave")
+                                || lower.contains("chrome"))
                         {
                             found.push(p);
                         }
@@ -542,9 +636,8 @@ impl BrowserState {
         if let Some(idx) = self.history_index {
             if idx > 0 {
                 let new_idx = idx - 1;
-                self.history_index = Some(new_idx);
                 let url = self.history[new_idx].clone();
-                self.navigate_async(url, false, proxy, fonts, viewport_w);
+                self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
             }
         }
     }
@@ -558,9 +651,8 @@ impl BrowserState {
         if let Some(idx) = self.history_index {
             if idx + 1 < self.history.len() {
                 let new_idx = idx + 1;
-                self.history_index = Some(new_idx);
                 let url = self.history[new_idx].clone();
-                self.navigate_async(url, false, proxy, fonts, viewport_w);
+                self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
             }
         }
     }
@@ -572,13 +664,14 @@ impl BrowserState {
         viewport_w: f32,
     ) {
         let url = self.current_url.clone();
-        self.navigate_async(url, false, proxy, fonts, viewport_w);
+        self.navigate_with_target(url, false, self.history_index, proxy, fonts, viewport_w);
     }
 
     pub fn handle_fetch_complete(
         &mut self,
         request_id: u64,
         push_history: bool,
+        history_target_index: Option<usize>,
         result: Result<FetchOutcome, String>,
         fonts: &FontEngine,
         viewport_w: f32,
@@ -587,7 +680,13 @@ impl BrowserState {
             return false;
         }
         self.loading = false;
-        self.apply_outcome(result, push_history, fonts, viewport_w);
+        self.apply_outcome(
+            result,
+            push_history,
+            history_target_index,
+            fonts,
+            viewport_w,
+        );
         true
     }
 
@@ -597,12 +696,22 @@ impl BrowserState {
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) {
+        if !delta_y.is_finite() {
+            return;
+        }
         self.scroll_y += delta_y;
         self.clamp_scroll(viewport_h);
     }
 
     pub fn clamp_scroll(&mut self, viewport_h: f32) {
-        let max_scroll = (self.layout.content_height - viewport_h).max(0.0);
+        if !self.scroll_y.is_finite() {
+            self.scroll_y = 0.0;
+        }
+        let max_scroll = if self.layout.content_height.is_finite() && viewport_h.is_finite() {
+            (self.layout.content_height - viewport_h).max(0.0)
+        } else {
+            0.0
+        };
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
     }
 
@@ -610,9 +719,15 @@ impl BrowserState {
         &mut self,
         result: Result<FetchOutcome, String>,
         push_history: bool,
+        history_target_index: Option<usize>,
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
+        if let Some(target_idx) = history_target_index {
+            if target_idx < self.history.len() {
+                self.history_index = Some(target_idx);
+            }
+        }
         match result {
             Ok(FetchOutcome::Loaded {
                 final_url,
@@ -734,4 +849,36 @@ fn render_error_html(url: &Url, err: &str) -> String {
         <p><a href="about:nihility">Return to Nihility Home</a></p>
         </div></body></html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancels_stale_async_request_and_sanitizes_nan_scroll() {
+        let mut browser = BrowserState::new(Url::parse("about:nihility").unwrap());
+        browser.active_request_id = 1;
+        browser.loading = true;
+        let stale_id = browser.active_request_id;
+
+        // Simulate user switching to internal about: page before slow fetch returns
+        browser.cancel_pending_requests();
+        assert!(!browser.loading);
+
+        let fonts = FontEngine::new();
+        let accepted = browser.handle_fetch_complete(
+            stale_id,
+            true,
+            None,
+            Err("stale".to_string()),
+            &fonts,
+            800.0,
+        );
+        assert!(!accepted);
+
+        browser.scroll_y = f32::NAN;
+        browser.clamp_scroll(600.0);
+        assert_eq!(browser.scroll_y, 0.0);
+    }
 }

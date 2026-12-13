@@ -28,6 +28,7 @@ pub enum UiAction {
     Bookmarks,
     Vault,
     Shield,
+    Toolbar,
     Viewport,
 }
 
@@ -45,24 +46,25 @@ pub struct ToolbarLayout {
 
 impl ToolbarLayout {
     pub fn compute(width: f32, height: f32) -> Self {
+        let w = width.max(240.0);
         let btn_y = 10.0;
         let btn_sz = 32.0;
-        let gap = 6.0;
-        let mut x = 12.0;
+        let gap = if w < 520.0 { 4.0 } else { 6.0 };
+        let mut x = 10.0;
 
         let home = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
-        x += btn_sz + 8.0;
+        x += btn_sz + gap;
         let back = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + gap;
         let forward = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + gap;
         let reload = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
-        x += btn_sz + 10.0;
+        x += btn_sz + 8.0;
 
-        let right_pill_w = 56.0;
-        let shield_w = 72.0;
-        let right_total = right_pill_w * 2.0 + shield_w + gap * 2.0 + 12.0;
-        let rx = (width - right_total).max(x + 130.0);
+        let right_pill_w = if w < 520.0 { 42.0 } else { 56.0 };
+        let shield_w = if w < 520.0 { 48.0 } else { 72.0 };
+        let right_total = right_pill_w * 2.0 + shield_w + gap * 2.0 + 10.0;
+        let rx = (w - right_total).max(x + 60.0).min(w - right_total);
 
         let bookmarks = Rect { x: rx, y: btn_y, width: right_pill_w, height: btn_sz };
         let vault = Rect {
@@ -78,7 +80,7 @@ impl ToolbarLayout {
             height: btn_sz,
         };
 
-        let url_w = (rx - x - 10.0).max(120.0);
+        let url_w = (rx - x - 8.0).max(50.0);
         let url_bar = Rect {
             x,
             y: 9.0,
@@ -122,9 +124,25 @@ impl ToolbarLayout {
             UiAction::Vault
         } else if self.shield.contains(px, py) {
             UiAction::Shield
+        } else if py < TOOLBAR_HEIGHT {
+            UiAction::Toolbar
         } else {
             UiAction::Viewport
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_empty_space_does_not_hit_viewport_and_stays_in_bounds() {
+        let tb = ToolbarLayout::compute(420.0, 600.0);
+        assert_eq!(tb.hit_test(5.0, 2.0), UiAction::Toolbar);
+        assert_eq!(tb.hit_test(5.0, 60.0), UiAction::Viewport);
+        assert!(tb.shield.x + tb.shield.width <= 420.0);
+        assert!(tb.url_bar.x + tb.url_bar.width < tb.bookmarks.x);
     }
 }
 

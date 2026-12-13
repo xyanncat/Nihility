@@ -225,10 +225,21 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn set_clip(&mut self, rect: Rect) {
-        let x0 = rect.x.max(0.0);
-        let y0 = rect.y.max(0.0);
-        let x1 = (rect.x + rect.width).min(self.width as f32);
-        let y1 = (rect.y + rect.height).min(self.height as f32);
+        if !rect_is_finite(&rect) {
+            self.clip = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
+            return;
+        }
+        let max_w = self.width as f32;
+        let max_h = self.height as f32;
+        let x0 = rect.x.clamp(0.0, max_w);
+        let y0 = rect.y.clamp(0.0, max_h);
+        let x1 = (rect.x + rect.width).clamp(x0, max_w);
+        let y1 = (rect.y + rect.height).clamp(y0, max_h);
         self.clip = Rect {
             x: x0,
             y: y0,
@@ -247,7 +258,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
-        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        if color.a == 0 || !rect_is_finite(&rect) || rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
         let x0 = rect.x.max(self.clip.x).floor() as i32;
@@ -279,7 +290,12 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
-        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        if color.a == 0
+            || !rect_is_finite(&rect)
+            || !radius.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
             return;
         }
         let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
@@ -295,6 +311,9 @@ impl<'a> Canvas<'a> {
         let y1 = (rect.y + rect.height)
             .min(self.clip.y + self.clip.height)
             .ceil() as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
 
         let inner_left = rect.x + r;
         let inner_right = rect.x + rect.width - r;
@@ -380,7 +399,16 @@ impl<'a> Canvas<'a> {
         bold: bool,
         mono: bool,
     ) -> f32 {
-        if color.a == 0 || text.is_empty() {
+        if color.a == 0
+            || text.is_empty()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !font_size.is_finite()
+            || x < -100_000.0
+            || x > 100_000.0
+            || y < -100_000.0
+            || y > 100_000.0
+        {
             return 0.0;
         }
         let (slot, Some(font)) = fonts.pick_font(bold, mono) else {
@@ -393,16 +421,18 @@ impl<'a> Canvas<'a> {
 
         for ch in text.chars() {
             let (metrics, bitmap) = fonts.rasterize_char(slot, font, ch, font_size);
-            if metrics.width > 0 && metrics.height > 0 {
-                let gx = pen_x.round() as i32 + metrics.xmin;
-                let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+            if metrics.width > 0 && metrics.height > 0 && pen_x.is_finite() {
+                let gx = (pen_x.round() as i32).saturating_add(metrics.xmin);
+                let gy = (baseline_y.round() as i32)
+                    .saturating_sub(metrics.height as i32)
+                    .saturating_sub(metrics.ymin);
                 for row in 0..metrics.height {
-                    let py = gy + row as i32;
+                    let py = gy.saturating_add(row as i32);
                     if py < self.clip.y as i32 || py >= (self.clip.y + self.clip.height) as i32 {
                         continue;
                     }
                     for col in 0..metrics.width {
-                        let px = gx + col as i32;
+                        let px = gx.saturating_add(col as i32);
                         if px < self.clip.x as i32 || px >= (self.clip.x + self.clip.width) as i32 {
                             continue;
                         }
@@ -415,6 +445,9 @@ impl<'a> Canvas<'a> {
                 }
             }
             pen_x += metrics.advance_width;
+            if pen_x > self.clip.x + self.clip.width + 64.0 {
+                break;
+            }
         }
         pen_x - x
     }
@@ -489,6 +522,10 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+fn rect_is_finite(rect: &Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
 
 /// Paint the web document layout into `viewport` on `canvas` with vertical scroll offset `scroll_y`.
