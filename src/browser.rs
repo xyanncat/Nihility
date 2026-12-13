@@ -13,7 +13,7 @@ use crate::importer::{
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
 use crate::layout::{
-    layout_document_full, layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
+    layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
 };
 use crate::media::{
     decode_media_bytes, discover_media_sources, DecodedMedia, TabMediaState, MAX_MEDIA_BYTES,

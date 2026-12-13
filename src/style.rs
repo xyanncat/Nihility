@@ -276,6 +276,7 @@ struct Rule {
     declarations: Vec<Declaration>,
 }
 
+#[derive(Clone)]
 pub struct StyleTree {
     pub styles: Vec<ComputedStyle>,
 }

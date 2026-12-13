@@ -1104,6 +1104,7 @@ mod tests {
                 z_index: 0,
                 fixed: false,
                 clip: None,
+                layer_tier: 0,
             },
             TextFragment {
                 x: 10.0,
@@ -1118,6 +1119,7 @@ mod tests {
                 z_index: 0,
                 fixed: false,
                 clip: None,
+                layer_tier: 0,
             },
         ];
         ui.find_query = "shield".to_string();
@@ -1143,6 +1145,7 @@ mod tests {
                 z_index: 0,
                 fixed: false,
                 clip: None,
+                layer_tier: 0,
             },
             TextFragment {
                 x: 56.0,
@@ -1157,6 +1160,7 @@ mod tests {
                 z_index: 0,
                 fixed: false,
                 clip: None,
+                layer_tier: 0,
             },
         ];
         ui.find_query = "private browser".to_string();
