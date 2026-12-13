@@ -332,8 +332,8 @@ const NIHILITY_HOME_HTML: &str = r#"<!doctype html>
       <h2>Verified HTTPS Destinations</h2>
       <ul>
         <li><a href="https://example.com">https://example.com</a> — Baseline HTTPS page test</li>
-        <li><a href="https://servo.org">https://servo.org</a> — Servo parallel browser engine project</li>
         <li><a href="https://www.rust-lang.org">https://www.rust-lang.org</a> — Rust programming language</li>
+        <li><a href="https://docs.rs">https://docs.rs</a> — Rust crate documentation</li>
       </ul>
     </div>
 

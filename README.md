@@ -4,7 +4,7 @@
 
 # Nihility
 
-**A lightweight, zero-log, pure-Rust web browser inspired by Servo's architecture.**
+**A lightweight, zero-log, pure-Rust private web browser.**
 
 [![Rust](https://img.shields.io/badge/Rust-2021_Edition-7c5cff?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Release](https://img.shields.io/github/v/release/xyanncat/Nihility?style=for-the-badge&color=9f8cff)](https://github.com/xyanncat/Nihility/releases)
@@ -30,11 +30,11 @@ Nihility is built from the ground up in pure Rust to stay **minimal, transparent
 
 ## Architecture
 
-Nihility follows the modular pipeline layout of [`servo/servo`](https://github.com/servo/servo):
+Nihility uses a clean, modular pure-Rust browser pipeline:
 
 ```mermaid
 flowchart LR
-    UI["ui.rs / main.rs\nNihility Chrome & Input"] --> Browser["browser.rs\nConstellation & RAM State"]
+    UI["ui.rs / main.rs\nNihility Chrome & Input"] --> Browser["browser.rs\nNavigation & RAM State"]
     Browser --> Shield["shield.rs\nAd / Malware / HTTPS Gate"]
     Shield --> Net["net.rs\nureq TLS + about: + file://"]
     Net --> DOM["dom.rs\nhtml5ever Arena DOM"]
@@ -45,17 +45,17 @@ flowchart LR
     Import["importer.rs\nChrome / Brave Import"] --> Browser
 ```
 
-| Module | Servo Reference | Responsibility |
-|---|---|---|
-| [`src/net.rs`](src/net.rs) | `components/net` | `about:`, `file://`, and `http(s)://` fetching (`ureq` with SChannel on Windows / `rustls` on Linux), redirect checks, external CSS loading |
-| [`src/shield.rs`](src/shield.rs) | — | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement (loopback allowed), blocked landing page |
-| [`src/dom.rs`](src/dom.rs) | `components/script` (DOM) | Flat arena DOM (`NodeId`) via `html5ever::interface::TreeSink`, extracting `<title>`, `<style>`, and `<link rel="stylesheet">` |
-| [`src/style.rs`](src/style.rs) | `components/style` | Built-in UA stylesheet, forgiving CSS parser, selector specificity, inline `style="..."` cascade, property inheritance |
-| [`src/layout.rs`](src/layout.rs) | `components/layout` | Block & anonymous inline boxes, word-wrapping text layout, `max-width` + `margin: auto` centering, clickable `<a>` hitboxes |
-| [`src/paint.rs`](src/paint.rs) | `components/compositing` | `fontdb` + `fontdue` glyph rasterizer with cache, embedded JPEG logo sprite decoder, clipped `softbuffer` pixel `Canvas` |
-| [`src/importer.rs`](src/importer.rs) | — | Pure-Rust Chrome & Brave `Bookmarks` JSON auto-discovery/parser and RFC-4180 `Passwords.csv` importer |
-| [`src/browser.rs`](src/browser.rs) | `components/constellation` | In-memory history stack, async worker thread + `EventLoopProxy`, `about:bookmarks` / `about:vault` / `about:shield` pages |
-| [`src/ui.rs`](src/ui.rs) & [`src/main.rs`](src/main.rs) | `ports/servoshell/desktop` | Custom dark toolbar, embedded window icon, pill URL bar, scrollbar, link preview pill, CLI flags, and `winit` event loop |
+| Module | Responsibility |
+|---|---|
+| [`src/net.rs`](src/net.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq` with SChannel on Windows / `rustls` on Linux), redirect checks, external CSS loading |
+| [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement (loopback allowed), blocked landing page |
+| [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever::interface::TreeSink`, extracting `<title>`, `<style>`, and `<link rel="stylesheet">` |
+| [`src/style.rs`](src/style.rs) | Built-in UA stylesheet, forgiving CSS parser, selector specificity, inline `style="..."` cascade, property inheritance |
+| [`src/layout.rs`](src/layout.rs) | Block & anonymous inline boxes, word-wrapping text layout, `max-width` + `margin: auto` centering, clickable `<a>` hitboxes |
+| [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph rasterizer with cache, embedded JPEG logo sprite decoder, clipped `softbuffer` pixel `Canvas` |
+| [`src/importer.rs`](src/importer.rs) | Pure-Rust Chrome & Brave `Bookmarks` JSON auto-discovery/parser and RFC-4180 `Passwords.csv` importer |
+| [`src/browser.rs`](src/browser.rs) | In-memory history stack, async worker thread + `EventLoopProxy`, `about:bookmarks` / `about:vault` / `about:shield` pages |
+| [`src/ui.rs`](src/ui.rs) & [`src/main.rs`](src/main.rs) | Custom dark toolbar, embedded window icon, pill URL bar, scrollbar, link preview pill, CLI flags, and `winit` event loop |
 
 ---
 

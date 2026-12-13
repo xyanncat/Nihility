@@ -106,7 +106,7 @@ struct LayoutCtx<'a> {
     out: &'a mut LayoutOutput,
 }
 
-/// Build the Servo-inspired box tree and compute fragment coordinates for `viewport_width`.
+/// Build the Nihility box tree and compute fragment coordinates for `viewport_width`.
 pub fn layout_document(
     doc: &Document,
     styles: &StyleTree,

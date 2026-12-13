@@ -3,12 +3,12 @@ name = "nihility"
 version = "0.1.0"
 edition = "2021"
 authors = ["xyanncat"]
-description = "Nihility: a lightweight, zero-log, pure-Rust web browser inspired by Servo's architecture"
+description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
 license = "MIT"
 repository = "https://github.com/xyanncat/Nihility"
 homepage = "https://github.com/xyanncat/Nihility"
 readme = "README.md"
-keywords = ["browser", "privacy", "servo", "html", "css"]
+keywords = ["browser", "privacy", "engine", "html", "css"]
 categories = ["web-programming", "gui"]
 
 [dependencies]
