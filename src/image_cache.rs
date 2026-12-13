@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn decodes_svg_png_and_data_url_with_cache_eviction() {
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="#7c5cff"/></svg>"#;
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="#7c5cff"/></svg>"##;
         let sprite = decode_image_bytes(svg, Some("image/svg+xml"), None).unwrap();
         assert_eq!(sprite.width, 32);
         assert_eq!(sprite.height, 24);

@@ -893,7 +893,7 @@ mod tests {
 
     #[test]
     fn lays_out_inline_svg_and_cached_img_with_alt_fallback() {
-        let html = r#"
+        let html = r##"
             <html><body>
                 <a href="https://example.com/icon">
                     <svg width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" fill="#7c5cff"/></svg>
@@ -901,7 +901,7 @@ mod tests {
                 <img src="https://example.com/pic.png" width="80">
                 <img src="https://doubleclick.net/pixel.gif" alt="ad blocked">
             </body></html>
-        "#;
+        "##;
         let doc = parse_html(html);
         let styles = compute_styles(&doc, &[]);
         let base = Url::parse("https://example.com/").unwrap();
