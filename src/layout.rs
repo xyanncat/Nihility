@@ -1,6 +1,7 @@
 use crate::dom::{Document, ElementData, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::forms::{classify_control, FormControlKind, FormState};
 use crate::image_cache::decode_svg_bytes;
+use crate::media::{MediaKind, MediaRenderSnapshot, TabMediaState};
 use crate::paint::RgbaSprite;
 use crate::style::{
     AlignItemsKind, BoxSizingKind, Color, ComputedStyle, Display, Edges, FlexDirectionKind,
@@ -75,13 +76,72 @@ pub struct LinkHitbox {
     pub href: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaHitAction {
+    TogglePlay,
+    ToggleMute,
+    SeekRatio(f32),
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaFragment {
+    pub rect: Rect,
+    pub snapshot: MediaRenderSnapshot,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaHitbox {
+    pub node_id: NodeId,
+    pub rect: Rect,
+    pub play_rect: Rect,
+    pub seek_rect: Rect,
+    pub mute_rect: Rect,
+}
+
+/// Shared sub-rectangle layout for the dark `<video>` / `<audio>` control bar.
+pub fn media_control_rects(rect: Rect) -> (Rect, Rect, Rect, Rect) {
+    let bar_h = 34.0.min(rect.height);
+    let bar_y = rect.y + rect.height - bar_h;
+    let bar_rect = Rect {
+        x: rect.x,
+        y: bar_y,
+        width: rect.width,
+        height: bar_h,
+    };
+    let play_w = 40.0.min(rect.width * 0.25);
+    let mute_w = 46.0.min(rect.width * 0.25);
+    let play_rect = Rect {
+        x: rect.x,
+        y: bar_y,
+        width: play_w,
+        height: bar_h,
+    };
+    let mute_rect = Rect {
+        x: rect.x + rect.width - mute_w,
+        y: bar_y,
+        width: mute_w,
+        height: bar_h,
+    };
+    let seek_x = play_rect.x + play_rect.width + 8.0;
+    let seek_w = (mute_rect.x - 8.0 - seek_x).max(20.0);
+    let seek_rect = Rect {
+        x: seek_x,
+        y: bar_y + (bar_h - 8.0) * 0.5,
+        width: seek_w,
+        height: 8.0,
+    };
+    (bar_rect, play_rect, seek_rect, mute_rect)
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutOutput {
     pub boxes: Vec<BoxFragment>,
     pub images: Vec<ImageFragment>,
     pub controls: Vec<ControlFragment>,
+    pub media_boxes: Vec<MediaFragment>,
     pub texts: Vec<TextFragment>,
     pub control_hits: Vec<ControlHitbox>,
+    pub media_hits: Vec<MediaHitbox>,
     pub links: Vec<LinkHitbox>,
     pub content_height: f32,
     pub page_bg: Color,
@@ -93,12 +153,34 @@ impl LayoutOutput {
             boxes: Vec::new(),
             images: Vec::new(),
             controls: Vec::new(),
+            media_boxes: Vec::new(),
             texts: Vec::new(),
             control_hits: Vec::new(),
+            media_hits: Vec::new(),
             links: Vec::new(),
             content_height: 0.0,
             page_bg: Color::WHITE,
         }
+    }
+
+    pub fn hit_test_media(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, MediaHitAction)> {
+        for hit in self.media_hits.iter().rev() {
+            if hit.rect.contains(doc_x, doc_y) {
+                let action = if hit.play_rect.contains(doc_x, doc_y) {
+                    MediaHitAction::TogglePlay
+                } else if hit.mute_rect.contains(doc_x, doc_y) {
+                    MediaHitAction::ToggleMute
+                } else if hit.seek_rect.contains(doc_x, doc_y) {
+                    let ratio = ((doc_x - hit.seek_rect.x) / hit.seek_rect.width.max(1.0))
+                        .clamp(0.0, 1.0);
+                    MediaHitAction::SeekRatio(ratio)
+                } else {
+                    MediaHitAction::TogglePlay
+                };
+                return Some((hit.node_id, action));
+            }
+        }
+        None
     }
 
     pub fn hit_test_control(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, FormControlKind)> {
@@ -112,6 +194,9 @@ impl LayoutOutput {
 
     pub fn hit_test_node(&self, doc_x: f32, doc_y: f32) -> Option<NodeId> {
         if let Some((nid, _)) = self.hit_test_control(doc_x, doc_y) {
+            return Some(nid);
+        }
+        if let Some((nid, _)) = self.hit_test_media(doc_x, doc_y) {
             return Some(nid);
         }
         for b in self.boxes.iter().rev() {
@@ -169,6 +254,13 @@ enum InlineAtom {
         focused: bool,
         style: ComputedStyle,
     },
+    Media {
+        node_id: NodeId,
+        snapshot: MediaRenderSnapshot,
+        width: f32,
+        height: f32,
+        style: ComputedStyle,
+    },
     LineBreak,
 }
 
@@ -203,6 +295,7 @@ pub fn layout_document_with_images(
 }
 
 /// Layout `doc` with cached images, inline SVG, CSS Flexbox/Grid (`taffy`), and interactive form controls.
+#[allow(dead_code)]
 pub fn layout_document_with_assets(
     doc: &Document,
     styles: &StyleTree,
@@ -212,14 +305,51 @@ pub fn layout_document_with_assets(
     images: &HashMap<String, Arc<RgbaSprite>>,
     forms: Option<&FormState>,
 ) -> LayoutOutput {
+    layout_document_full(
+        doc,
+        styles,
+        viewport_width,
+        measurer,
+        base_url,
+        images,
+        forms,
+        None,
+    )
+}
+
+/// Full layout including cached images, forms, and live `<video>`/`<audio>` media widgets.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_full(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
+) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
-    let root_node = build_block_node(doc, doc.root(), styles, None, base_url, images, forms, measurer, 0);
+    let root_node = build_block_node(
+        doc,
+        doc.root(),
+        styles,
+        None,
+        base_url,
+        images,
+        forms,
+        media,
+        measurer,
+        0,
+    );
     let mut out = LayoutOutput {
         boxes: Vec::new(),
         images: Vec::new(),
         controls: Vec::new(),
+        media_boxes: Vec::new(),
         texts: Vec::new(),
         control_hits: Vec::new(),
+        media_hits: Vec::new(),
         links: Vec::new(),
         content_height: 0.0,
         page_bg,
@@ -271,6 +401,7 @@ pub fn layout_document_with_assets(
         .map(|b| b.rect.y + b.rect.height)
         .chain(out.images.iter().map(|i| i.rect.y + i.rect.height))
         .chain(out.controls.iter().map(|c| c.rect.y + c.rect.height))
+        .chain(out.media_boxes.iter().map(|m| m.rect.y + m.rect.height))
         .fold(root_h, f32::max);
     out.content_height = if max_frag_h.is_finite() {
         max_frag_h.max(0.0)
@@ -307,6 +438,7 @@ fn build_block_node(
     base_url: Option<&Url>,
     images: &HashMap<String, Arc<RgbaSprite>>,
     forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
     measurer: &dyn TextMeasurer,
     depth: usize,
 ) -> LayoutNode {
@@ -341,6 +473,7 @@ fn build_block_node(
             base_url,
             images,
             forms,
+            media,
             measurer,
             &mut children,
             &mut inline_buf,
@@ -355,6 +488,7 @@ fn build_block_node(
             base_url,
             images,
             forms,
+            media,
             measurer,
             &mut children,
             &mut inline_buf,
@@ -379,6 +513,7 @@ fn collect_children(
     base_url: Option<&Url>,
     images: &HashMap<String, Arc<RgbaSprite>>,
     forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
     measurer: &dyn TextMeasurer,
     block_children: &mut Vec<LayoutNode>,
     inline_buf: &mut Vec<InlineAtom>,
@@ -439,6 +574,66 @@ fn collect_children(
                     continue;
                 }
 
+                if el.tag == "video" || el.tag == "audio" {
+                    let kind = if el.tag == "video" {
+                        MediaKind::Video
+                    } else {
+                        MediaKind::Audio
+                    };
+                    let snapshot = media
+                        .and_then(|m| m.snapshot(child_id))
+                        .unwrap_or_else(|| MediaRenderSnapshot {
+                            kind,
+                            frame: None,
+                            playing: false,
+                            muted: el.attr("muted").is_some(),
+                            position_secs: 0.0,
+                            duration_secs: 0.0,
+                            status_label: if kind == MediaKind::Video {
+                                "Video".to_string()
+                            } else {
+                                "Audio".to_string()
+                            },
+                        });
+                    let (def_w, def_h) = match kind {
+                        MediaKind::Video => {
+                            if let Some(frame) = &snapshot.frame {
+                                let fw = (frame.width as f32).clamp(160.0, 640.0);
+                                let fh = ((frame.height as f32) * (fw / frame.width.max(1) as f32))
+                                    + 34.0;
+                                (fw, fh.clamp(120.0, 520.0))
+                            } else {
+                                (320.0, 214.0)
+                            }
+                        }
+                        MediaKind::Audio => (320.0, 38.0),
+                    };
+                    let (w, h) = resolve_media_box(el, child_style, def_w, def_h);
+                    let atom = InlineAtom::Media {
+                        node_id: child_id,
+                        snapshot,
+                        width: w,
+                        height: h,
+                        style: child_style.clone(),
+                    };
+                    if matches!(
+                        child_style.display,
+                        Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                    ) {
+                        flush_inline_buf(block_children, inline_buf);
+                        block_children.push(LayoutNode {
+                            kind: BoxKind::Block(child_id),
+                            children: vec![LayoutNode {
+                                kind: BoxKind::InlineRun(vec![atom]),
+                                children: Vec::new(),
+                            }],
+                        });
+                    } else {
+                        inline_buf.push(atom);
+                    }
+                    continue;
+                }
+
                 if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
                     if let Some(atom) =
                         build_media_atom(doc, child_id, el, child_style, child_href, base_url, images)
@@ -473,6 +668,7 @@ fn collect_children(
                             base_url,
                             images,
                             forms,
+                            media,
                             measurer,
                             depth + 1,
                         ));
@@ -486,6 +682,7 @@ fn collect_children(
                             base_url,
                             images,
                             forms,
+                            media,
                             measurer,
                             block_children,
                             inline_buf,
@@ -702,7 +899,10 @@ fn flush_inline_buf(block_children: &mut Vec<LayoutNode>, inline_buf: &mut Vec<I
     }
     let has_content = inline_buf.iter().any(|atom| match atom {
         InlineAtom::Word { text, .. } => !text.is_empty(),
-        InlineAtom::Image { .. } | InlineAtom::Control { .. } | InlineAtom::LineBreak => true,
+        InlineAtom::Image { .. }
+        | InlineAtom::Control { .. }
+        | InlineAtom::Media { .. }
+        | InlineAtom::LineBreak => true,
     });
     if has_content {
         block_children.push(LayoutNode {
@@ -1054,6 +1254,11 @@ enum PendingKind {
         checked: bool,
         focused: bool,
     },
+    Media {
+        node_id: NodeId,
+        snapshot: MediaRenderSnapshot,
+        draw_h: f32,
+    },
 }
 
 struct PendingLineAtom {
@@ -1175,6 +1380,28 @@ fn run_inline_pass(
                         focused,
                     });
                 }
+                PendingKind::Media {
+                    node_id,
+                    snapshot,
+                    draw_h,
+                } => {
+                    let media_y = y_pos + (line_h - draw_h).max(0.0);
+                    let rect = Rect {
+                        x,
+                        y: media_y,
+                        width: item.width,
+                        height: draw_h,
+                    };
+                    let (_bar, play_rect, seek_rect, mute_rect) = media_control_rects(rect);
+                    out.media_hits.push(MediaHitbox {
+                        node_id,
+                        rect,
+                        play_rect,
+                        seek_rect,
+                        mute_rect,
+                    });
+                    out.media_boxes.push(MediaFragment { rect, snapshot });
+                }
             }
         }
     };
@@ -1225,6 +1452,44 @@ fn run_inline_pass(
                         is_placeholder: *is_placeholder,
                         checked: *checked,
                         focused: *focused,
+                    },
+                    href: None,
+                });
+                line_x += draw_w;
+            }
+            InlineAtom::Media {
+                node_id,
+                snapshot,
+                width,
+                height,
+                style,
+            } => {
+                let mut draw_w = *width;
+                let mut draw_h = *height;
+                if draw_w > max_width && draw_w > 0.0 {
+                    let scale = (max_width / draw_w).max(0.1);
+                    draw_w *= scale;
+                    draw_h *= scale;
+                }
+                if !line_items.is_empty() && line_x + draw_w > max_width {
+                    max_seen_w = max_seen_w.max(line_x);
+                    commit_line(&mut line_items, line_x, line_h, line_align, y, &mut out);
+                    y += line_h;
+                    line_x = 0.0;
+                    line_h = 0.0;
+                } else if !line_items.is_empty() {
+                    line_x += 4.0;
+                }
+                line_align = style.text_align;
+                line_h = line_h.max(draw_h + 6.0);
+                line_items.push(PendingLineAtom {
+                    x_rel: line_x,
+                    width: draw_w,
+                    height: draw_h,
+                    kind: PendingKind::Media {
+                        node_id: *node_id,
+                        snapshot: snapshot.clone(),
+                        draw_h,
                     },
                     href: None,
                 });

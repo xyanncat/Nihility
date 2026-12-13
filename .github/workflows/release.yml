@@ -24,6 +24,10 @@ jobs:
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
           git checkout FETCH_HEAD
+      - name: Install Linux audio dev headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -43,10 +47,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - name: Install MinGW cross-compiler
+      - name: Install Linux audio and MinGW cross-compiler deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          sudo apt-get install -y -qq pkg-config libasound2-dev gcc-mingw-w64-x86-64
       - name: Build Linux and Windows release binaries
         run: |
           cargo build --release

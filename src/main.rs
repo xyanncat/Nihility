@@ -6,6 +6,7 @@ mod forms;
 mod image_cache;
 mod importer;
 mod layout;
+mod media;
 mod net;
 mod paint;
 mod script;
@@ -19,7 +20,8 @@ use crate::devtools::{
     devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
 };
 use crate::forms::FormControlKind;
-use crate::layout::layout_document_with_assets;
+use crate::layout::layout_document_full;
+use crate::media::TabMediaState;
 use crate::net::normalize_url;
 use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
 use crate::script::TabScriptRuntime;
@@ -437,6 +439,16 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             self.sync_window_and_redraw();
                             return;
                         }
+                        if let Some((node_id, action)) =
+                            self.browser.active().layout.hit_test_media(doc_x, doc_y)
+                        {
+                            self.browser
+                                .handle_media_click(node_id, action, &self.fonts, vw, vh);
+                            self.browser
+                                .dispatch_click_event(node_id, &self.fonts, vw, vh);
+                            self.sync_window_and_redraw();
+                            return;
+                        }
                         if self.browser.active().forms.focused.is_some() {
                             self.browser.active_mut().forms.focused = None;
                             self.browser.active_mut().forms.autofill = None;
@@ -732,15 +744,31 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let tb = self.toolbar_layout();
-        if self.browser.tick_script_timers(
-            Instant::now(),
+        let now = Instant::now();
+        let script_dirty = self.browser.tick_script_timers(
+            now,
             &self.fonts,
             tb.viewport.width,
             tb.viewport.height,
-        ) {
+        );
+        let media_dirty = self.browser.tick_media(
+            now,
+            &self.fonts,
+            tb.viewport.width,
+            tb.viewport.height,
+        );
+        if script_dirty || media_dirty {
             self.sync_window_and_redraw();
         }
-        if let Some(deadline) = self.browser.next_script_deadline() {
+        let next_deadline = match (
+            self.browser.next_script_deadline(),
+            self.browser.next_media_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next_deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -761,6 +789,8 @@ fn run_headless_check(target: &str) -> Result<(), String> {
             scripts,
             status,
             images,
+            media,
+            media_errors,
             mut blocked_subresources,
             ..
         } => {
@@ -784,8 +814,10 @@ fn run_headless_check(target: &str) -> Result<(), String> {
                 blocked_subresources.extend(std::mem::take(&mut h.blocked_subresources));
                 styles = compute_styles(&doc, &external_css);
             }
+            let mut media_state = TabMediaState::default();
+            media_state.populate(&doc, &final_url, &media, &media_errors);
             let fonts = FontEngine::new();
-            let layout = layout_document_with_assets(
+            let layout = layout_document_full(
                 &doc,
                 &styles,
                 1120.0,
@@ -793,6 +825,7 @@ fn run_headless_check(target: &str) -> Result<(), String> {
                 Some(&final_url),
                 &images,
                 None,
+                Some(&media_state),
             );
             let mut pixels = vec![0u32; 1120 * 760];
             let mut canvas = Canvas::new(&mut pixels, 1120, 760);

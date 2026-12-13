@@ -7,7 +7,10 @@ use crate::importer::{
     import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file,
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
-use crate::layout::{layout_document_with_assets, LayoutOutput};
+use crate::layout::{layout_document_full, LayoutOutput, MediaHitAction};
+use crate::media::{
+    decode_media_bytes, discover_media_sources, DecodedMedia, TabMediaState, MAX_MEDIA_BYTES,
+};
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
     fetch_stylesheets_checked, fetch_text_subresource, normalize_url,
@@ -50,6 +53,8 @@ pub enum FetchOutcome {
         scripts: Vec<String>,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
+        media: HashMap<String, DecodedMedia>,
+        media_errors: HashMap<String, String>,
         set_cookies: Vec<(Url, String)>,
         blocked_subresources: Vec<(Url, BlockReason)>,
         network_log: Vec<NetworkEntry>,
@@ -80,6 +85,7 @@ pub struct TabState {
     pub styles: StyleTree,
     pub layout: LayoutOutput,
     pub page_images: HashMap<String, Arc<RgbaSprite>>,
+    pub media: TabMediaState,
     pub external_css: Vec<String>,
     pub script: Option<TabScriptRuntime>,
     pub forms: FormState,
@@ -106,6 +112,7 @@ impl TabState {
             styles: empty_styles,
             layout: LayoutOutput::empty(),
             page_images: HashMap::new(),
+            media: TabMediaState::default(),
             external_css: Vec::new(),
             script: None,
             forms: FormState::default(),
@@ -678,6 +685,7 @@ impl BrowserState {
                             tab.network_log.clear();
                             tab.console_logs.clear();
                             tab.page_images.clear();
+                            tab.media.reset();
                             tab.external_css.clear();
                             tab.script = None;
                             tab.forms.reset();
@@ -788,6 +796,8 @@ impl BrowserState {
             styles,
             status: 200,
             images: HashMap::new(),
+            media: HashMap::new(),
+            media_errors: HashMap::new(),
             external_css: Vec::new(),
             scripts: Vec::new(),
             set_cookies: Vec::new(),
@@ -1018,7 +1028,7 @@ impl BrowserState {
     pub fn relayout(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         let tab = &mut self.tabs[self.active_tab];
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_with_assets(
+        tab.layout = layout_document_full(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1026,8 +1036,44 @@ impl BrowserState {
             Some(&tab.current_url),
             &tab.page_images,
             Some(&tab.forms),
+            Some(&tab.media),
         );
         tab.clamp_scroll(viewport_h);
+    }
+
+    pub fn handle_media_click(
+        &mut self,
+        node_id: NodeId,
+        action: MediaHitAction,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let tab = self.active_mut();
+        match action {
+            MediaHitAction::TogglePlay => tab.media.toggle_play(node_id),
+            MediaHitAction::ToggleMute => tab.media.toggle_mute(node_id),
+            MediaHitAction::SeekRatio(ratio) => tab.media.seek_ratio(node_id, ratio),
+        }
+        self.relayout(fonts, viewport_w, viewport_h);
+    }
+
+    pub fn next_media_deadline(&self) -> Option<Instant> {
+        self.active().media.next_deadline()
+    }
+
+    pub fn tick_media(
+        &mut self,
+        now: Instant,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        let updated = self.active_mut().media.tick(now);
+        if updated {
+            self.relayout(fonts, viewport_w, viewport_h);
+        }
+        updated
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) {
@@ -1108,7 +1154,7 @@ impl BrowserState {
             tab.doc = new_doc;
             tab.styles = compute_styles(&tab.doc, &tab.external_css);
             tab.forms.sync_from_dom(&tab.doc);
-            tab.layout = layout_document_with_assets(
+            tab.layout = layout_document_full(
                 &tab.doc,
                 &tab.styles,
                 viewport_w,
@@ -1116,6 +1162,7 @@ impl BrowserState {
                 Some(&tab.current_url),
                 &tab.page_images,
                 Some(&tab.forms),
+                Some(&tab.media),
             );
             tab.clamp_scroll(viewport_h);
         }
@@ -1145,6 +1192,8 @@ impl BrowserState {
                 scripts,
                 status,
                 images,
+                media,
+                media_errors,
                 set_cookies,
                 blocked_subresources,
                 network_log,
@@ -1205,6 +1254,8 @@ impl BrowserState {
                 tab.external_css = external_css;
                 tab.script = active_script;
                 tab.page_images = images;
+                tab.media
+                    .populate(&tab.doc, &tab.current_url, &media, &media_errors);
                 tab.forms.reset();
                 tab.forms.sync_from_dom(&tab.doc);
                 tab.network_log = network_log;
@@ -1229,6 +1280,7 @@ impl BrowserState {
                 tab.external_css.clear();
                 tab.script = None;
                 tab.page_images.clear();
+                tab.media.reset();
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
                     status: "BLOCKED".to_string(),
@@ -1256,6 +1308,7 @@ impl BrowserState {
                 tab.external_css.clear();
                 tab.script = None;
                 tab.page_images.clear();
+                tab.media.reset();
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
                     status: "ERR".to_string(),
@@ -1274,7 +1327,7 @@ impl BrowserState {
         }
         let tab = &mut self.tabs[tab_idx];
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_with_assets(
+        tab.layout = layout_document_full(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1282,6 +1335,7 @@ impl BrowserState {
             Some(&tab.current_url),
             &tab.page_images,
             Some(&tab.forms),
+            Some(&tab.media),
         );
     }
 }
@@ -1442,14 +1496,83 @@ pub fn load_page_with_options(
                 }
             }
 
+            let mut media = HashMap::new();
+            let mut media_errors = HashMap::new();
+            for spec in discover_media_sources(&doc, &resp.final_url) {
+                match fetch_binary_subresource(&resp.final_url, &spec.url, policy, MAX_MEDIA_BYTES) {
+                    Ok(Ok(bin)) => {
+                        let key = spec.url.as_str().to_string();
+                        match decode_media_bytes(
+                            &bin.bytes,
+                            bin.content_type.as_deref(),
+                            Some(&key),
+                            spec.kind,
+                        ) {
+                            Ok(decoded) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "MEDIA",
+                                    status: bin.status.to_string(),
+                                    blocked: false,
+                                    url: key.clone(),
+                                });
+                                media.insert(key, decoded);
+                            }
+                            Err(err) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "MEDIA",
+                                    status: "MEDIA_ERR".to_string(),
+                                    blocked: false,
+                                    url: key.clone(),
+                                });
+                                console_logs.push(ConsoleEntry {
+                                    level: ConsoleLevel::Warn,
+                                    message: format!("Media decode failed ({key}): {err}"),
+                                });
+                                media_errors.insert(key, err);
+                            }
+                        }
+                    }
+                    Ok(Err((blocked_url, reason))) => {
+                        let key = blocked_url.as_str().to_string();
+                        network_log.push(NetworkEntry {
+                            kind: "MEDIA",
+                            status: "BLOCKED".to_string(),
+                            blocked: true,
+                            url: key.clone(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: format!("Shield blocked media {key}: {reason}"),
+                        });
+                        media_errors.insert(key, reason.to_string());
+                        blocked_subresources.push((blocked_url, reason));
+                    }
+                    Err(err) => {
+                        let key = spec.url.as_str().to_string();
+                        network_log.push(NetworkEntry {
+                            kind: "MEDIA",
+                            status: "NET_ERR".to_string(),
+                            blocked: false,
+                            url: key.clone(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: err.clone(),
+                        });
+                        media_errors.insert(key, err);
+                    }
+                }
+            }
+
             console_logs.push(ConsoleEntry {
                 level: ConsoleLevel::Info,
                 message: format!(
-                    "Loaded {} ({} DOM nodes, {} images, {} scripts)",
+                    "Loaded {} ({} DOM nodes, {} images, {} scripts, {} media)",
                     resp.final_url,
                     doc.nodes.len(),
                     images.len(),
-                    scripts.len()
+                    scripts.len(),
+                    media.len()
                 ),
             });
 
@@ -1464,6 +1587,8 @@ pub fn load_page_with_options(
                 scripts,
                 status: resp.status,
                 images,
+                media,
+                media_errors,
                 set_cookies,
                 blocked_subresources,
                 network_log,

@@ -1,5 +1,6 @@
 use crate::forms::FormControlKind;
-use crate::layout::{LayoutOutput, Rect, TextMeasurer};
+use crate::layout::{media_control_rects, LayoutOutput, Rect, TextMeasurer};
+use crate::media::{format_time_mmss, MediaKind};
 use crate::style::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -796,6 +797,139 @@ pub fn paint_document(
                 canvas.set_clip(viewport);
             }
         }
+    }
+
+    for media_frag in &layout.media_boxes {
+        let r = Rect {
+            x: viewport.x + media_frag.rect.x,
+            y: viewport.y + media_frag.rect.y - scroll_y,
+            width: media_frag.rect.width,
+            height: media_frag.rect.height,
+        };
+        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+            continue;
+        }
+        canvas.fill_rounded_rect(r, 6.0, Color::rgb(14, 17, 25));
+        canvas.stroke_rect_outline(r, 1.0, Color::rgb(52, 60, 84));
+        let (bar_rect, play_rect, seek_rect, mute_rect) = media_control_rects(r);
+
+        if media_frag.snapshot.kind == MediaKind::Video {
+            let video_h = (bar_rect.y - r.y).max(0.0);
+            if video_h > 4.0 {
+                let video_rect = Rect {
+                    x: r.x + 1.0,
+                    y: r.y + 1.0,
+                    width: (r.width - 2.0).max(1.0),
+                    height: (video_h - 1.0).max(1.0),
+                };
+                if let Some(frame) = &media_frag.snapshot.frame {
+                    canvas.draw_sprite_scaled(frame, video_rect);
+                } else {
+                    canvas.draw_text(
+                        fonts,
+                        &media_frag.snapshot.status_label,
+                        video_rect.x + 12.0,
+                        video_rect.y + (video_rect.height * 0.5 - 7.0).max(8.0),
+                        TextStyle {
+                            font_size: 13.0,
+                            color: Color::rgb(176, 184, 210),
+                            bold: false,
+                            mono: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        canvas.fill_rect(bar_rect, Color::rgb(22, 26, 38));
+        let play_label = if media_frag.snapshot.playing { "||" } else { ">" };
+        canvas.fill_rounded_rect(
+            Rect {
+                x: play_rect.x + 4.0,
+                y: play_rect.y + 4.0,
+                width: (play_rect.width - 8.0).max(8.0),
+                height: (play_rect.height - 8.0).max(8.0),
+            },
+            4.0,
+            Color::rgb(109, 76, 240),
+        );
+        canvas.draw_text(
+            fonts,
+            play_label,
+            play_rect.x + 14.0,
+            play_rect.y + 9.0,
+            TextStyle {
+                font_size: 13.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: true,
+            },
+        );
+
+        canvas.fill_rounded_rect(seek_rect, 4.0, Color::rgb(46, 52, 72));
+        let ratio = if media_frag.snapshot.duration_secs > 0.0 {
+            (media_frag.snapshot.position_secs / media_frag.snapshot.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if ratio > 0.0 {
+            canvas.fill_rounded_rect(
+                Rect {
+                    x: seek_rect.x,
+                    y: seek_rect.y,
+                    width: (seek_rect.width * ratio).max(4.0),
+                    height: seek_rect.height,
+                },
+                4.0,
+                Color::rgb(139, 92, 246),
+            );
+        }
+
+        let time_str = format!(
+            "{}/{}",
+            format_time_mmss(media_frag.snapshot.position_secs),
+            format_time_mmss(media_frag.snapshot.duration_secs)
+        );
+        canvas.draw_text(
+            fonts,
+            &time_str,
+            seek_rect.x + 6.0,
+            bar_rect.y + 2.0,
+            TextStyle {
+                font_size: 10.0,
+                color: Color::rgb(206, 212, 232),
+                bold: false,
+                mono: true,
+            },
+        );
+
+        let mute_label = if media_frag.snapshot.muted { "MUTE" } else { "VOL" };
+        canvas.fill_rounded_rect(
+            Rect {
+                x: mute_rect.x + 2.0,
+                y: mute_rect.y + 4.0,
+                width: (mute_rect.width - 6.0).max(8.0),
+                height: (mute_rect.height - 8.0).max(8.0),
+            },
+            4.0,
+            if media_frag.snapshot.muted {
+                Color::rgb(96, 48, 60)
+            } else {
+                Color::rgb(42, 48, 68)
+            },
+        );
+        canvas.draw_text(
+            fonts,
+            mute_label,
+            mute_rect.x + 9.0,
+            mute_rect.y + 10.0,
+            TextStyle {
+                font_size: 11.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: true,
+            },
+        );
     }
 
     for text_frag in &layout.texts {
