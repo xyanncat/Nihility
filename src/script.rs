@@ -507,7 +507,7 @@ fn native_fetch_sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
             let pair = JsArray::from_iter(
                 [JsValue::new(resp.status as i32), js_string!(resp.body).into()],
                 ctx,
-            )?;
+            );
             Ok(pair.into())
         }
         Ok(Err((blocked_url, reason))) => {
@@ -594,8 +594,8 @@ fn native_wasm_instantiate(
         Ok(id as i32)
     })?;
 
-    let exports_arr = JsArray::from_iter(export_names, ctx)?;
-    let res = JsArray::from_iter([JsValue::new(inst_id), exports_arr.into()], ctx)?;
+    let exports_arr = JsArray::from_iter(export_names, ctx);
+    let res = JsArray::from_iter([JsValue::new(inst_id), exports_arr.into()], ctx);
     Ok(res.into())
 }
 

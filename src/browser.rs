@@ -1409,7 +1409,7 @@ pub fn load_page_with_options(
                                     url: script_url.as_str().to_string(),
                                 });
                                 set_cookies.extend(res.set_cookies);
-                                scripts.push(res.text);
+                                scripts.push(res.body);
                             }
                             Ok(Err((blocked_url, reason))) => {
                                 network_log.push(NetworkEntry {

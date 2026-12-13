@@ -430,7 +430,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         {
                             self.browser
                                 .handle_control_click(node_id, kind, &self.proxy, &self.fonts, vw, vh);
-                            if kind != FormControlKind::Submit {
+                            if kind != FormControlKind::SubmitButton {
                                 self.browser
                                     .dispatch_click_event(node_id, &self.fonts, vw, vh);
                             }
