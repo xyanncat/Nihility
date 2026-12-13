@@ -1,3 +1,4 @@
+use crate::cookies::CookieJar;
 use crate::shield::{is_loopback_host, BlockReason, ShieldPolicy, ShieldState};
 use std::io::Read;
 use std::path::Path;
@@ -12,6 +13,7 @@ pub struct ResourceResponse {
     pub final_url: Url,
     pub status: u16,
     pub body: String,
+    pub set_cookies: Vec<(Url, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +22,32 @@ pub struct BinaryResource {
     pub status: u16,
     pub content_type: Option<String>,
     pub bytes: Vec<u8>,
+    pub set_cookies: Vec<(Url, String)>,
+}
+
+/// Encode key/value pairs using `application/x-www-form-urlencoded`.
+pub fn encode_form_urlencoded(fields: &[(String, String)]) -> String {
+    fn encode_comp(s: &str, out: &mut String) {
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                    out.push(b as char);
+                }
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+    }
+    let mut out = String::new();
+    for (idx, (k, v)) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        encode_comp(k, &mut out);
+        out.push('=');
+        encode_comp(v, &mut out);
+    }
+    out
 }
 
 /// Normalize user address-bar input into a valid URL (case-insensitive scheme detection).
@@ -88,6 +116,18 @@ pub fn fetch_document_checked(
     url: &Url,
     policy: &ShieldPolicy,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    let empty_jar = CookieJar::new();
+    fetch_document_with_options(url, policy, &empty_jar, true, None)
+}
+
+/// Fetch or POST a top-level document with RAM-only CookieJar and Shield enforcement.
+pub fn fetch_document_with_options(
+    url: &Url,
+    policy: &ShieldPolicy,
+    jar_snapshot: &CookieJar,
+    is_same_site: bool,
+    post_form_body: Option<&str>,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
     let checker = ShieldState {
         policy: policy.clone(),
         ..Default::default()
@@ -108,9 +148,10 @@ pub fn fetch_document_checked(
                 final_url: url.clone(),
                 status: 200,
                 body,
+                set_cookies: Vec::new(),
             }))
         }
-        "http" | "https" => fetch_http_checked(url, &checker),
+        "http" | "https" => fetch_http_checked(url, &checker, jar_snapshot, is_same_site, post_form_body),
         scheme => Ok(Err((
             url.clone(),
             BlockReason::UnsupportedScheme(scheme.to_string()),
@@ -167,7 +208,8 @@ pub fn fetch_stylesheets_checked(
                 }
             }
             "http" | "https" => {
-                if let Ok(outcome) = fetch_http_checked(css_url, &checker) {
+                let empty_jar = CookieJar::new();
+                if let Ok(outcome) = fetch_http_checked(css_url, &checker, &empty_jar, true, None) {
                     match outcome {
                         Ok(resp) => sheets.push(resp.body),
                         Err((blocked_url, reason)) => blocked.push((blocked_url, reason)),
@@ -194,6 +236,7 @@ pub fn fetch_binary_subresource(
             status: 200,
             content_type,
             bytes,
+            set_cookies: Vec::new(),
         }));
     }
 
@@ -226,14 +269,21 @@ pub fn fetch_binary_subresource(
                 status: 200,
                 content_type: None,
                 bytes,
+                set_cookies: Vec::new(),
             }))
         }
-        "http" | "https" => fetch_http_bytes_checked(
-            target_url,
-            &checker,
-            "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5",
-            max_bytes,
-        ),
+        "http" | "https" => {
+            let empty_jar = CookieJar::new();
+            fetch_http_bytes_checked(
+                target_url,
+                &checker,
+                "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5",
+                max_bytes,
+                &empty_jar,
+                true,
+                None,
+            )
+        }
         scheme => Ok(Err((
             target_url.clone(),
             BlockReason::UnsupportedScheme(scheme.to_string()),
@@ -244,17 +294,24 @@ pub fn fetch_binary_subresource(
 fn fetch_http_checked(
     initial_url: &Url,
     checker: &ShieldState,
+    jar_snapshot: &CookieJar,
+    is_same_site: bool,
+    post_form_body: Option<&str>,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
     match fetch_http_bytes_checked(
         initial_url,
         checker,
         "text/html,text/css,application/xhtml+xml,*/*;q=0.8",
         MAX_DOCUMENT_BYTES,
+        jar_snapshot,
+        is_same_site,
+        post_form_body,
     )? {
         Ok(bin) => Ok(Ok(ResourceResponse {
             final_url: bin.final_url,
             status: bin.status,
             body: String::from_utf8_lossy(&bin.bytes).into_owned(),
+            set_cookies: bin.set_cookies,
         })),
         Err(blocked) => Ok(Err(blocked)),
     }
@@ -265,18 +322,51 @@ fn fetch_http_bytes_checked(
     checker: &ShieldState,
     accept_header: &str,
     max_bytes: usize,
+    jar_snapshot: &CookieJar,
+    initial_same_site: bool,
+    initial_post_body: Option<&str>,
 ) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
     let agent = build_agent();
     let mut current_url = initial_url.clone();
+    let mut local_jar = jar_snapshot.clone();
+    let mut collected_cookies = Vec::new();
+    let mut post_body = initial_post_body.map(str::to_string);
     let allow_loopback = is_loopback_host(initial_url.host_str());
 
     for hop in 0..=MAX_REDIRECTS {
-        let mut resp = agent
-            .get(current_url.as_str())
-            .header("User-Agent", "Nihility/0.2 (Private; Rust)")
-            .header("Accept", accept_header)
-            .call()
-            .map_err(|e| format!("Network error fetching {current_url}: {e}"))?;
+        let same_site = initial_same_site && current_url.origin() == initial_url.origin();
+        let is_top_level_get = post_body.is_none();
+        let cookie_hdr = local_jar.cookie_header_for(&current_url, same_site, is_top_level_get);
+
+        let mut resp = if let Some(body) = &post_body {
+            let mut req = agent
+                .post(current_url.as_str())
+                .header("User-Agent", "Nihility/0.3 (Private; Rust)")
+                .header("Accept", accept_header)
+                .header("Content-Type", "application/x-www-form-urlencoded");
+            if let Some(c) = &cookie_hdr {
+                req = req.header("Cookie", c);
+            }
+            req.send(body.as_str())
+                .map_err(|e| format!("Network error posting to {current_url}: {e}"))?
+        } else {
+            let mut req = agent
+                .get(current_url.as_str())
+                .header("User-Agent", "Nihility/0.3 (Private; Rust)")
+                .header("Accept", accept_header);
+            if let Some(c) = &cookie_hdr {
+                req = req.header("Cookie", c);
+            }
+            req.call()
+                .map_err(|e| format!("Network error fetching {current_url}: {e}"))?
+        };
+
+        for val in resp.headers().get_all("set-cookie") {
+            if let Ok(raw_cookie) = val.to_str() {
+                local_jar.store_set_cookie(&current_url, raw_cookie);
+                collected_cookies.push((current_url.clone(), raw_cookie.to_string()));
+            }
+        }
 
         let status = resp.status().as_u16();
         if resp.status().is_redirection() {
@@ -305,6 +395,9 @@ fn fetch_http_bytes_checked(
                     )),
                 )));
             }
+            if matches!(status, 301 | 302 | 303) {
+                post_body = None;
+            }
             current_url = next_url;
             continue;
         }
@@ -327,6 +420,7 @@ fn fetch_http_bytes_checked(
             status,
             content_type,
             bytes,
+            set_cookies: collected_cookies,
         }));
     }
 
@@ -343,6 +437,7 @@ fn fetch_about(url: &Url) -> ResourceResponse {
         final_url: url.clone(),
         status: 200,
         body,
+        set_cookies: Vec::new(),
     }
 }
 
@@ -416,9 +511,9 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.2 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.3 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">Lightweight pure-Rust browser with zero disk logs, multi-tab isolation, SVG/web image rendering, DevTools inspector, built-in ad/malware shield, and Chrome/Brave import.</p>
+    <p class="lead">Lightweight pure-Rust browser with CSS Flexbox &amp; Grid, interactive HTML forms, RAM-only cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
     <div class="card">
       <h2>Privacy &amp; Import Controls</h2>
@@ -477,6 +572,12 @@ mod tests {
             "http://localhost:8080/test"
         );
         assert_eq!(normalize_url("  ").unwrap().as_str(), "about:nihility");
+
+        let form_body = encode_form_urlencoded(&[
+            ("q".to_string(), "rust browser".to_string()),
+            ("token".to_string(), "a&b=c".to_string()),
+        ]);
+        assert_eq!(form_body, "q=rust+browser&token=a%26b%3Dc");
     }
 
     #[test]

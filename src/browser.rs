@@ -1,13 +1,16 @@
+use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
-use crate::dom::{parse_html, Document};
+use crate::dom::{parse_html, Document, NodeId};
+use crate::forms::{FormControlKind, FormMethod, FormState};
 use crate::image_cache::{decode_image_bytes, ImageCache, MAX_IMAGE_BYTES};
 use crate::importer::{
     import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file,
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
-use crate::layout::{layout_document_with_images, LayoutOutput};
+use crate::layout::{layout_document_with_assets, LayoutOutput};
 use crate::net::{
-    fetch_binary_subresource, fetch_document_checked, fetch_stylesheets_checked, normalize_url,
+    encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
+    fetch_stylesheets_checked, normalize_url,
 };
 use crate::paint::{FontEngine, RgbaSprite};
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
@@ -42,6 +45,7 @@ pub enum FetchOutcome {
         styles: StyleTree,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
+        set_cookies: Vec<(Url, String)>,
         blocked_subresources: Vec<(Url, BlockReason)>,
         network_log: Vec<NetworkEntry>,
         console_logs: Vec<ConsoleEntry>,
@@ -71,6 +75,7 @@ pub struct TabState {
     pub styles: StyleTree,
     pub layout: LayoutOutput,
     pub page_images: HashMap<String, Arc<RgbaSprite>>,
+    pub forms: FormState,
     pub scroll_y: f32,
     pub loading: bool,
     pub hovered_link: Option<String>,
@@ -94,6 +99,7 @@ impl TabState {
             styles: empty_styles,
             layout: LayoutOutput::empty(),
             page_images: HashMap::new(),
+            forms: FormState::default(),
             scroll_y: 0.0,
             loading: false,
             hovered_link: None,
@@ -147,6 +153,7 @@ pub struct BrowserState {
     pub vault_reveal_passwords: bool,
     pub import_notes: Vec<String>,
     pub image_cache: ImageCache,
+    pub cookie_jar: CookieJar,
     next_tab_id: u64,
     next_request_id: u64,
     in_flight_fetches: Arc<AtomicUsize>,
@@ -163,6 +170,7 @@ impl BrowserState {
             vault_reveal_passwords: false,
             import_notes: Vec::new(),
             image_cache: ImageCache::new(),
+            cookie_jar: CookieJar::new(),
             next_tab_id: 2,
             next_request_id: 1,
             in_flight_fetches: Arc::new(AtomicUsize::new(0)),
@@ -394,14 +402,110 @@ impl BrowserState {
         fonts: &FontEngine,
         viewport_w: f32,
     ) {
-        self.navigate_with_target(url, push_history, None, proxy, fonts, viewport_w);
+        self.navigate_with_target(url, push_history, None, true, None, proxy, fonts, viewport_w);
     }
 
+    pub fn submit_form(
+        &mut self,
+        trigger_node: NodeId,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) {
+        let base_url = self.active().current_url.clone();
+        let Some(sub) =
+            self.active()
+                .forms
+                .collect_submission(&self.active().doc, trigger_node, &base_url)
+        else {
+            return;
+        };
+        if let Err(reason) = self.shield.check_viewport_navigation(&base_url, &sub.action_url) {
+            let tab_idx = self.active_tab;
+            self.cancel_pending_requests(tab_idx);
+            self.apply_outcome_to_tab(
+                tab_idx,
+                Ok(FetchOutcome::Blocked {
+                    url: sub.action_url,
+                    reason,
+                }),
+                false,
+                None,
+                fonts,
+                viewport_w,
+            );
+            return;
+        }
+        let encoded = encode_form_urlencoded(&sub.fields);
+        let same_site = base_url.origin() == sub.action_url.origin();
+        match sub.method {
+            FormMethod::Get => {
+                let mut target = sub.action_url;
+                target.set_query(if encoded.is_empty() {
+                    None
+                } else {
+                    Some(&encoded)
+                });
+                self.navigate_with_target(target, true, None, same_site, None, proxy, fonts, viewport_w);
+            }
+            FormMethod::Post => {
+                self.navigate_with_target(
+                    sub.action_url,
+                    true,
+                    None,
+                    same_site,
+                    Some(encoded),
+                    proxy,
+                    fonts,
+                    viewport_w,
+                );
+            }
+        }
+    }
+
+    pub fn handle_control_click(
+        &mut self,
+        node_id: NodeId,
+        kind: FormControlKind,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        match kind {
+            FormControlKind::SubmitButton => {
+                self.submit_form(node_id, proxy, fonts, viewport_w);
+            }
+            FormControlKind::Checkbox => {
+                self.active_mut().forms.toggle_checkbox(node_id);
+                self.relayout(fonts, viewport_w, viewport_h);
+            }
+            FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
+                let vault_snapshot = self.vault.clone();
+                let tab = self.active_mut();
+                let url_clone = tab.current_url.clone();
+                tab.forms.focus_control(node_id);
+                tab.forms
+                    .update_autofill_offer(&tab.doc, &url_clone, &vault_snapshot);
+                self.relayout(fonts, viewport_w, viewport_h);
+            }
+        }
+    }
+
+    pub fn apply_autofill(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
+        if self.active_mut().forms.apply_autofill() {
+            self.relayout(fonts, viewport_w, viewport_h);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn navigate_with_target(
         &mut self,
         url: Url,
         push_history: bool,
         history_target_index: Option<usize>,
+        is_same_site: bool,
+        post_body: Option<String>,
         proxy: &EventLoopProxy<AppEvent>,
         fonts: &FontEngine,
         viewport_w: f32,
@@ -459,10 +563,17 @@ impl BrowserState {
 
         let proxy = proxy.clone();
         let policy = self.shield.policy.clone();
+        let jar_snapshot = self.cookie_jar.clone();
         let in_flight = self.in_flight_fetches.clone();
         in_flight.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let result = load_page_sync(&url, &policy);
+            let result = load_page_with_options(
+                &url,
+                &policy,
+                &jar_snapshot,
+                is_same_site,
+                post_body.as_deref(),
+            );
             in_flight.fetch_sub(1, Ordering::Relaxed);
             let _ = proxy.send_event(AppEvent::FetchComplete {
                 tab_id,
@@ -556,8 +667,10 @@ impl BrowserState {
                             tab.network_log.clear();
                             tab.console_logs.clear();
                             tab.page_images.clear();
+                            tab.forms.reset();
                         }
                         self.image_cache.clear();
+                        self.cookie_jar.clear();
                         self.bookmarks.clear();
                         for entry in &mut self.vault {
                             entry.wipe_secret();
@@ -565,7 +678,7 @@ impl BrowserState {
                         self.vault.clear();
                         self.vault_reveal_passwords = false;
                         self.import_notes = vec![
-                            "Session cleared: RAM history, bookmarks, image cache, and logins wiped."
+                            "Session cleared: RAM history, bookmarks, image cache, cookies, and logins wiped."
                                 .to_string(),
                         ];
                         self.shield.recent_blocked.clear();
@@ -661,6 +774,7 @@ impl BrowserState {
             styles,
             status: 200,
             images: HashMap::new(),
+            set_cookies: Vec::new(),
             blocked_subresources: Vec::new(),
             network_log: vec![NetworkEntry {
                 kind: "DOC",
@@ -796,7 +910,8 @@ impl BrowserState {
                 <li>HTTPS-Only Mode: <strong>{}</strong> (<a href="nihility://toggle-https-only">Toggle</a>)</li>
                 <li>Ad &amp; Tracker Blocker: <strong>{}</strong> (<a href="nihility://toggle-adblock">Toggle</a>)</li>
                 <li>Malware Domain Blocker: <strong>ON</strong></li>
-                <li>Disk Logs / Cookies / Telemetry: <strong>DISABLED (RAM-only)</strong></li>
+                <li>In-Memory Session Cookies: <strong>{} active (RAM-only, wiped on clear/exit)</strong></li>
+                <li>Disk Logs / Persistent Cookies / Telemetry: <strong>DISABLED</strong></li>
               </ul>
             </div>
             <p><a href="nihility://clear-session">Clear All Session Data</a> | <a href="about:nihility">Home</a></p>
@@ -807,7 +922,8 @@ impl BrowserState {
             self.shield.blocked_malware,
             self.shield.blocked_http,
             if self.shield.policy.https_only { "ON" } else { "OFF" },
-            if self.shield.policy.block_ads_and_trackers { "ON" } else { "OFF" }
+            if self.shield.policy.block_ads_and_trackers { "ON" } else { "OFF" },
+            self.cookie_jar.len()
         )
     }
 
@@ -822,7 +938,7 @@ impl BrowserState {
             if idx > 0 {
                 let new_idx = idx - 1;
                 let url = tab.history[new_idx].clone();
-                self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
+                self.navigate_with_target(url, false, Some(new_idx), true, None, proxy, fonts, viewport_w);
             }
         }
     }
@@ -838,7 +954,7 @@ impl BrowserState {
             if idx + 1 < tab.history.len() {
                 let new_idx = idx + 1;
                 let url = tab.history[new_idx].clone();
-                self.navigate_with_target(url, false, Some(new_idx), proxy, fonts, viewport_w);
+                self.navigate_with_target(url, false, Some(new_idx), true, None, proxy, fonts, viewport_w);
             }
         }
     }
@@ -851,7 +967,7 @@ impl BrowserState {
     ) {
         let url = self.active().current_url.clone();
         let idx = self.active().history_index;
-        self.navigate_with_target(url, false, idx, proxy, fonts, viewport_w);
+        self.navigate_with_target(url, false, idx, true, None, proxy, fonts, viewport_w);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -885,13 +1001,15 @@ impl BrowserState {
 
     pub fn relayout(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         let tab = &mut self.tabs[self.active_tab];
-        tab.layout = layout_document_with_images(
+        tab.forms.sync_from_dom(&tab.doc);
+        tab.layout = layout_document_with_assets(
             &tab.doc,
             &tab.styles,
             viewport_w,
             fonts,
             Some(&tab.current_url),
             &tab.page_images,
+            Some(&tab.forms),
         );
         tab.clamp_scroll(viewport_h);
     }
@@ -927,6 +1045,7 @@ impl BrowserState {
                 styles,
                 status,
                 images,
+                set_cookies,
                 blocked_subresources,
                 network_log,
                 console_logs,
@@ -934,6 +1053,7 @@ impl BrowserState {
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
                 }
+                self.cookie_jar.apply_set_cookies(&set_cookies);
                 for (k, sprite) in &images {
                     self.image_cache.insert(k.clone(), sprite.clone());
                 }
@@ -943,6 +1063,8 @@ impl BrowserState {
                 tab.doc = doc;
                 tab.styles = styles;
                 tab.page_images = images;
+                tab.forms.reset();
+                tab.forms.sync_from_dom(&tab.doc);
                 tab.network_log = network_log;
                 tab.console_logs = console_logs;
                 tab.status_text = format!("HTTP {status}");
@@ -1003,26 +1125,40 @@ impl BrowserState {
             }
         }
         let tab = &mut self.tabs[tab_idx];
-        tab.layout = layout_document_with_images(
+        tab.forms.sync_from_dom(&tab.doc);
+        tab.layout = layout_document_with_assets(
             &tab.doc,
             &tab.styles,
             viewport_w,
             fonts,
             Some(&tab.current_url),
             &tab.page_images,
+            Some(&tab.forms),
         );
     }
 }
 
 pub fn load_page_sync(url: &Url, policy: &ShieldPolicy) -> Result<FetchOutcome, String> {
-    match fetch_document_checked(url, policy)? {
+    let empty_jar = CookieJar::new();
+    load_page_with_options(url, policy, &empty_jar, true, None)
+}
+
+pub fn load_page_with_options(
+    url: &Url,
+    policy: &ShieldPolicy,
+    jar_snapshot: &CookieJar,
+    is_same_site: bool,
+    post_form_body: Option<&str>,
+) -> Result<FetchOutcome, String> {
+    match fetch_document_with_options(url, policy, jar_snapshot, is_same_site, post_form_body)? {
         Ok(resp) => {
             let mut network_log = vec![NetworkEntry {
-                kind: "DOC",
+                kind: if post_form_body.is_some() { "POST" } else { "DOC" },
                 status: resp.status.to_string(),
                 blocked: false,
                 url: resp.final_url.as_str().to_string(),
             }];
+            let set_cookies = resp.set_cookies;
             let mut console_logs = Vec::new();
 
             let doc = parse_html(&resp.body);
@@ -1125,6 +1261,7 @@ pub fn load_page_sync(url: &Url, policy: &ShieldPolicy) -> Result<FetchOutcome, 
                 styles,
                 status: resp.status,
                 images,
+                set_cookies,
                 blocked_subresources,
                 network_log,
                 console_logs,

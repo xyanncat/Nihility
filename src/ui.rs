@@ -185,6 +185,16 @@ impl ToolbarLayout {
         }
     }
 
+    pub fn autofill_rect(&self) -> Rect {
+        let w = 230.0f32.min((self.viewport.width - 24.0).max(80.0));
+        Rect {
+            x: self.viewport.x + self.viewport.width - w - 14.0,
+            y: self.viewport.y + self.viewport.height - 34.0,
+            width: w,
+            height: 26.0,
+        }
+    }
+
     pub fn hit_test(&self, px: f32, py: f32) -> UiAction {
         if py < TABBAR_HEIGHT {
             for (idx, t) in self.tabs.iter().enumerate() {
@@ -305,11 +315,36 @@ pub fn render_browser_frame(
     // 2. Slim custom scrollbar
     paint_scrollbar(&mut canvas, tb.viewport, tab.layout.content_height, tab.scroll_y);
 
-    // 3. Bottom-left link or status preview pill
+    // 3. Bottom-left link or status preview pill + opt-in Vault Autofill banner
     if let Some(href) = &tab.hovered_link {
         paint_bottom_pill(&mut canvas, fonts, tb.viewport, href);
     } else if tab.loading && !tab.status_text.is_empty() {
         paint_bottom_pill(&mut canvas, fonts, tb.viewport, &tab.status_text);
+    }
+    if let Some(cand) = &tab.forms.autofill {
+        let ar = tb.autofill_rect();
+        let bg = if ar.contains(ui.cursor_pos.0, ui.cursor_pos.1) {
+            Color::rgb(139, 92, 246)
+        } else {
+            Color::rgb(96, 62, 210)
+        };
+        canvas.fill_rounded_rect(ar, 7.0, bg);
+        canvas.stroke_rect_outline(ar, 1.0, Color::rgb(180, 155, 255));
+        let label = format!("Autofill: {}", cand.username);
+        canvas.set_clip(ar);
+        canvas.draw_text(
+            fonts,
+            &label,
+            ar.x + 10.0,
+            ar.y + 6.0,
+            TextStyle {
+                font_size: 12.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: false,
+            },
+        );
+        canvas.reset_clip();
     }
 
     // 4. DevTools drawer if open

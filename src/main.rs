@@ -1,6 +1,8 @@
 mod browser;
+mod cookies;
 mod devtools;
 mod dom;
+mod forms;
 mod image_cache;
 mod importer;
 mod layout;
@@ -14,7 +16,8 @@ use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
 use crate::devtools::{
     devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
 };
-use crate::layout::layout_document_with_images;
+use crate::forms::FormControlKind;
+use crate::layout::layout_document_with_assets;
 use crate::net::normalize_url;
 use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
 use crate::shield::ShieldPolicy;
@@ -135,8 +138,28 @@ impl NihilityApp {
                 win.set_cursor(Cursor::Icon(CursorIcon::Default));
             }
             UiAction::Viewport => {
+                if self.browser.active().forms.autofill.is_some()
+                    && tb.autofill_rect().contains(mx, my)
+                {
+                    self.browser.active_mut().hovered_link = None;
+                    win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
+                    return;
+                }
                 let doc_x = mx - tb.viewport.x;
                 let doc_y = (my - tb.viewport.y) + self.browser.active().scroll_y;
+                if let Some((_, ctrl_kind)) = self.browser.active().layout.hit_test_control(doc_x, doc_y) {
+                    self.browser.active_mut().hovered_link = None;
+                    let icon = match ctrl_kind {
+                        FormControlKind::Text
+                        | FormControlKind::Password
+                        | FormControlKind::Textarea => CursorIcon::Text,
+                        FormControlKind::Checkbox | FormControlKind::SubmitButton => {
+                            CursorIcon::Pointer
+                        }
+                    };
+                    win.set_cursor(Cursor::Icon(icon));
+                    return;
+                }
                 let next_hover = self
                     .browser
                     .active()
@@ -385,8 +408,30 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     UiAction::Viewport => {
                         self.ui.url_focused = false;
                         self.ui.url_selected_all = false;
+                        if self.browser.active().forms.autofill.is_some()
+                            && tb.autofill_rect().contains(mx, my)
+                        {
+                            self.browser.apply_autofill(&self.fonts, vw, vh);
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                            return;
+                        }
                         let doc_x = mx - tb.viewport.x;
                         let doc_y = (my - tb.viewport.y) + self.browser.active().scroll_y;
+                        if let Some((node_id, kind)) =
+                            self.browser.active().layout.hit_test_control(doc_x, doc_y)
+                        {
+                            self.browser
+                                .handle_control_click(node_id, kind, &self.proxy, &self.fonts, vw, vh);
+                            self.sync_window_and_redraw();
+                            return;
+                        }
+                        if self.browser.active().forms.focused.is_some() {
+                            self.browser.active_mut().forms.focused = None;
+                            self.browser.active_mut().forms.autofill = None;
+                            self.browser.relayout(&self.fonts, vw, vh);
+                        }
                         if let Some(href) = self
                             .browser
                             .active()
@@ -562,6 +607,61 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     return;
                 }
 
+                if self.browser.active().forms.focused.is_some() {
+                    let (vw, vh) = self.viewport_dims();
+                    let focused_id = self.browser.active().forms.focused.unwrap();
+                    let is_textarea = self
+                        .browser
+                        .active()
+                        .forms
+                        .controls
+                        .get(&focused_id)
+                        .map(|c| c.kind == FormControlKind::Textarea)
+                        .unwrap_or(false);
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Enter) if !is_textarea => {
+                            self.browser
+                                .submit_form(focused_id, &self.proxy, &self.fonts, vw);
+                            self.sync_window_and_redraw();
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            self.browser.active_mut().forms.focused = None;
+                            self.browser.active_mut().forms.autofill = None;
+                            self.browser.relayout(&self.fonts, vw, vh);
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            if self.browser.active_mut().forms.backspace_focused() {
+                                self.browser.relayout(&self.fonts, vw, vh);
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                        _ => {
+                            if !ctrl && !alt {
+                                if let Some(txt) = &event.text {
+                                    let printable: String = txt
+                                        .chars()
+                                        .filter(|c| !c.is_control() || (is_textarea && *c == '\n'))
+                                        .collect();
+                                    if !printable.is_empty()
+                                        && self.browser.active_mut().forms.push_text_to_focused(&printable)
+                                    {
+                                        self.browser.relayout(&self.fonts, vw, vh);
+                                        if let Some(win) = &self.window {
+                                            win.request_redraw();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 let (_, vh) = self.viewport_dims();
                 let active_scroll = self.browser.active().scroll_y;
                 let active_h = self.browser.active().layout.content_height;
@@ -630,8 +730,15 @@ fn run_headless_check(target: &str) -> Result<(), String> {
             ..
         } => {
             let fonts = FontEngine::new();
-            let layout =
-                layout_document_with_images(&doc, &styles, 1120.0, &fonts, Some(&final_url), &images);
+            let layout = layout_document_with_assets(
+                &doc,
+                &styles,
+                1120.0,
+                &fonts,
+                Some(&final_url),
+                &images,
+                None,
+            );
             let mut pixels = vec![0u32; 1120 * 760];
             let mut canvas = Canvas::new(&mut pixels, 1120, 760);
             paint_document(

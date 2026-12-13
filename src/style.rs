@@ -32,9 +32,51 @@ impl Color {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
     Block,
+    Flex,
+    Grid,
     Inline,
     ListItem,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxSizingKind {
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirectionKind {
+    Row,
+    Column,
+    RowReverse,
+    ColumnReverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JustifyContentKind {
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignItemsKind {
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackKind {
+    Auto,
+    Px(f32),
+    Percent(f32),
+    Fr(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +111,7 @@ pub enum FontFamilyKind {
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
+    pub box_sizing: BoxSizingKind,
     pub color: Color,
     pub background_color: Color,
     pub border_color: Color,
@@ -79,6 +122,18 @@ pub struct ComputedStyle {
     pub padding: Edges,
     pub width: Length,
     pub max_width: Length,
+    pub height: Length,
+    pub flex_direction: FlexDirectionKind,
+    pub flex_wrap: bool,
+    pub justify_content: JustifyContentKind,
+    pub align_items: AlignItemsKind,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Length,
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub grid_template_columns: Vec<GridTrackKind>,
+    pub grid_template_rows: Vec<GridTrackKind>,
     pub font_size: f32,
     pub line_height_factor: f32,
     pub bold: bool,
@@ -93,6 +148,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             display: Display::Inline,
+            box_sizing: BoxSizingKind::ContentBox,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
@@ -103,6 +159,18 @@ impl Default for ComputedStyle {
             padding: Edges::default(),
             width: Length::Auto,
             max_width: Length::Auto,
+            height: Length::Auto,
+            flex_direction: FlexDirectionKind::Row,
+            flex_wrap: false,
+            justify_content: JustifyContentKind::FlexStart,
+            align_items: AlignItemsKind::Stretch,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Length::Auto,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
             font_size: 16.0,
             line_height_factor: 1.45,
             bold: false,
@@ -252,17 +320,7 @@ fn compute_node(
 
 fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
-        display: Display::Inline,
         color: parent.color,
-        background_color: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: Edges::default(),
-        margin: Edges::default(),
-        margin_auto_left: false,
-        margin_auto_right: false,
-        padding: Edges::default(),
-        width: Length::Auto,
-        max_width: Length::Auto,
         font_size: parent.font_size,
         line_height_factor: parent.line_height_factor,
         bold: parent.bold,
@@ -271,6 +329,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         font_family: parent.font_family,
         text_align: parent.text_align,
         preformatted: parent.preformatted,
+        ..ComputedStyle::default()
     }
 }
 
@@ -536,9 +595,16 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font_
     match decl.name.as_str() {
         "display" => match v.to_ascii_lowercase().as_str() {
             "block" => style.display = Display::Block,
-            "inline" => style.display = Display::Inline,
+            "flex" | "inline-flex" => style.display = Display::Flex,
+            "grid" | "inline-grid" => style.display = Display::Grid,
+            "inline" | "inline-block" => style.display = Display::Inline,
             "list-item" => style.display = Display::ListItem,
             "none" => style.display = Display::None,
+            _ => {}
+        },
+        "box-sizing" => match v.to_ascii_lowercase().as_str() {
+            "border-box" => style.box_sizing = BoxSizingKind::BorderBox,
+            "content-box" => style.box_sizing = BoxSizingKind::ContentBox,
             _ => {}
         },
         "color" => {
@@ -656,6 +722,108 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font_
                 style.max_width = len;
             }
         }
+        "height" => {
+            if let Some(len) = parse_length(v, style.font_size) {
+                style.height = len;
+            }
+        }
+        "flex-direction" => match v.to_ascii_lowercase().as_str() {
+            "row" => style.flex_direction = FlexDirectionKind::Row,
+            "column" => style.flex_direction = FlexDirectionKind::Column,
+            "row-reverse" => style.flex_direction = FlexDirectionKind::RowReverse,
+            "column-reverse" => style.flex_direction = FlexDirectionKind::ColumnReverse,
+            _ => {}
+        },
+        "flex-wrap" => {
+            let lower = v.to_ascii_lowercase();
+            style.flex_wrap = lower == "wrap" || lower == "wrap-reverse";
+        }
+        "justify-content" => match v.to_ascii_lowercase().as_str() {
+            "flex-start" | "start" => style.justify_content = JustifyContentKind::FlexStart,
+            "center" => style.justify_content = JustifyContentKind::Center,
+            "flex-end" | "end" => style.justify_content = JustifyContentKind::FlexEnd,
+            "space-between" => style.justify_content = JustifyContentKind::SpaceBetween,
+            "space-around" => style.justify_content = JustifyContentKind::SpaceAround,
+            "space-evenly" => style.justify_content = JustifyContentKind::SpaceEvenly,
+            _ => {}
+        },
+        "align-items" => match v.to_ascii_lowercase().as_str() {
+            "stretch" => style.align_items = AlignItemsKind::Stretch,
+            "flex-start" | "start" => style.align_items = AlignItemsKind::FlexStart,
+            "center" => style.align_items = AlignItemsKind::Center,
+            "flex-end" | "end" => style.align_items = AlignItemsKind::FlexEnd,
+            _ => {}
+        },
+        "flex-grow" => {
+            if let Some(val) = parse_finite_f32(v) {
+                style.flex_grow = val.clamp(0.0, 100.0);
+            }
+        }
+        "flex-shrink" => {
+            if let Some(val) = parse_finite_f32(v) {
+                style.flex_shrink = val.clamp(0.0, 100.0);
+            }
+        }
+        "flex-basis" => {
+            if let Some(len) = parse_length(v, style.font_size) {
+                style.flex_basis = len;
+            }
+        }
+        "flex" => {
+            let tokens: Vec<&str> = v.split_whitespace().collect();
+            if tokens.len() == 1 {
+                let lower = tokens[0].to_ascii_lowercase();
+                if lower == "none" {
+                    style.flex_grow = 0.0;
+                    style.flex_shrink = 0.0;
+                } else if lower == "auto" {
+                    style.flex_grow = 1.0;
+                    style.flex_shrink = 1.0;
+                } else if let Some(g) = parse_finite_f32(&lower) {
+                    style.flex_grow = g.clamp(0.0, 100.0);
+                    style.flex_shrink = 1.0;
+                }
+            } else {
+                if let Some(g) = tokens.first().and_then(|s| parse_finite_f32(s)) {
+                    style.flex_grow = g.clamp(0.0, 100.0);
+                }
+                if let Some(sh) = tokens.get(1).and_then(|s| parse_finite_f32(s)) {
+                    style.flex_shrink = sh.clamp(0.0, 100.0);
+                }
+                if let Some(basis) = tokens.get(2).and_then(|s| parse_length(s, style.font_size)) {
+                    style.flex_basis = basis;
+                }
+            }
+        }
+        "gap" | "grid-gap" => {
+            let tokens: Vec<&str> = v.split_whitespace().collect();
+            if let Some(first) = tokens.first().and_then(|s| parse_px(s, style.font_size)) {
+                let g1 = first.clamp(0.0, 500.0);
+                let g2 = tokens
+                    .get(1)
+                    .and_then(|s| parse_px(s, style.font_size))
+                    .map(|p| p.clamp(0.0, 500.0))
+                    .unwrap_or(g1);
+                style.row_gap = g1;
+                style.column_gap = g2;
+            }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if let Some(px) = parse_px(v, style.font_size) {
+                style.row_gap = px.clamp(0.0, 500.0);
+            }
+        }
+        "column-gap" | "grid-column-gap" => {
+            if let Some(px) = parse_px(v, style.font_size) {
+                style.column_gap = px.clamp(0.0, 500.0);
+            }
+        }
+        "grid-template-columns" => {
+            style.grid_template_columns = parse_grid_tracks(v, style.font_size);
+        }
+        "grid-template-rows" => {
+            style.grid_template_rows = parse_grid_tracks(v, style.font_size);
+        }
         "font-size" => {
             if let Some(px) = parse_font_size(v, parent_font_size) {
                 style.font_size = px.clamp(8.0, 96.0);
@@ -715,6 +883,89 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font_
         }
         _ => {}
     }
+}
+
+fn parse_grid_tracks(v: &str, font_size: f32) -> Vec<GridTrackKind> {
+    let mut out = Vec::new();
+    let lower = v.trim().to_ascii_lowercase();
+    if lower == "none" || lower.is_empty() {
+        return out;
+    }
+
+    // Split top-level whitespace without splitting inside `repeat(...)`
+    let mut tokens = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut start = None;
+    for (idx, ch) in lower.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                paren_depth += 1;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && paren_depth == 0 => {
+                if let Some(s) = start.take() {
+                    tokens.push(&lower[s..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&lower[s..]);
+    }
+
+    for tok in tokens {
+        if out.len() >= 32 {
+            break;
+        }
+        if let Some(inner) = tok.strip_prefix("repeat(").and_then(|r| r.strip_suffix(')')) {
+            if let Some((n_str, pattern)) = inner.split_once(',') {
+                if let Ok(n) = n_str.trim().parse::<usize>() {
+                    let count = n.clamp(1, 16);
+                    let repeated: Vec<GridTrackKind> = pattern
+                        .split_whitespace()
+                        .filter_map(|p| parse_single_track(p, font_size))
+                        .collect();
+                    for _ in 0..count {
+                        for &track in &repeated {
+                            if out.len() >= 32 {
+                                break;
+                            }
+                            out.push(track);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(track) = parse_single_track(tok, font_size) {
+            out.push(track);
+        }
+    }
+    out
+}
+
+fn parse_single_track(tok: &str, font_size: f32) -> Option<GridTrackKind> {
+    let t = tok.trim();
+    if t == "auto" {
+        return Some(GridTrackKind::Auto);
+    }
+    if let Some(fr_str) = t.strip_suffix("fr") {
+        return parse_finite_f32(fr_str).map(|f| GridTrackKind::Fr(f.clamp(0.01, 100.0)));
+    }
+    if let Some(pct_str) = t.strip_suffix('%') {
+        return parse_finite_f32(pct_str).map(|p| GridTrackKind::Percent(p.clamp(0.0, 1000.0)));
+    }
+    parse_px(t, font_size).map(|px| GridTrackKind::Px(px.clamp(0.0, 10_000.0)))
 }
 
 fn parse_finite_f32(s: &str) -> Option<f32> {

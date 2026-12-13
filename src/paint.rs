@@ -1,3 +1,4 @@
+use crate::forms::FormControlKind;
 use crate::layout::{LayoutOutput, Rect, TextMeasurer};
 use crate::style::Color;
 use std::cell::RefCell;
@@ -684,6 +685,117 @@ pub fn paint_document(
             continue;
         }
         canvas.draw_sprite_scaled(&img_frag.sprite, r);
+    }
+
+    for ctrl in &layout.controls {
+        let r = Rect {
+            x: viewport.x + ctrl.rect.x,
+            y: viewport.y + ctrl.rect.y - scroll_y,
+            width: ctrl.rect.width,
+            height: ctrl.rect.height,
+        };
+        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+            continue;
+        }
+        match ctrl.kind {
+            FormControlKind::Checkbox => {
+                canvas.fill_rounded_rect(r, 3.0, Color::rgb(26, 30, 42));
+                canvas.stroke_rect_outline(
+                    r,
+                    1.0,
+                    if ctrl.checked {
+                        Color::rgb(139, 92, 246)
+                    } else {
+                        Color::rgb(90, 98, 122)
+                    },
+                );
+                if ctrl.checked {
+                    canvas.fill_rounded_rect(
+                        Rect {
+                            x: r.x + 3.0,
+                            y: r.y + 3.0,
+                            width: (r.width - 6.0).max(2.0),
+                            height: (r.height - 6.0).max(2.0),
+                        },
+                        2.0,
+                        Color::rgb(139, 92, 246),
+                    );
+                }
+            }
+            FormControlKind::SubmitButton => {
+                canvas.fill_rounded_rect(r, 6.0, Color::rgb(109, 76, 240));
+                let tw = fonts.measure(&ctrl.display_text, 13.0, true, false);
+                let tx = r.x + ((r.width - tw) * 0.5).max(4.0);
+                let ty = r.y + ((r.height - 14.0) * 0.5).max(3.0);
+                canvas.set_clip(r);
+                canvas.draw_text(
+                    fonts,
+                    &ctrl.display_text,
+                    tx,
+                    ty,
+                    TextStyle {
+                        font_size: 13.0,
+                        color: Color::WHITE,
+                        bold: true,
+                        mono: false,
+                    },
+                );
+                canvas.set_clip(viewport);
+            }
+            FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
+                canvas.fill_rounded_rect(r, 5.0, Color::rgb(22, 26, 36));
+                canvas.stroke_rect_outline(
+                    r,
+                    1.5,
+                    if ctrl.focused {
+                        Color::rgb(139, 92, 246)
+                    } else {
+                        Color::rgb(64, 72, 96)
+                    },
+                );
+                canvas.set_clip(Rect {
+                    x: r.x + 6.0,
+                    y: r.y + 2.0,
+                    width: (r.width - 12.0).max(4.0),
+                    height: (r.height - 4.0).max(4.0),
+                });
+                let fg = if ctrl.is_placeholder {
+                    Color::rgb(120, 128, 152)
+                } else {
+                    Color::rgb(232, 236, 246)
+                };
+                let ty = r.y + 7.0;
+                let drawn_w = canvas.draw_text(
+                    fonts,
+                    &ctrl.display_text,
+                    r.x + 8.0,
+                    ty,
+                    TextStyle {
+                        font_size: 13.0,
+                        color: fg,
+                        bold: false,
+                        mono: false,
+                    },
+                );
+                if ctrl.focused {
+                    let caret_x = if ctrl.is_placeholder {
+                        r.x + 8.0
+                    } else {
+                        r.x + 8.0 + drawn_w + 1.0
+                    };
+                    canvas.fill_rect(
+                        Rect {
+                            x: caret_x,
+                            y: r.y + 6.0,
+                            width: 1.5,
+                            height: 16.0,
+                        },
+                        Color::rgb(167, 139, 250),
+                    );
+                }
+                canvas.set_clip(viewport);
+            }
+        }
     }
 
     for text_frag in &layout.texts {

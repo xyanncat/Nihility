@@ -1,7 +1,11 @@
 use crate::dom::{Document, ElementData, NodeData, NodeId, MAX_DOM_DEPTH};
+use crate::forms::{classify_control, FormControlKind, FormState};
 use crate::image_cache::decode_svg_bytes;
 use crate::paint::RgbaSprite;
-use crate::style::{Color, ComputedStyle, Display, Edges, FontFamilyKind, Length, StyleTree, TextAlign};
+use crate::style::{
+    AlignItemsKind, BoxSizingKind, Color, ComputedStyle, Display, Edges, FlexDirectionKind,
+    FontFamilyKind, GridTrackKind, JustifyContentKind, Length, StyleTree, TextAlign,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
@@ -48,6 +52,24 @@ pub struct ImageFragment {
 }
 
 #[derive(Debug, Clone)]
+pub struct ControlFragment {
+    pub node_id: NodeId,
+    pub rect: Rect,
+    pub kind: FormControlKind,
+    pub display_text: String,
+    pub is_placeholder: bool,
+    pub checked: bool,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlHitbox {
+    pub rect: Rect,
+    pub node_id: NodeId,
+    pub kind: FormControlKind,
+}
+
+#[derive(Debug, Clone)]
 pub struct LinkHitbox {
     pub rect: Rect,
     pub href: String,
@@ -57,7 +79,9 @@ pub struct LinkHitbox {
 pub struct LayoutOutput {
     pub boxes: Vec<BoxFragment>,
     pub images: Vec<ImageFragment>,
+    pub controls: Vec<ControlFragment>,
     pub texts: Vec<TextFragment>,
+    pub control_hits: Vec<ControlHitbox>,
     pub links: Vec<LinkHitbox>,
     pub content_height: f32,
     pub page_bg: Color,
@@ -68,11 +92,22 @@ impl LayoutOutput {
         Self {
             boxes: Vec::new(),
             images: Vec::new(),
+            controls: Vec::new(),
             texts: Vec::new(),
+            control_hits: Vec::new(),
             links: Vec::new(),
             content_height: 0.0,
             page_bg: Color::WHITE,
         }
+    }
+
+    pub fn hit_test_control(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, FormControlKind)> {
+        for hit in self.control_hits.iter().rev() {
+            if hit.rect.contains(doc_x, doc_y) {
+                return Some((hit.node_id, hit.kind));
+            }
+        }
+        None
     }
 
     pub fn hit_test(&self, doc_x: f32, doc_y: f32) -> Option<&str> {
@@ -111,19 +146,23 @@ enum InlineAtom {
         style: ComputedStyle,
         href: Option<String>,
     },
+    Control {
+        node_id: NodeId,
+        kind: FormControlKind,
+        width: f32,
+        height: f32,
+        display_text: String,
+        is_placeholder: bool,
+        checked: bool,
+        focused: bool,
+        style: ComputedStyle,
+    },
     LineBreak,
 }
 
 struct LayoutNode {
     kind: BoxKind,
     children: Vec<LayoutNode>,
-}
-
-struct LayoutCtx<'a> {
-    doc: &'a Document,
-    styles: &'a StyleTree,
-    measurer: &'a dyn TextMeasurer,
-    out: &'a mut LayoutOutput,
 }
 
 /// Build the Nihility box tree and compute fragment coordinates for `viewport_width`.
@@ -135,10 +174,11 @@ pub fn layout_document(
     measurer: &dyn TextMeasurer,
 ) -> LayoutOutput {
     let empty_images = HashMap::new();
-    layout_document_with_images(doc, styles, viewport_width, measurer, None, &empty_images)
+    layout_document_with_assets(doc, styles, viewport_width, measurer, None, &empty_images, None)
 }
 
 /// Layout `doc` while resolving `<img src>` and inline `<svg>` against cached RGBA sprites.
+#[allow(dead_code)]
 pub fn layout_document_with_images(
     doc: &Document,
     styles: &StyleTree,
@@ -147,26 +187,79 @@ pub fn layout_document_with_images(
     base_url: Option<&Url>,
     images: &HashMap<String, Arc<RgbaSprite>>,
 ) -> LayoutOutput {
+    layout_document_with_assets(doc, styles, viewport_width, measurer, base_url, images, None)
+}
+
+/// Layout `doc` with cached images, inline SVG, CSS Flexbox/Grid (`taffy`), and interactive form controls.
+pub fn layout_document_with_assets(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
-    let root_node = build_block_node(doc, doc.root(), styles, None, base_url, images, 0);
+    let root_node = build_block_node(doc, doc.root(), styles, None, base_url, images, forms, measurer, 0);
     let mut out = LayoutOutput {
         boxes: Vec::new(),
         images: Vec::new(),
+        controls: Vec::new(),
         texts: Vec::new(),
+        control_hits: Vec::new(),
         links: Vec::new(),
         content_height: 0.0,
         page_bg,
     };
 
-    let mut ctx = LayoutCtx {
-        doc,
-        styles,
-        measurer,
-        out: &mut out,
+    let vw = viewport_width.max(120.0);
+    let mut tree: taffy::TaffyTree<usize> = taffy::TaffyTree::new();
+    let mut runs: Vec<&[InlineAtom]> = Vec::new();
+
+    let Some(taffy_root) = build_taffy_tree(&mut tree, &root_node, doc, styles, &mut runs) else {
+        return out;
     };
-    let content_h = layout_block_node(&root_node, &mut ctx, 0.0, 0.0, viewport_width.max(120.0), 0);
-    out.content_height = if content_h.is_finite() {
-        content_h.max(0.0)
+
+    let _ = tree.compute_layout_with_measure(
+        taffy_root.taffy_id,
+        taffy::Size {
+            width: taffy::AvailableSpace::Definite(vw),
+            height: taffy::AvailableSpace::MaxContent,
+        },
+        |inputs, _node_id, node_ctx, style| {
+            taffy::compute_leaf_layout(inputs, style, |known, avail| {
+                let Some(&run_idx) = node_ctx.as_deref() else {
+                    return taffy::Size::ZERO;
+                };
+                let avail_w = known
+                    .width
+                    .unwrap_or(match avail.width {
+                        taffy::AvailableSpace::Definite(w) => w,
+                        taffy::AvailableSpace::MinContent => 1.0,
+                        taffy::AvailableSpace::MaxContent => 10_000.0,
+                    })
+                    .max(1.0);
+                let (w, h) = measure_inline_run(runs[run_idx], avail_w, measurer);
+                taffy::Size {
+                    width: known.width.unwrap_or(w),
+                    height: known.height.unwrap_or(h),
+                }
+            })
+        },
+    );
+
+    emit_taffy_fragments(&tree, &taffy_root, 0.0, 0.0, doc, styles, measurer, &mut out);
+    let root_h = tree.layout(taffy_root.taffy_id).map(|l| l.size.height).unwrap_or(0.0);
+    let max_frag_h = out
+        .boxes
+        .iter()
+        .map(|b| b.rect.y + b.rect.height)
+        .chain(out.images.iter().map(|i| i.rect.y + i.rect.height))
+        .chain(out.controls.iter().map(|c| c.rect.y + c.rect.height))
+        .fold(root_h, f32::max);
+    out.content_height = if max_frag_h.is_finite() {
+        max_frag_h.max(0.0)
     } else {
         0.0
     };
@@ -191,6 +284,7 @@ fn resolve_page_bg(doc: &Document, styles: &StyleTree) -> Color {
     Color::WHITE
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_block_node(
     doc: &Document,
     node_id: NodeId,
@@ -198,6 +292,8 @@ fn build_block_node(
     inherited_href: Option<&str>,
     base_url: Option<&Url>,
     images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    measurer: &dyn TextMeasurer,
     depth: usize,
 ) -> LayoutNode {
     if depth > MAX_DOM_DEPTH {
@@ -230,6 +326,8 @@ fn build_block_node(
             next_href,
             base_url,
             images,
+            forms,
+            measurer,
             &mut children,
             &mut inline_buf,
             depth + 1,
@@ -242,6 +340,8 @@ fn build_block_node(
             inherited_href,
             base_url,
             images,
+            forms,
+            measurer,
             &mut children,
             &mut inline_buf,
             depth + 1,
@@ -264,6 +364,8 @@ fn collect_children(
     href: Option<&str>,
     base_url: Option<&Url>,
     images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    measurer: &dyn TextMeasurer,
     block_children: &mut Vec<LayoutNode>,
     inline_buf: &mut Vec<InlineAtom>,
     depth: usize,
@@ -295,11 +397,42 @@ fn collect_children(
                     href
                 };
 
+                if let Some(ctrl_kind) = classify_control(el) {
+                    let atom = build_control_atom(
+                        doc,
+                        child_id,
+                        el,
+                        ctrl_kind,
+                        child_style,
+                        forms,
+                        measurer,
+                    );
+                    if matches!(
+                        child_style.display,
+                        Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                    ) {
+                        flush_inline_buf(block_children, inline_buf);
+                        block_children.push(LayoutNode {
+                            kind: BoxKind::Block(child_id),
+                            children: vec![LayoutNode {
+                                kind: BoxKind::InlineRun(vec![atom]),
+                                children: Vec::new(),
+                            }],
+                        });
+                    } else {
+                        inline_buf.push(atom);
+                    }
+                    continue;
+                }
+
                 if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
                     if let Some(atom) =
                         build_media_atom(doc, child_id, el, child_style, child_href, base_url, images)
                     {
-                        if matches!(child_style.display, Display::Block | Display::ListItem) {
+                        if matches!(
+                            child_style.display,
+                            Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                        ) {
                             flush_inline_buf(block_children, inline_buf);
                             block_children.push(LayoutNode {
                                 kind: BoxKind::Block(child_id),
@@ -316,7 +449,7 @@ fn collect_children(
                 }
 
                 match child_style.display {
-                    Display::Block | Display::ListItem => {
+                    Display::Block | Display::Flex | Display::Grid | Display::ListItem => {
                         flush_inline_buf(block_children, inline_buf);
                         block_children.push(build_block_node(
                             doc,
@@ -325,6 +458,8 @@ fn collect_children(
                             child_href,
                             base_url,
                             images,
+                            forms,
+                            measurer,
                             depth + 1,
                         ));
                     }
@@ -336,6 +471,8 @@ fn collect_children(
                             child_href,
                             base_url,
                             images,
+                            forms,
+                            measurer,
                             block_children,
                             inline_buf,
                             depth + 1,
@@ -346,6 +483,92 @@ fn collect_children(
             }
             NodeData::Document | NodeData::Comment => {}
         }
+    }
+}
+
+fn build_control_atom(
+    doc: &Document,
+    node_id: NodeId,
+    el: &ElementData,
+    kind: FormControlKind,
+    style: &ComputedStyle,
+    forms: Option<&FormState>,
+    measurer: &dyn TextMeasurer,
+) -> InlineAtom {
+    let val = forms.and_then(|f| f.controls.get(&node_id));
+    let focused = forms.and_then(|f| f.focused) == Some(node_id);
+    let checked = val
+        .map(|v| v.checked)
+        .unwrap_or_else(|| el.attr("checked").is_some());
+
+    let (display_text, is_placeholder) = match kind {
+        FormControlKind::Checkbox => (String::new(), false),
+        FormControlKind::SubmitButton => {
+            let label = val
+                .map(|v| v.label.clone())
+                .unwrap_or_else(|| {
+                    let inner = doc.node_text_preview(node_id, 64);
+                    if inner.is_empty() {
+                        el.attr("value").unwrap_or("Submit").to_string()
+                    } else {
+                        inner
+                    }
+                });
+            (label, false)
+        }
+        FormControlKind::Password => {
+            let raw = val
+                .map(|v| v.text.as_str())
+                .unwrap_or_else(|| el.attr("value").unwrap_or(""));
+            if raw.is_empty() {
+                (el.attr("placeholder").unwrap_or("").to_string(), true)
+            } else {
+                ("•".repeat(raw.chars().count().min(48)), false)
+            }
+        }
+        FormControlKind::Text | FormControlKind::Textarea => {
+            let raw = val
+                .map(|v| v.text.as_str())
+                .unwrap_or_else(|| el.attr("value").unwrap_or(""));
+            if raw.is_empty() {
+                let ph = val
+                    .map(|v| v.placeholder.as_str())
+                    .unwrap_or_else(|| el.attr("placeholder").unwrap_or(""));
+                (ph.to_string(), !ph.is_empty())
+            } else {
+                (raw.to_string(), false)
+            }
+        }
+    };
+
+    let (default_w, default_h) = match kind {
+        FormControlKind::Checkbox => (16.0, 16.0),
+        FormControlKind::Textarea => (260.0, 68.0),
+        FormControlKind::SubmitButton => {
+            let tw = measurer.measure(&display_text, 14.0, true, false);
+            ((tw + 24.0).clamp(64.0, 320.0), 30.0)
+        }
+        FormControlKind::Text | FormControlKind::Password => (200.0, 30.0),
+    };
+    let width = match style.width {
+        Length::Px(px) if px > 0.0 => px.clamp(12.0, 1200.0),
+        _ => default_w,
+    };
+    let height = match style.height {
+        Length::Px(px) if px > 0.0 => px.clamp(12.0, 600.0),
+        _ => default_h,
+    };
+
+    InlineAtom::Control {
+        node_id,
+        kind,
+        width,
+        height,
+        display_text,
+        is_placeholder,
+        checked,
+        focused,
+        style: style.clone(),
     }
 }
 
@@ -465,7 +688,7 @@ fn flush_inline_buf(block_children: &mut Vec<LayoutNode>, inline_buf: &mut Vec<I
     }
     let has_content = inline_buf.iter().any(|atom| match atom {
         InlineAtom::Word { text, .. } => !text.is_empty(),
-        InlineAtom::Image { .. } | InlineAtom::LineBreak => true,
+        InlineAtom::Image { .. } | InlineAtom::Control { .. } | InlineAtom::LineBreak => true,
     });
     if has_content {
         block_children.push(LayoutNode {
@@ -542,102 +765,258 @@ fn split_preserving_ws(input: &str) -> Vec<&str> {
     slices
 }
 
-fn resolve_width(len: Length, available: f32) -> Option<f32> {
+struct TaffyHandle<'a> {
+    taffy_id: taffy::NodeId,
+    node: &'a LayoutNode,
+    children: Vec<TaffyHandle<'a>>,
+}
+
+fn to_taffy_dim(len: Length) -> taffy::Dimension {
     match len {
-        Length::Auto => None,
-        Length::Px(px) => Some(px.max(0.0)),
-        Length::Percent(pct) => Some((available * pct / 100.0).max(0.0)),
+        Length::Auto => taffy::prelude::auto(),
+        Length::Px(px) => taffy::prelude::length(px.max(0.0)),
+        Length::Percent(pct) => taffy::prelude::percent((pct / 100.0).max(0.0)),
     }
 }
 
-fn layout_block_node(
-    node: &LayoutNode,
-    ctx: &mut LayoutCtx<'_>,
-    origin_x: f32,
-    origin_y: f32,
-    available_width: f32,
-    depth: usize,
-) -> f32 {
-    if depth > MAX_DOM_DEPTH {
-        return 0.0;
+fn to_grid_track(track: &GridTrackKind) -> taffy::GridTemplateComponent<String> {
+    match *track {
+        GridTrackKind::Auto => taffy::prelude::auto(),
+        GridTrackKind::Px(px) => taffy::prelude::length(px.max(0.0)),
+        GridTrackKind::Percent(pct) => taffy::prelude::percent((pct / 100.0).max(0.0)),
+        GridTrackKind::Fr(f) => taffy::prelude::fr(f.max(0.01)),
     }
+}
+
+fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
+    let display = match style.display {
+        Display::None => taffy::Display::None,
+        Display::Flex => taffy::Display::Flex,
+        Display::Grid => taffy::Display::Grid,
+        Display::Block | Display::ListItem | Display::Inline => taffy::Display::Block,
+    };
+    let box_sizing = match style.box_sizing {
+        BoxSizingKind::BorderBox => taffy::BoxSizing::BorderBox,
+        BoxSizingKind::ContentBox => taffy::BoxSizing::ContentBox,
+    };
+    let flex_direction = match style.flex_direction {
+        FlexDirectionKind::Row => taffy::FlexDirection::Row,
+        FlexDirectionKind::Column => taffy::FlexDirection::Column,
+        FlexDirectionKind::RowReverse => taffy::FlexDirection::RowReverse,
+        FlexDirectionKind::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+    };
+    let justify_content = match style.justify_content {
+        JustifyContentKind::FlexStart => Some(taffy::JustifyContent::FlexStart),
+        JustifyContentKind::Center => Some(taffy::JustifyContent::Center),
+        JustifyContentKind::FlexEnd => Some(taffy::JustifyContent::FlexEnd),
+        JustifyContentKind::SpaceBetween => Some(taffy::JustifyContent::SpaceBetween),
+        JustifyContentKind::SpaceAround => Some(taffy::JustifyContent::SpaceAround),
+        JustifyContentKind::SpaceEvenly => Some(taffy::JustifyContent::SpaceEvenly),
+    };
+    let align_items = match style.align_items {
+        AlignItemsKind::Stretch => Some(taffy::AlignItems::Stretch),
+        AlignItemsKind::FlexStart => Some(taffy::AlignItems::FlexStart),
+        AlignItemsKind::Center => Some(taffy::AlignItems::Center),
+        AlignItemsKind::FlexEnd => Some(taffy::AlignItems::FlexEnd),
+    };
+
+    let height = if is_hr && style.height == Length::Auto {
+        taffy::prelude::length(1.0)
+    } else {
+        to_taffy_dim(style.height)
+    };
+
+    taffy::Style {
+        display,
+        box_sizing,
+        size: taffy::Size {
+            width: to_taffy_dim(style.width),
+            height,
+        },
+        max_size: taffy::Size {
+            width: to_taffy_dim(style.max_width),
+            height: taffy::prelude::auto(),
+        },
+        margin: taffy::Rect {
+            top: taffy::prelude::length(style.margin.top),
+            bottom: taffy::prelude::length(style.margin.bottom),
+            left: if style.margin_auto_left {
+                taffy::prelude::auto()
+            } else {
+                taffy::prelude::length(style.margin.left)
+            },
+            right: if style.margin_auto_right {
+                taffy::prelude::auto()
+            } else {
+                taffy::prelude::length(style.margin.right)
+            },
+        },
+        padding: taffy::Rect {
+            top: taffy::prelude::length(style.padding.top),
+            bottom: taffy::prelude::length(style.padding.bottom),
+            left: taffy::prelude::length(style.padding.left),
+            right: taffy::prelude::length(style.padding.right),
+        },
+        border: taffy::Rect {
+            top: taffy::prelude::length(style.border_width.top),
+            bottom: taffy::prelude::length(style.border_width.bottom),
+            left: taffy::prelude::length(style.border_width.left),
+            right: taffy::prelude::length(style.border_width.right),
+        },
+        flex_direction,
+        flex_wrap: if style.flex_wrap {
+            taffy::FlexWrap::Wrap
+        } else {
+            taffy::FlexWrap::NoWrap
+        },
+        justify_content,
+        align_items,
+        flex_grow: style.flex_grow,
+        flex_shrink: style.flex_shrink,
+        flex_basis: to_taffy_dim(style.flex_basis),
+        gap: taffy::Size {
+            width: taffy::prelude::length(style.column_gap),
+            height: taffy::prelude::length(style.row_gap),
+        },
+        grid_template_columns: style.grid_template_columns.iter().map(to_grid_track).collect(),
+        grid_template_rows: style.grid_template_rows.iter().map(to_grid_track).collect(),
+        ..Default::default()
+    }
+}
+
+fn build_taffy_tree<'a>(
+    tree: &mut taffy::TaffyTree<usize>,
+    node: &'a LayoutNode,
+    doc: &Document,
+    styles: &StyleTree,
+    runs: &mut Vec<&'a [InlineAtom]>,
+) -> Option<TaffyHandle<'a>> {
     match &node.kind {
         BoxKind::Block(dom_id) => {
-            let style = ctx.styles.get(*dom_id);
-            let is_body =
-                matches!(&ctx.doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
+            let style = styles.get(*dom_id);
             let is_hr =
-                matches!(&ctx.doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "hr");
-
-            let h_chrome = style.padding.left
-                + style.padding.right
-                + style.border_width.left
-                + style.border_width.right;
-
-            let mut border_box_w = match resolve_width(style.width, available_width) {
-                Some(w) => (w + h_chrome).min(available_width),
-                None => (available_width - style.margin.left - style.margin.right).max(40.0),
-            };
-            if let Some(max_w) = resolve_width(style.max_width, available_width) {
-                border_box_w = border_box_w.min(max_w + h_chrome);
-            }
-
-            let box_x = if style.margin_auto_left && style.margin_auto_right {
-                origin_x + ((available_width - border_box_w) * 0.5).max(0.0)
-            } else {
-                origin_x + style.margin.left
-            };
-            let box_y = origin_y + style.margin.top;
-
-            let inner_x = box_x + style.border_width.left + style.padding.left;
-            let mut cursor_y = box_y + style.border_width.top + style.padding.top;
-            let inner_w = (border_box_w - h_chrome).max(20.0);
-
-            let margin_top = style.margin.top;
-            let margin_bottom = style.margin.bottom;
-            let padding_bottom = style.padding.bottom;
-            let border_bottom = style.border_width.bottom;
-
-            let box_idx = ctx.out.boxes.len();
-            ctx.out.boxes.push(BoxFragment {
-                rect: Rect {
-                    x: box_x,
-                    y: box_y,
-                    width: border_box_w,
-                    height: 0.0,
-                },
-                background: if is_body {
-                    Color::TRANSPARENT
-                } else {
-                    style.background_color
-                },
-                border_color: style.border_color,
-                border_width: style.border_width,
-            });
-
-            if is_hr {
-                cursor_y += 1.0;
-            } else {
-                for child in &node.children {
-                    cursor_y +=
-                        layout_block_node(child, ctx, inner_x, cursor_y, inner_w, depth + 1);
+                matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "hr");
+            let t_style = to_taffy_style(style, is_hr);
+            let mut child_handles = Vec::with_capacity(node.children.len());
+            let mut child_ids = Vec::with_capacity(node.children.len());
+            if !is_hr {
+                for ch in &node.children {
+                    if let Some(h) = build_taffy_tree(tree, ch, doc, styles, runs) {
+                        child_ids.push(h.taffy_id);
+                        child_handles.push(h);
+                    }
                 }
             }
-
-            let border_box_h = (cursor_y + padding_bottom + border_bottom) - box_y;
-            ctx.out.boxes[box_idx].rect.height = border_box_h;
-
-            margin_top + border_box_h + margin_bottom
+            let taffy_id = tree.new_with_children(t_style, &child_ids).ok()?;
+            Some(TaffyHandle {
+                taffy_id,
+                node,
+                children: child_handles,
+            })
         }
         BoxKind::AnonymousBlock => {
-            let mut y = origin_y;
-            for child in &node.children {
-                y += layout_block_node(child, ctx, origin_x, y, available_width, depth + 1);
+            let mut child_handles = Vec::with_capacity(node.children.len());
+            let mut child_ids = Vec::with_capacity(node.children.len());
+            for ch in &node.children {
+                if let Some(h) = build_taffy_tree(tree, ch, doc, styles, runs) {
+                    child_ids.push(h.taffy_id);
+                    child_handles.push(h);
+                }
             }
-            y - origin_y
+            let taffy_id = tree
+                .new_with_children(
+                    taffy::Style {
+                        display: taffy::Display::Block,
+                        box_sizing: taffy::BoxSizing::ContentBox,
+                        ..Default::default()
+                    },
+                    &child_ids,
+                )
+                .ok()?;
+            Some(TaffyHandle {
+                taffy_id,
+                node,
+                children: child_handles,
+            })
         }
         BoxKind::InlineRun(atoms) => {
-            layout_inline_run(atoms, origin_x, origin_y, available_width, ctx.measurer, ctx.out)
+            let run_idx = runs.len();
+            runs.push(atoms.as_slice());
+            let taffy_id = tree
+                .new_leaf_with_context(
+                    taffy::Style {
+                        box_sizing: taffy::BoxSizing::ContentBox,
+                        ..Default::default()
+                    },
+                    run_idx,
+                )
+                .ok()?;
+            Some(TaffyHandle {
+                taffy_id,
+                node,
+                children: Vec::new(),
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_taffy_fragments(
+    tree: &taffy::TaffyTree<usize>,
+    handle: &TaffyHandle<'_>,
+    parent_x: f32,
+    parent_y: f32,
+    doc: &Document,
+    styles: &StyleTree,
+    measurer: &dyn TextMeasurer,
+    out: &mut LayoutOutput,
+) {
+    let Ok(layout) = tree.layout(handle.taffy_id) else {
+        return;
+    };
+    let abs_x = parent_x + layout.location.x;
+    let abs_y = parent_y + layout.location.y;
+
+    match &handle.node.kind {
+        BoxKind::Block(dom_id) => {
+            let style = styles.get(*dom_id);
+            let is_body =
+                matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
+            if style.display != Display::None {
+                out.boxes.push(BoxFragment {
+                    rect: Rect {
+                        x: abs_x,
+                        y: abs_y,
+                        width: layout.size.width,
+                        height: layout.size.height,
+                    },
+                    background: if is_body {
+                        Color::TRANSPARENT
+                    } else {
+                        style.background_color
+                    },
+                    border_color: style.border_color,
+                    border_width: style.border_width,
+                });
+            }
+            for ch in &handle.children {
+                emit_taffy_fragments(tree, ch, abs_x, abs_y, doc, styles, measurer, out);
+            }
+        }
+        BoxKind::AnonymousBlock => {
+            for ch in &handle.children {
+                emit_taffy_fragments(tree, ch, abs_x, abs_y, doc, styles, measurer, out);
+            }
+        }
+        BoxKind::InlineRun(atoms) => {
+            run_inline_pass(
+                atoms,
+                abs_x,
+                abs_y,
+                layout.size.width.max(1.0),
+                measurer,
+                Some(out),
+            );
         }
     }
 }
@@ -651,6 +1030,15 @@ enum PendingKind {
         sprite: Arc<RgbaSprite>,
         draw_h: f32,
     },
+    Control {
+        node_id: NodeId,
+        kind: FormControlKind,
+        draw_h: f32,
+        display_text: String,
+        is_placeholder: bool,
+        checked: bool,
+        focused: bool,
+    },
 }
 
 struct PendingLineAtom {
@@ -661,17 +1049,26 @@ struct PendingLineAtom {
     href: Option<String>,
 }
 
-fn layout_inline_run(
+fn measure_inline_run(
+    atoms: &[InlineAtom],
+    max_width: f32,
+    measurer: &dyn TextMeasurer,
+) -> (f32, f32) {
+    run_inline_pass(atoms, 0.0, 0.0, max_width, measurer, None)
+}
+
+fn run_inline_pass(
     atoms: &[InlineAtom],
     origin_x: f32,
     origin_y: f32,
     max_width: f32,
     measurer: &dyn TextMeasurer,
-    out: &mut LayoutOutput,
-) -> f32 {
+    mut out: Option<&mut LayoutOutput>,
+) -> (f32, f32) {
     let mut y = origin_y;
     let mut line_x = 0.0f32;
     let mut line_h = 0.0f32;
+    let mut max_seen_w = 0.0f32;
     let mut line_align = TextAlign::Left;
     let mut line_items: Vec<PendingLineAtom> = Vec::new();
 
@@ -680,10 +1077,14 @@ fn layout_inline_run(
                        line_h: f32,
                        align: TextAlign,
                        y_pos: f32,
-                       out: &mut LayoutOutput| {
+                       out: &mut Option<&mut LayoutOutput>| {
         if line_items.is_empty() {
             return;
         }
+        let Some(out) = out.as_deref_mut() else {
+            line_items.clear();
+            return;
+        };
         let align_offset = match align {
             TextAlign::Left => 0.0,
             TextAlign::Center => ((max_width - line_w) * 0.5).max(0.0),
@@ -729,6 +1130,37 @@ fn layout_inline_run(
                         sprite,
                     });
                 }
+                PendingKind::Control {
+                    node_id,
+                    kind,
+                    draw_h,
+                    display_text,
+                    is_placeholder,
+                    checked,
+                    focused,
+                } => {
+                    let ctrl_y = y_pos + ((line_h - draw_h) * 0.5).max(0.0);
+                    let rect = Rect {
+                        x,
+                        y: ctrl_y,
+                        width: item.width,
+                        height: draw_h,
+                    };
+                    out.control_hits.push(ControlHitbox {
+                        rect,
+                        node_id,
+                        kind,
+                    });
+                    out.controls.push(ControlFragment {
+                        node_id,
+                        rect,
+                        kind,
+                        display_text,
+                        is_placeholder,
+                        checked,
+                        focused,
+                    });
+                }
             }
         }
     };
@@ -736,11 +1168,53 @@ fn layout_inline_run(
     for atom in atoms {
         match atom {
             InlineAtom::LineBreak => {
+                max_seen_w = max_seen_w.max(line_x);
                 let lh = if line_h > 0.0 { line_h } else { 20.0 };
-                commit_line(&mut line_items, line_x, lh, line_align, y, out);
+                commit_line(&mut line_items, line_x, lh, line_align, y, &mut out);
                 y += lh;
                 line_x = 0.0;
                 line_h = 0.0;
+            }
+            InlineAtom::Control {
+                node_id,
+                kind,
+                width,
+                height,
+                display_text,
+                is_placeholder,
+                checked,
+                focused,
+                style,
+            } => {
+                let draw_w = width.min(max_width.max(*width));
+                let draw_h = *height;
+                if !line_items.is_empty() && line_x + draw_w > max_width {
+                    max_seen_w = max_seen_w.max(line_x);
+                    commit_line(&mut line_items, line_x, line_h, line_align, y, &mut out);
+                    y += line_h;
+                    line_x = 0.0;
+                    line_h = 0.0;
+                } else if !line_items.is_empty() {
+                    line_x += 6.0;
+                }
+                line_align = style.text_align;
+                line_h = line_h.max(draw_h + 6.0);
+                line_items.push(PendingLineAtom {
+                    x_rel: line_x,
+                    width: draw_w,
+                    height: draw_h,
+                    kind: PendingKind::Control {
+                        node_id: *node_id,
+                        kind: *kind,
+                        draw_h,
+                        display_text: display_text.clone(),
+                        is_placeholder: *is_placeholder,
+                        checked: *checked,
+                        focused: *focused,
+                    },
+                    href: None,
+                });
+                line_x += draw_w;
             }
             InlineAtom::Image {
                 sprite,
@@ -757,7 +1231,8 @@ fn layout_inline_run(
                     draw_h *= scale;
                 }
                 if !line_items.is_empty() && line_x + draw_w > max_width {
-                    commit_line(&mut line_items, line_x, line_h, line_align, y, out);
+                    max_seen_w = max_seen_w.max(line_x);
+                    commit_line(&mut line_items, line_x, line_h, line_align, y, &mut out);
                     y += line_h;
                     line_x = 0.0;
                     line_h = 0.0;
@@ -794,7 +1269,8 @@ fn layout_inline_run(
                 let item_lh = style.font_size * style.line_height_factor;
 
                 if !line_items.is_empty() && line_x + space_w + word_w > max_width {
-                    commit_line(&mut line_items, line_x, line_h, line_align, y, out);
+                    max_seen_w = max_seen_w.max(line_x);
+                    commit_line(&mut line_items, line_x, line_h, line_align, y, &mut out);
                     y += line_h;
                     line_x = 0.0;
                     line_h = 0.0;
@@ -820,11 +1296,12 @@ fn layout_inline_run(
     }
 
     if !line_items.is_empty() {
-        commit_line(&mut line_items, line_x, line_h, line_align, y, out);
+        max_seen_w = max_seen_w.max(line_x);
+        commit_line(&mut line_items, line_x, line_h, line_align, y, &mut out);
         y += line_h;
     }
 
-    y - origin_y
+    (max_seen_w.max(line_x), (y - origin_y).max(0.0))
 }
 
 #[cfg(test)]
@@ -922,5 +1399,47 @@ mod tests {
         assert!((layout.images[1].rect.height - 40.0).abs() < 0.5);
         assert!(layout.hit_test(layout.images[0].rect.x + 2.0, layout.images[0].rect.y + 2.0) == Some("https://example.com/icon"));
         assert!(layout.texts.iter().any(|t| t.text.contains("ad blocked")));
+    }
+
+    #[test]
+    fn lays_out_flexbox_row_and_css_grid_tracks() {
+        let html = r#"
+            <html><head><style>
+                body { margin: 0; }
+                .row { display: flex; gap: 20px; }
+                .col { flex: 1; }
+                .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+                .cell { height: 40px; }
+            </style></head><body>
+                <div class="row">
+                    <div id="f1" class="col">One</div>
+                    <div id="f2" class="col">Two</div>
+                </div>
+                <div class="grid">
+                    <div id="g1" class="cell">A</div>
+                    <div id="g2" class="cell">B</div>
+                </div>
+            </body></html>
+        "#;
+        let doc = parse_html(html);
+        let styles = compute_styles(&doc, &[]);
+        let layout = layout_document(&doc, &styles, 620.0, &FixedMeasurer);
+
+        let f_boxes: Vec<&BoxFragment> = layout
+            .boxes
+            .iter()
+            .filter(|b| (b.rect.width - 300.0).abs() < 1.5 && b.rect.height < 40.0)
+            .collect();
+        assert_eq!(f_boxes.len(), 2);
+        assert!(f_boxes[1].rect.x > f_boxes[0].rect.x + 310.0);
+
+        let g_boxes: Vec<&BoxFragment> = layout
+            .boxes
+            .iter()
+            .filter(|b| (b.rect.height - 40.0).abs() < 1.0 && (b.rect.width - 305.0).abs() < 1.5)
+            .collect();
+        assert_eq!(g_boxes.len(), 2);
+        assert!((g_boxes[0].rect.y - g_boxes[1].rect.y).abs() < 1.0);
+        assert!(g_boxes[1].rect.x > g_boxes[0].rect.x + 310.0);
     }
 }
