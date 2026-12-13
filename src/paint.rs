@@ -1,0 +1,546 @@
+use crate::layout::{LayoutOutput, Rect, TextMeasurer};
+use crate::style::Color;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    slot: u8,
+    ch: char,
+    size_tenths: u16,
+}
+
+pub struct FontEngine {
+    sans: Option<fontdue::Font>,
+    sans_bold: Option<fontdue::Font>,
+    mono: Option<fontdue::Font>,
+    cache: RefCell<HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>>,
+}
+
+impl FontEngine {
+    pub fn new() -> Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+
+        let sans_families = [
+            fontdb::Family::Name("Segoe UI"),
+            fontdb::Family::Name("Inter"),
+            fontdb::Family::Name("Liberation Sans"),
+            fontdb::Family::Name("DejaVu Sans"),
+            fontdb::Family::Name("Arial"),
+            fontdb::Family::SansSerif,
+        ];
+        let mono_families = [
+            fontdb::Family::Name("Cascadia Mono"),
+            fontdb::Family::Name("Consolas"),
+            fontdb::Family::Name("DejaVu Sans Mono"),
+            fontdb::Family::Name("Liberation Mono"),
+            fontdb::Family::Monospace,
+        ];
+
+        let sans = load_font(&db, &sans_families, false);
+        let sans_bold = load_font(&db, &sans_families, true).or_else(|| sans.clone());
+        let mono = load_font(&db, &mono_families, false).or_else(|| sans.clone());
+
+        Self {
+            sans,
+            sans_bold,
+            mono,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn pick_font(&self, bold: bool, mono: bool) -> (u8, Option<&fontdue::Font>) {
+        if mono {
+            (2, self.mono.as_ref())
+        } else if bold {
+            (1, self.sans_bold.as_ref())
+        } else {
+            (0, self.sans.as_ref())
+        }
+    }
+
+    pub fn ascent(&self, font_size: f32, bold: bool, mono: bool) -> f32 {
+        let (_, font) = self.pick_font(bold, mono);
+        font.and_then(|f| f.horizontal_line_metrics(font_size))
+            .map(|lm| lm.ascent)
+            .unwrap_or(font_size * 0.8)
+    }
+
+    fn rasterize_char(&self, slot: u8, font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, Vec<u8>) {
+        let key = GlyphKey {
+            slot,
+            ch,
+            size_tenths: (size * 10.0).round() as u16,
+        };
+        if let Some(cached) = self.cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let result = font.rasterize(ch, size);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+        result
+    }
+}
+
+impl Default for FontEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextMeasurer for FontEngine {
+    fn measure(&self, text: &str, font_size: f32, bold: bool, mono: bool) -> f32 {
+        let (_, Some(font)) = self.pick_font(bold, mono) else {
+            return text.chars().count() as f32 * (font_size * 0.55);
+        };
+        text.chars()
+            .map(|ch| font.metrics(ch, font_size).advance_width)
+            .sum()
+    }
+}
+
+fn load_font(db: &fontdb::Database, families: &[fontdb::Family], bold: bool) -> Option<fontdue::Font> {
+    let query = fontdb::Query {
+        families,
+        weight: if bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        },
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
+    let id = db.query(&query).or_else(|| db.faces().next().map(|f| f.id))?;
+    db.with_face_data(id, |data, face_index| {
+        fontdue::Font::from_bytes(
+            data,
+            fontdue::FontSettings {
+                collection_index: face_index,
+                ..Default::default()
+            },
+        )
+        .ok()
+    })
+    .flatten()
+}
+
+/// Software framebuffer rasterizer writing `0x00RRGGBB` pixels for `softbuffer`.
+pub struct Canvas<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: i32,
+    pub height: i32,
+    clip: Rect,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize) -> Self {
+        Self {
+            pixels,
+            width: width as i32,
+            height: height as i32,
+            clip: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+            },
+        }
+    }
+
+    pub fn set_clip(&mut self, rect: Rect) {
+        let x0 = rect.x.max(0.0);
+        let y0 = rect.y.max(0.0);
+        let x1 = (rect.x + rect.width).min(self.width as f32);
+        let y1 = (rect.y + rect.height).min(self.height as f32);
+        self.clip = Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        };
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: self.width as f32,
+            height: self.height as f32,
+        };
+    }
+
+    pub fn clear(&mut self, color: Color) {
+        self.pixels.fill(color.to_u32_rgb());
+    }
+
+    pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let x0 = rect.x.max(self.clip.x).floor() as i32;
+        let y0 = rect.y.max(self.clip.y).floor() as i32;
+        let x1 = (rect.x + rect.width)
+            .min(self.clip.x + self.clip.width)
+            .ceil() as i32;
+        let y1 = (rect.y + rect.height)
+            .min(self.clip.y + self.clip.height)
+            .ceil() as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        if color.a == 255 {
+            let packed = color.to_u32_rgb();
+            for y in y0..y1 {
+                let row_start = (y * self.width + x0) as usize;
+                let row_end = (y * self.width + x1) as usize;
+                self.pixels[row_start..row_end].fill(packed);
+            }
+        } else {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    self.blend_pixel(x, y, color, color.a);
+                }
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        if r <= 0.5 {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let x0 = rect.x.max(self.clip.x).floor() as i32;
+        let y0 = rect.y.max(self.clip.y).floor() as i32;
+        let x1 = (rect.x + rect.width)
+            .min(self.clip.x + self.clip.width)
+            .ceil() as i32;
+        let y1 = (rect.y + rect.height)
+            .min(self.clip.y + self.clip.height)
+            .ceil() as i32;
+
+        let inner_left = rect.x + r;
+        let inner_right = rect.x + rect.width - r;
+        let inner_top = rect.y + r;
+        let inner_bottom = rect.y + rect.height - r;
+        let r_sq = r * r;
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let dx = if px < inner_left {
+                    inner_left - px
+                } else if px > inner_right {
+                    px - inner_right
+                } else {
+                    0.0
+                };
+                let dy = if py < inner_top {
+                    inner_top - py
+                } else if py > inner_bottom {
+                    py - inner_bottom
+                } else {
+                    0.0
+                };
+                if dx * dx + dy * dy <= r_sq {
+                    self.blend_pixel(x, y, color, color.a);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rect_outline(&mut self, rect: Rect, thickness: f32, color: Color) {
+        if color.a == 0 || thickness <= 0.0 {
+            return;
+        }
+        self.fill_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: thickness,
+            },
+            color,
+        );
+        self.fill_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y + rect.height - thickness,
+                width: rect.width,
+                height: thickness,
+            },
+            color,
+        );
+        self.fill_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: thickness,
+                height: rect.height,
+            },
+            color,
+        );
+        self.fill_rect(
+            Rect {
+                x: rect.x + rect.width - thickness,
+                y: rect.y,
+                width: thickness,
+                height: rect.height,
+            },
+            color,
+        );
+    }
+
+    pub fn draw_text(
+        &mut self,
+        fonts: &FontEngine,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        color: Color,
+        bold: bool,
+        mono: bool,
+    ) -> f32 {
+        if color.a == 0 || text.is_empty() {
+            return 0.0;
+        }
+        let (slot, Some(font)) = fonts.pick_font(bold, mono) else {
+            return self.draw_fallback_text(text, x, y, font_size, color);
+        };
+
+        let ascent = fonts.ascent(font_size, bold, mono);
+        let baseline_y = y + ascent;
+        let mut pen_x = x;
+
+        for ch in text.chars() {
+            let (metrics, bitmap) = fonts.rasterize_char(slot, font, ch, font_size);
+            if metrics.width > 0 && metrics.height > 0 {
+                let gx = pen_x.round() as i32 + metrics.xmin;
+                let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+                for row in 0..metrics.height {
+                    let py = gy + row as i32;
+                    if py < self.clip.y as i32 || py >= (self.clip.y + self.clip.height) as i32 {
+                        continue;
+                    }
+                    for col in 0..metrics.width {
+                        let px = gx + col as i32;
+                        if px < self.clip.x as i32 || px >= (self.clip.x + self.clip.width) as i32 {
+                            continue;
+                        }
+                        let cov = bitmap[row * metrics.width + col];
+                        if cov > 0 {
+                            let alpha = ((cov as u16 * color.a as u16) / 255) as u8;
+                            self.blend_pixel(px, py, color, alpha);
+                        }
+                    }
+                }
+            }
+            pen_x += metrics.advance_width;
+        }
+        pen_x - x
+    }
+
+    fn draw_fallback_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        color: Color,
+    ) -> f32 {
+        let cell_w = font_size * 0.55;
+        let mut pen_x = x;
+        for ch in text.chars() {
+            if !ch.is_whitespace() {
+                self.fill_rect(
+                    Rect {
+                        x: pen_x + 1.0,
+                        y: y + font_size * 0.2,
+                        width: (cell_w - 2.0).max(2.0),
+                        height: (font_size * 0.65).max(3.0),
+                    },
+                    color,
+                );
+            }
+            pen_x += cell_w;
+        }
+        pen_x - x
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height || alpha == 0 {
+            return;
+        }
+        let idx = (y * self.width + x) as usize;
+        if alpha == 255 {
+            self.pixels[idx] = fg.to_u32_rgb();
+            return;
+        }
+        let bg = self.pixels[idx];
+        let a = alpha as u32;
+        let inv = 255 - a;
+        let bg_r = (bg >> 16) & 0xFF;
+        let bg_g = (bg >> 8) & 0xFF;
+        let bg_b = bg & 0xFF;
+
+        let r = (fg.r as u32 * a + bg_r * inv) / 255;
+        let g = (fg.g as u32 * a + bg_g * inv) / 255;
+        let b = (fg.b as u32 * a + bg_b * inv) / 255;
+        self.pixels[idx] = (r << 16) | (g << 8) | b;
+    }
+}
+
+/// Paint the web document layout into `viewport` on `canvas` with vertical scroll offset `scroll_y`.
+pub fn paint_document(
+    canvas: &mut Canvas<'_>,
+    fonts: &FontEngine,
+    layout: &LayoutOutput,
+    viewport: Rect,
+    scroll_y: f32,
+) {
+    canvas.set_clip(viewport);
+    canvas.fill_rect(viewport, layout.page_bg);
+
+    for box_frag in &layout.boxes {
+        let r = Rect {
+            x: viewport.x + box_frag.rect.x,
+            y: viewport.y + box_frag.rect.y - scroll_y,
+            width: box_frag.rect.width,
+            height: box_frag.rect.height,
+        };
+        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+            continue;
+        }
+        if box_frag.background.a > 0 {
+            canvas.fill_rect(r, box_frag.background);
+        }
+        let bw = box_frag.border_width;
+        if box_frag.border_color.a > 0 {
+            if bw.top > 0.0 {
+                canvas.fill_rect(
+                    Rect {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: bw.top,
+                    },
+                    box_frag.border_color,
+                );
+            }
+            if bw.bottom > 0.0 {
+                canvas.fill_rect(
+                    Rect {
+                        x: r.x,
+                        y: r.y + r.height - bw.bottom,
+                        width: r.width,
+                        height: bw.bottom,
+                    },
+                    box_frag.border_color,
+                );
+            }
+            if bw.left > 0.0 {
+                canvas.fill_rect(
+                    Rect {
+                        x: r.x,
+                        y: r.y,
+                        width: bw.left,
+                        height: r.height,
+                    },
+                    box_frag.border_color,
+                );
+            }
+            if bw.right > 0.0 {
+                canvas.fill_rect(
+                    Rect {
+                        x: r.x + r.width - bw.right,
+                        y: r.y,
+                        width: bw.right,
+                        height: r.height,
+                    },
+                    box_frag.border_color,
+                );
+            }
+        }
+    }
+
+    for text_frag in &layout.texts {
+        let draw_y = viewport.y + text_frag.y - scroll_y;
+        if draw_y + text_frag.font_size * 1.5 < viewport.y || draw_y > viewport.y + viewport.height {
+            continue;
+        }
+        let draw_x = viewport.x + text_frag.x;
+        let drawn_w = canvas.draw_text(
+            fonts,
+            &text_frag.text,
+            draw_x,
+            draw_y,
+            text_frag.font_size,
+            text_frag.color,
+            text_frag.bold,
+            text_frag.mono,
+        );
+        if text_frag.underline {
+            canvas.fill_rect(
+                Rect {
+                    x: draw_x,
+                    y: draw_y + text_frag.font_size * 0.92,
+                    width: drawn_w.max(text_frag.width),
+                    height: 1.0,
+                },
+                text_frag.color,
+            );
+        }
+    }
+
+    canvas.reset_clip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html;
+    use crate::layout::layout_document;
+    use crate::net::fetch_document;
+    use crate::style::compute_styles;
+    use url::Url;
+
+    #[test]
+    fn renders_builtin_home_to_nonempty_framebuffer() {
+        let fonts = FontEngine::new();
+        let resp = fetch_document(&Url::parse("about:nihility").unwrap()).unwrap();
+        let doc = parse_html(&resp.body);
+        let css = doc.inline_style_blocks();
+        let styles = compute_styles(&doc, &css);
+        let layout = layout_document(&doc, &styles, 800.0, &fonts);
+
+        let mut pixels = vec![0u32; 800 * 600];
+        let mut canvas = Canvas::new(&mut pixels, 800, 600);
+        paint_document(
+            &mut canvas,
+            &fonts,
+            &layout,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            0.0,
+        );
+
+        let bg = layout.page_bg.to_u32_rgb();
+        let non_bg_pixels = pixels.iter().filter(|&&p| p != bg).count();
+        assert!(non_bg_pixels > 500, "expected rendered cards and text");
+    }
+}
