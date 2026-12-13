@@ -39,6 +39,7 @@ pub enum AppEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum FetchOutcome {
     Loaded {
         final_url: Url,

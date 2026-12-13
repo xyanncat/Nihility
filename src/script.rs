@@ -201,8 +201,10 @@ fn with_bridge<R>(
     f(&mut guard)
 }
 
+type NativeHostFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+
 fn register_natives(ctx: &mut Context) {
-    let regs: &[(&str, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>)] = &[
+    let regs: &[(&str, usize, NativeHostFn)] = &[
         ("__nih_log", 2, native_log),
         ("__nih_get_by_id", 1, native_get_by_id),
         ("__nih_query", 1, native_query),
