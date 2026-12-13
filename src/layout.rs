@@ -99,6 +99,13 @@ struct LayoutNode {
     children: Vec<LayoutNode>,
 }
 
+struct LayoutCtx<'a> {
+    doc: &'a Document,
+    styles: &'a StyleTree,
+    measurer: &'a dyn TextMeasurer,
+    out: &'a mut LayoutOutput,
+}
+
 /// Build the Servo-inspired box tree and compute fragment coordinates for `viewport_width`.
 pub fn layout_document(
     doc: &Document,
@@ -116,17 +123,13 @@ pub fn layout_document(
         page_bg,
     };
 
-    let content_h = layout_block_node(
-        &root_node,
+    let mut ctx = LayoutCtx {
         doc,
         styles,
-        0.0,
-        0.0,
-        viewport_width.max(120.0),
         measurer,
-        &mut out,
-        0,
-    );
+        out: &mut out,
+    };
+    let content_h = layout_block_node(&root_node, &mut ctx, 0.0, 0.0, viewport_width.max(120.0), 0);
     out.content_height = if content_h.is_finite() {
         content_h.max(0.0)
     } else {
@@ -370,13 +373,10 @@ fn resolve_width(len: Length, available: f32) -> Option<f32> {
 
 fn layout_block_node(
     node: &LayoutNode,
-    doc: &Document,
-    styles: &StyleTree,
+    ctx: &mut LayoutCtx<'_>,
     origin_x: f32,
     origin_y: f32,
     available_width: f32,
-    measurer: &dyn TextMeasurer,
-    out: &mut LayoutOutput,
     depth: usize,
 ) -> f32 {
     if depth > MAX_DOM_DEPTH {
@@ -384,9 +384,11 @@ fn layout_block_node(
     }
     match &node.kind {
         BoxKind::Block(dom_id) => {
-            let style = styles.get(*dom_id);
-            let is_body = matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
-            let is_hr = matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "hr");
+            let style = ctx.styles.get(*dom_id);
+            let is_body =
+                matches!(&ctx.doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
+            let is_hr =
+                matches!(&ctx.doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "hr");
 
             let h_chrome = style.padding.left
                 + style.padding.right
@@ -412,8 +414,13 @@ fn layout_block_node(
             let mut cursor_y = box_y + style.border_width.top + style.padding.top;
             let inner_w = (border_box_w - h_chrome).max(20.0);
 
-            let box_idx = out.boxes.len();
-            out.boxes.push(BoxFragment {
+            let margin_top = style.margin.top;
+            let margin_bottom = style.margin.bottom;
+            let padding_bottom = style.padding.bottom;
+            let border_bottom = style.border_width.bottom;
+
+            let box_idx = ctx.out.boxes.len();
+            ctx.out.boxes.push(BoxFragment {
                 rect: Rect {
                     x: box_x,
                     y: box_y,
@@ -433,44 +440,25 @@ fn layout_block_node(
                 cursor_y += 1.0;
             } else {
                 for child in &node.children {
-                    cursor_y += layout_block_node(
-                        child,
-                        doc,
-                        styles,
-                        inner_x,
-                        cursor_y,
-                        inner_w,
-                        measurer,
-                        out,
-                        depth + 1,
-                    );
+                    cursor_y +=
+                        layout_block_node(child, ctx, inner_x, cursor_y, inner_w, depth + 1);
                 }
             }
 
-            let border_box_h = (cursor_y + style.padding.bottom + style.border_width.bottom) - box_y;
-            out.boxes[box_idx].rect.height = border_box_h;
+            let border_box_h = (cursor_y + padding_bottom + border_bottom) - box_y;
+            ctx.out.boxes[box_idx].rect.height = border_box_h;
 
-            style.margin.top + border_box_h + style.margin.bottom
+            margin_top + border_box_h + margin_bottom
         }
         BoxKind::AnonymousBlock => {
             let mut y = origin_y;
             for child in &node.children {
-                y += layout_block_node(
-                    child,
-                    doc,
-                    styles,
-                    origin_x,
-                    y,
-                    available_width,
-                    measurer,
-                    out,
-                    depth + 1,
-                );
+                y += layout_block_node(child, ctx, origin_x, y, available_width, depth + 1);
             }
             y - origin_y
         }
         BoxKind::InlineRun(atoms) => {
-            layout_inline_run(atoms, origin_x, origin_y, available_width, measurer, out)
+            layout_inline_run(atoms, origin_x, origin_y, available_width, ctx.measurer, ctx.out)
         }
     }
 }

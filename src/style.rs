@@ -184,6 +184,9 @@ pub fn compute_styles(doc: &Document, external_css: &[String]) -> StyleTree {
     StyleTree { styles }
 }
 
+type SpecificityKey = (u8, u32, u32, u32, usize);
+type MatchedDecl<'a> = (SpecificityKey, &'a Declaration);
+
 fn compute_node(
     doc: &Document,
     node_id: NodeId,
@@ -205,7 +208,7 @@ fn compute_node(
     }
 
     if let NodeData::Element(el) = &doc.nodes[node_id].data {
-        let mut matched: Vec<((u8, u32, u32, u32, usize), &Declaration)> = Vec::new();
+        let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
         for (order, rule) in rules.iter().enumerate() {
             let mut best_spec: Option<(u32, u32, u32)> = None;
             for sel in &rule.selectors {
@@ -441,11 +444,8 @@ fn parse_selector(input: &str) -> Option<Selector> {
             });
             continue;
         }
-        if let Some(simple) = parse_simple_selector(token) {
-            parts.push(simple);
-        } else {
-            return None;
-        }
+        let simple = parse_simple_selector(token)?;
+        parts.push(simple);
     }
     if parts.is_empty() {
         None

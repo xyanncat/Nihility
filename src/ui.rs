@@ -1,6 +1,6 @@
 use crate::browser::BrowserState;
 use crate::layout::{Rect, TextMeasurer};
-use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
+use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite, TextStyle};
 use crate::style::Color;
 
 pub const TOOLBAR_HEIGHT: f32 = 52.0;
@@ -129,20 +129,6 @@ impl ToolbarLayout {
         } else {
             UiAction::Viewport
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn toolbar_empty_space_does_not_hit_viewport_and_stays_in_bounds() {
-        let tb = ToolbarLayout::compute(420.0, 600.0);
-        assert_eq!(tb.hit_test(5.0, 2.0), UiAction::Toolbar);
-        assert_eq!(tb.hit_test(5.0, 60.0), UiAction::Viewport);
-        assert!(tb.shield.x + tb.shield.width <= 420.0);
-        assert!(tb.url_bar.x + tb.url_bar.width < tb.bookmarks.x);
     }
 }
 
@@ -339,10 +325,12 @@ pub fn render_browser_frame(
         &ui.url_input,
         text_x,
         text_y,
-        url_font_size,
-        BTN_TEXT,
-        false,
-        false,
+        TextStyle {
+            font_size: url_font_size,
+            color: BTN_TEXT,
+            bold: false,
+            mono: false,
+        },
     );
 
     if ui.url_focused && !ui.url_selected_all {
@@ -386,7 +374,18 @@ fn draw_nav_btn(
     let tw = fonts.measure(label, 14.0, true, false);
     let tx = rect.x + (rect.width - tw) * 0.5;
     let ty = rect.y + 8.0;
-    canvas.draw_text(fonts, label, tx, ty, 14.0, fg, true, false);
+    canvas.draw_text(
+        fonts,
+        label,
+        tx,
+        ty,
+        TextStyle {
+            font_size: 14.0,
+            color: fg,
+            bold: true,
+            mono: false,
+        },
+    );
 }
 
 fn draw_pill_btn(
@@ -402,7 +401,18 @@ fn draw_pill_btn(
     let tw = fonts.measure(label, 12.0, true, false);
     let tx = rect.x + (rect.width - tw) * 0.5;
     let ty = rect.y + 9.0;
-    canvas.draw_text(fonts, label, tx, ty, 12.0, fg, true, false);
+    canvas.draw_text(
+        fonts,
+        label,
+        tx,
+        ty,
+        TextStyle {
+            font_size: 12.0,
+            color: fg,
+            bold: true,
+            mono: false,
+        },
+    );
 }
 
 fn paint_scrollbar(canvas: &mut Canvas<'_>, viewport: Rect, browser: &BrowserState) {
@@ -453,10 +463,26 @@ fn paint_bottom_pill(canvas: &mut Canvas<'_>, fonts: &FontEngine, viewport: Rect
         &display,
         pill.x + 9.0,
         pill.y + 4.0,
-        12.0,
-        Color::rgb(185, 194, 220),
-        false,
-        false,
+        TextStyle {
+            font_size: 12.0,
+            color: Color::rgb(185, 194, 220),
+            bold: false,
+            mono: false,
+        },
     );
     canvas.reset_clip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_empty_space_does_not_hit_viewport_and_stays_in_bounds() {
+        let tb = ToolbarLayout::compute(420.0, 600.0);
+        assert_eq!(tb.hit_test(5.0, 2.0), UiAction::Toolbar);
+        assert_eq!(tb.hit_test(5.0, 60.0), UiAction::Viewport);
+        assert!(tb.shield.x + tb.shield.width <= 420.0);
+        assert!(tb.url_bar.x + tb.url_bar.width < tb.bookmarks.x);
+    }
 }

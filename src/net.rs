@@ -111,6 +111,7 @@ pub fn fetch_document_checked(
 }
 
 /// Fetch a built-in `about:` document directly.
+#[cfg(test)]
 pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
     match fetch_document_checked(url, &ShieldPolicy::default())? {
         Ok(resp) => Ok(resp),

@@ -76,6 +76,14 @@ impl RgbaSprite {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TextStyle {
+    pub font_size: f32,
+    pub color: Color,
+    pub bold: bool,
+    pub mono: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     slot: u8,
@@ -394,16 +402,13 @@ impl<'a> Canvas<'a> {
         text: &str,
         x: f32,
         y: f32,
-        font_size: f32,
-        color: Color,
-        bold: bool,
-        mono: bool,
+        style: TextStyle,
     ) -> f32 {
-        if color.a == 0
+        if style.color.a == 0
             || text.is_empty()
             || !x.is_finite()
             || !y.is_finite()
-            || !font_size.is_finite()
+            || !style.font_size.is_finite()
             || x < -100_000.0
             || x > 100_000.0
             || y < -100_000.0
@@ -411,16 +416,16 @@ impl<'a> Canvas<'a> {
         {
             return 0.0;
         }
-        let (slot, Some(font)) = fonts.pick_font(bold, mono) else {
-            return self.draw_fallback_text(text, x, y, font_size, color);
+        let (slot, Some(font)) = fonts.pick_font(style.bold, style.mono) else {
+            return self.draw_fallback_text(text, x, y, style.font_size, style.color);
         };
 
-        let ascent = fonts.ascent(font_size, bold, mono);
+        let ascent = fonts.ascent(style.font_size, style.bold, style.mono);
         let baseline_y = y + ascent;
         let mut pen_x = x;
 
         for ch in text.chars() {
-            let (metrics, bitmap) = fonts.rasterize_char(slot, font, ch, font_size);
+            let (metrics, bitmap) = fonts.rasterize_char(slot, font, ch, style.font_size);
             if metrics.width > 0 && metrics.height > 0 && pen_x.is_finite() {
                 let gx = (pen_x.round() as i32).saturating_add(metrics.xmin);
                 let gy = (baseline_y.round() as i32)
@@ -438,8 +443,8 @@ impl<'a> Canvas<'a> {
                         }
                         let cov = bitmap[row * metrics.width + col];
                         if cov > 0 {
-                            let alpha = ((cov as u16 * color.a as u16) / 255) as u8;
-                            self.blend_pixel(px, py, color, alpha);
+                            let alpha = ((cov as u16 * style.color.a as u16) / 255) as u8;
+                            self.blend_pixel(px, py, style.color, alpha);
                         }
                     }
                 }
@@ -612,10 +617,12 @@ pub fn paint_document(
             &text_frag.text,
             draw_x,
             draw_y,
-            text_frag.font_size,
-            text_frag.color,
-            text_frag.bold,
-            text_frag.mono,
+            TextStyle {
+                font_size: text_frag.font_size,
+                color: text_frag.color,
+                bold: text_frag.bold,
+                mono: text_frag.mono,
+            },
         );
         if text_frag.underline {
             canvas.fill_rect(
@@ -675,7 +682,13 @@ mod tests {
         let icon = RgbaSprite::load_embedded_logo(64, false).expect("icon decode failed");
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         let toolbar = RgbaSprite::load_embedded_logo(30, true).expect("toolbar sprite decode failed");
-        let opaque_pixels = toolbar.rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+        let opaque_pixels = toolbar
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200)
+            .count();
         assert!(opaque_pixels > 100, "expected visible purple logo pixels");
     }
 }
