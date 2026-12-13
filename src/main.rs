@@ -21,13 +21,13 @@ use crate::devtools::{
     devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
 };
 use crate::forms::FormControlKind;
-use crate::layout::layout_document_full;
+use crate::layout::layout_document_with_frames;
 use crate::media::TabMediaState;
 use crate::net::normalize_url;
 use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
 use crate::script::TabScriptRuntime;
 use crate::shield::ShieldPolicy;
-use crate::style::compute_styles;
+use crate::style::{compute_styles_for_viewport, StyleViewport};
 use crate::ui::{render_browser_frame, ToolbarLayout, UiAction, UiState, CHROME_HEIGHT};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -175,8 +175,14 @@ impl NihilityApp {
                     return;
                 }
                 let doc_x = mx - tb.viewport.x;
-                let doc_y = (my - tb.viewport.y) + self.browser.active().scroll_y;
-                if let Some((_, ctrl_kind)) = self.browser.active().layout.hit_test_control(doc_x, doc_y) {
+                let vp_y = my - tb.viewport.y;
+                let scroll_y = self.browser.active().scroll_y;
+                if let Some((_, ctrl_kind)) =
+                    self.browser
+                        .active()
+                        .layout
+                        .hit_test_control_viewport(doc_x, vp_y, scroll_y)
+                {
                     self.browser.active_mut().hovered_link = None;
                     let icon = match ctrl_kind {
                         FormControlKind::Text
@@ -193,7 +199,7 @@ impl NihilityApp {
                     .browser
                     .active()
                     .layout
-                    .hit_test(doc_x, doc_y)
+                    .hit_test_viewport(doc_x, vp_y, scroll_y)
                     .map(str::to_string);
                 if next_hover != self.browser.active().hovered_link {
                     self.browser.active_mut().hovered_link = next_hover;
@@ -463,10 +469,18 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             return;
                         }
                         let doc_x = mx - tb.viewport.x;
-                        let doc_y = (my - tb.viewport.y) + self.browser.active().scroll_y;
-                        let clicked_node = self.browser.active().layout.hit_test_node(doc_x, doc_y);
-                        if let Some((node_id, kind)) =
-                            self.browser.active().layout.hit_test_control(doc_x, doc_y)
+                        let vp_y = my - tb.viewport.y;
+                        let scroll_y = self.browser.active().scroll_y;
+                        let clicked_node = self
+                            .browser
+                            .active()
+                            .layout
+                            .hit_test_node_viewport(doc_x, vp_y, scroll_y);
+                        if let Some((node_id, kind)) = self
+                            .browser
+                            .active()
+                            .layout
+                            .hit_test_control_viewport(doc_x, vp_y, scroll_y)
                         {
                             self.ui.find_open = false;
                             self.browser
@@ -478,8 +492,11 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             self.sync_window_and_redraw();
                             return;
                         }
-                        if let Some((node_id, action)) =
-                            self.browser.active().layout.hit_test_media(doc_x, doc_y)
+                        if let Some((node_id, action)) = self
+                            .browser
+                            .active()
+                            .layout
+                            .hit_test_media_viewport(doc_x, vp_y, scroll_y)
                         {
                             self.browser
                                 .handle_media_click(node_id, action, &self.fonts, vw, vh);
@@ -497,7 +514,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             .browser
                             .active()
                             .layout
-                            .hit_test(doc_x, doc_y)
+                            .hit_test_viewport(doc_x, vp_y, scroll_y)
                             .map(str::to_string)
                         {
                             self.browser
@@ -1020,17 +1037,23 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
             tb.viewport.width,
             tb.viewport.height,
         );
-        if script_dirty || media_dirty {
+        let anim_dirty = self.browser.tick_animations(
+            now,
+            &self.fonts,
+            tb.viewport.width,
+            tb.viewport.height,
+        );
+        if script_dirty || media_dirty || anim_dirty {
             self.sync_window_and_redraw();
         }
-        let next_deadline = match (
+        let next_deadline = [
             self.browser.next_script_deadline(),
             self.browser.next_media_deadline(),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+            self.browser.next_animation_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if let Some(deadline) = next_deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
@@ -1047,16 +1070,22 @@ fn run_headless_check(target: &str) -> Result<(), String> {
             final_url,
             mut title,
             mut doc,
-            mut styles,
+            styles: _,
             external_css,
             scripts,
             status,
             images,
+            frames,
             media,
             media_errors,
             mut blocked_subresources,
             ..
         } => {
+            let vp = StyleViewport {
+                width: 1120.0,
+                height: 760.0,
+                dark_scheme: false,
+            };
             if !scripts.is_empty() {
                 let mut rt = TabScriptRuntime::new(
                     doc,
@@ -1075,12 +1104,12 @@ fn run_headless_check(target: &str) -> Result<(), String> {
                     title = t;
                 }
                 blocked_subresources.extend(std::mem::take(&mut h.blocked_subresources));
-                styles = compute_styles(&doc, &external_css);
             }
+            let styles = compute_styles_for_viewport(&doc, &external_css, vp);
             let mut media_state = TabMediaState::default();
             media_state.populate(&doc, &final_url, &media, &media_errors);
             let fonts = FontEngine::new();
-            let layout = layout_document_full(
+            let layout = layout_document_with_frames(
                 &doc,
                 &styles,
                 1120.0,
@@ -1089,6 +1118,7 @@ fn run_headless_check(target: &str) -> Result<(), String> {
                 &images,
                 None,
                 Some(&media_state),
+                &frames,
             );
             let mut pixels = vec![0u32; 1120 * 760];
             let mut canvas = Canvas::new(&mut pixels, 1120, 760);

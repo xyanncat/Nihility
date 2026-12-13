@@ -602,6 +602,23 @@ fn rect_is_finite(rect: &Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
 
+fn intersect_viewport_clip(viewport: Rect, doc_clip: Option<Rect>, scroll_y: f32, fixed: bool) -> Rect {
+    let Some(c) = doc_clip else {
+        return viewport;
+    };
+    let sy = if fixed { 0.0 } else { scroll_y };
+    let x1 = viewport.x.max(viewport.x + c.x);
+    let y1 = viewport.y.max(viewport.y + c.y - sy);
+    let x2 = (viewport.x + viewport.width).min(viewport.x + c.x + c.width);
+    let y2 = (viewport.y + viewport.height).min(viewport.y + c.y - sy + c.height);
+    Rect {
+        x: x1,
+        y: y1,
+        width: (x2 - x1).max(0.0),
+        height: (y2 - y1).max(0.0),
+    }
+}
+
 /// Paint the web document layout into `viewport` on `canvas` with vertical scroll offset `scroll_y`.
 pub fn paint_document(
     canvas: &mut Canvas<'_>,
@@ -613,91 +630,134 @@ pub fn paint_document(
     canvas.set_clip(viewport);
     canvas.fill_rect(viewport, layout.page_bg);
 
-    for box_frag in &layout.boxes {
-        let r = Rect {
-            x: viewport.x + box_frag.rect.x,
-            y: viewport.y + box_frag.rect.y - scroll_y,
-            width: box_frag.rect.width,
-            height: box_frag.rect.height,
-        };
-        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
-            continue;
+    for (z_layer, tier) in crate::layout::collect_paint_z_layers(layout) {
+        for box_frag in layout
+            .boxes
+            .iter()
+            .filter(|b| b.z_index == z_layer && b.layer_tier == tier)
+        {
+            let sy = if box_frag.fixed { 0.0 } else { scroll_y };
+            let r = Rect {
+                x: viewport.x + box_frag.rect.x,
+                y: viewport.y + box_frag.rect.y - sy,
+                width: box_frag.rect.width,
+                height: box_frag.rect.height,
+            };
+            if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+                continue;
+            }
+            let clip = intersect_viewport_clip(viewport, box_frag.clip, scroll_y, box_frag.fixed);
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                continue;
+            }
+            if box_frag.clip.is_some() {
+                canvas.set_clip(clip);
+            }
+            if box_frag.background.a > 0 {
+                canvas.fill_rect(r, box_frag.background);
+            }
+            let bw = box_frag.border_width;
+            if box_frag.border_color.a > 0 {
+                if bw.top > 0.0 {
+                    canvas.fill_rect(
+                        Rect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: bw.top,
+                        },
+                        box_frag.border_color,
+                    );
+                }
+                if bw.bottom > 0.0 {
+                    canvas.fill_rect(
+                        Rect {
+                            x: r.x,
+                            y: r.y + r.height - bw.bottom,
+                            width: r.width,
+                            height: bw.bottom,
+                        },
+                        box_frag.border_color,
+                    );
+                }
+                if bw.left > 0.0 {
+                    canvas.fill_rect(
+                        Rect {
+                            x: r.x,
+                            y: r.y,
+                            width: bw.left,
+                            height: r.height,
+                        },
+                        box_frag.border_color,
+                    );
+                }
+                if bw.right > 0.0 {
+                    canvas.fill_rect(
+                        Rect {
+                            x: r.x + r.width - bw.right,
+                            y: r.y,
+                            width: bw.right,
+                            height: r.height,
+                        },
+                        box_frag.border_color,
+                    );
+                }
+            }
+            if box_frag.clip.is_some() {
+                canvas.set_clip(viewport);
+            }
         }
-        if box_frag.background.a > 0 {
-            canvas.fill_rect(r, box_frag.background);
-        }
-        let bw = box_frag.border_width;
-        if box_frag.border_color.a > 0 {
-            if bw.top > 0.0 {
-                canvas.fill_rect(
-                    Rect {
-                        x: r.x,
-                        y: r.y,
-                        width: r.width,
-                        height: bw.top,
-                    },
-                    box_frag.border_color,
-                );
-            }
-            if bw.bottom > 0.0 {
-                canvas.fill_rect(
-                    Rect {
-                        x: r.x,
-                        y: r.y + r.height - bw.bottom,
-                        width: r.width,
-                        height: bw.bottom,
-                    },
-                    box_frag.border_color,
-                );
-            }
-            if bw.left > 0.0 {
-                canvas.fill_rect(
-                    Rect {
-                        x: r.x,
-                        y: r.y,
-                        width: bw.left,
-                        height: r.height,
-                    },
-                    box_frag.border_color,
-                );
-            }
-            if bw.right > 0.0 {
-                canvas.fill_rect(
-                    Rect {
-                        x: r.x + r.width - bw.right,
-                        y: r.y,
-                        width: bw.right,
-                        height: r.height,
-                    },
-                    box_frag.border_color,
-                );
-            }
-        }
-    }
 
-    for img_frag in &layout.images {
-        let r = Rect {
-            x: viewport.x + img_frag.rect.x,
-            y: viewport.y + img_frag.rect.y - scroll_y,
-            width: img_frag.rect.width,
-            height: img_frag.rect.height,
-        };
-        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
-            continue;
+        for img_frag in layout
+            .images
+            .iter()
+            .filter(|i| i.z_index == z_layer && i.layer_tier == tier)
+        {
+            let sy = if img_frag.fixed { 0.0 } else { scroll_y };
+            let r = Rect {
+                x: viewport.x + img_frag.rect.x,
+                y: viewport.y + img_frag.rect.y - sy,
+                width: img_frag.rect.width,
+                height: img_frag.rect.height,
+            };
+            if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+                continue;
+            }
+            let clip = intersect_viewport_clip(viewport, img_frag.clip, scroll_y, img_frag.fixed);
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                continue;
+            }
+            if img_frag.clip.is_some() {
+                canvas.set_clip(clip);
+            }
+            canvas.draw_sprite_scaled(&img_frag.sprite, r);
+            if img_frag.clip.is_some() {
+                canvas.set_clip(viewport);
+            }
         }
-        canvas.draw_sprite_scaled(&img_frag.sprite, r);
-    }
 
-    for ctrl in &layout.controls {
-        let r = Rect {
-            x: viewport.x + ctrl.rect.x,
-            y: viewport.y + ctrl.rect.y - scroll_y,
-            width: ctrl.rect.width,
-            height: ctrl.rect.height,
-        };
-        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
-            continue;
-        }
+        for ctrl in layout
+            .controls
+            .iter()
+            .filter(|c| c.z_index == z_layer && c.layer_tier == tier)
+        {
+            let sy = if ctrl.fixed { 0.0 } else { scroll_y };
+            let r = Rect {
+                x: viewport.x + ctrl.rect.x,
+                y: viewport.y + ctrl.rect.y - sy,
+                width: ctrl.rect.width,
+                height: ctrl.rect.height,
+            };
+            if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+                continue;
+            }
+            let clip = intersect_viewport_clip(viewport, ctrl.clip, scroll_y, ctrl.fixed);
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                continue;
+            }
+            if ctrl.clip.is_some() {
+                canvas.set_clip(clip);
+            }
         match ctrl.kind {
             FormControlKind::Checkbox => {
                 canvas.fill_rounded_rect(r, 3.0, Color::rgb(26, 30, 42));
@@ -797,18 +857,34 @@ pub fn paint_document(
                 canvas.set_clip(viewport);
             }
         }
+        if ctrl.clip.is_some() {
+            canvas.set_clip(viewport);
+        }
     }
 
-    for media_frag in &layout.media_boxes {
-        let r = Rect {
-            x: viewport.x + media_frag.rect.x,
-            y: viewport.y + media_frag.rect.y - scroll_y,
-            width: media_frag.rect.width,
-            height: media_frag.rect.height,
-        };
-        if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
-            continue;
-        }
+        for media_frag in layout
+            .media_boxes
+            .iter()
+            .filter(|m| m.z_index == z_layer && m.layer_tier == tier)
+        {
+            let sy = if media_frag.fixed { 0.0 } else { scroll_y };
+            let r = Rect {
+                x: viewport.x + media_frag.rect.x,
+                y: viewport.y + media_frag.rect.y - sy,
+                width: media_frag.rect.width,
+                height: media_frag.rect.height,
+            };
+            if r.y + r.height < viewport.y || r.y > viewport.y + viewport.height {
+                continue;
+            }
+            let clip =
+                intersect_viewport_clip(viewport, media_frag.clip, scroll_y, media_frag.fixed);
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                continue;
+            }
+            if media_frag.clip.is_some() {
+                canvas.set_clip(clip);
+            }
         canvas.fill_rounded_rect(r, 6.0, Color::rgb(14, 17, 25));
         canvas.stroke_rect_outline(r, 1.0, Color::rgb(52, 60, 84));
         let (bar_rect, play_rect, seek_rect, mute_rect) = media_control_rects(r);
@@ -930,38 +1006,60 @@ pub fn paint_document(
                 mono: true,
             },
         );
-    }
+            if media_frag.clip.is_some() {
+                canvas.set_clip(viewport);
+            }
+        }
 
-    for text_frag in &layout.texts {
-        let draw_y = viewport.y + text_frag.y - scroll_y;
-        if draw_y + text_frag.font_size * 1.5 < viewport.y || draw_y > viewport.y + viewport.height {
-            continue;
-        }
-        let draw_x = viewport.x + text_frag.x;
-        let drawn_w = canvas.draw_text(
-            fonts,
-            &text_frag.text,
-            draw_x,
-            draw_y,
-            TextStyle {
-                font_size: text_frag.font_size,
-                color: text_frag.color,
-                bold: text_frag.bold,
-                mono: text_frag.mono,
-            },
-        );
-        if text_frag.underline {
-            canvas.fill_rect(
-                Rect {
-                    x: draw_x,
-                    y: draw_y + text_frag.font_size * 0.92,
-                    width: drawn_w.max(text_frag.width),
-                    height: 1.0,
+        for text_frag in layout
+            .texts
+            .iter()
+            .filter(|t| t.z_index == z_layer && t.layer_tier == tier)
+        {
+            let sy = if text_frag.fixed { 0.0 } else { scroll_y };
+            let draw_y = viewport.y + text_frag.y - sy;
+            if draw_y + text_frag.font_size * 1.5 < viewport.y
+                || draw_y > viewport.y + viewport.height
+            {
+                continue;
+            }
+            let clip =
+                intersect_viewport_clip(viewport, text_frag.clip, scroll_y, text_frag.fixed);
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                continue;
+            }
+            if text_frag.clip.is_some() {
+                canvas.set_clip(clip);
+            }
+            let draw_x = viewport.x + text_frag.x;
+            let drawn_w = canvas.draw_text(
+                fonts,
+                &text_frag.text,
+                draw_x,
+                draw_y,
+                TextStyle {
+                    font_size: text_frag.font_size,
+                    color: text_frag.color,
+                    bold: text_frag.bold,
+                    mono: text_frag.mono,
                 },
-                text_frag.color,
             );
+            if text_frag.underline {
+                canvas.fill_rect(
+                    Rect {
+                        x: draw_x,
+                        y: draw_y + text_frag.font_size * 0.92,
+                        width: drawn_w.max(text_frag.width),
+                        height: 1.0,
+                    },
+                    text_frag.color,
+                );
+            }
+            if text_frag.clip.is_some() {
+                canvas.set_clip(viewport);
+            }
         }
-    }
+    } // end z_layer
 
     canvas.reset_clip();
 }

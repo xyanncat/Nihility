@@ -1,5 +1,5 @@
 use crate::paint::RgbaSprite;
-use image::ImageReader;
+use image::{AnimationDecoder, ImageFormat, ImageReader};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
@@ -9,6 +9,40 @@ pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_CACHED_IMAGES: usize = 128;
 pub const MAX_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ANIMATED_FRAMES: usize = 64;
+pub const MAX_ANIMATED_RGBA_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct AnimatedFrame {
+    pub sprite: Arc<RgbaSprite>,
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimatedSprite {
+    pub frames: Vec<AnimatedFrame>,
+    pub current: usize,
+    pub elapsed_ms: f32,
+}
+
+impl AnimatedSprite {
+    pub fn tick(&mut self, delta_ms: f32) -> Option<Arc<RgbaSprite>> {
+        if self.frames.len() <= 1 || !delta_ms.is_finite() || delta_ms <= 0.0 {
+            return None;
+        }
+        self.elapsed_ms += delta_ms.min(1000.0);
+        let delay = self.frames[self.current].delay_ms.max(20) as f32;
+        if self.elapsed_ms < delay {
+            return None;
+        }
+        self.elapsed_ms -= delay;
+        if self.elapsed_ms >= delay {
+            self.elapsed_ms = 0.0;
+        }
+        self.current = (self.current + 1) % self.frames.len();
+        Some(self.frames[self.current].sprite.clone())
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ImageCache {
@@ -65,6 +99,108 @@ impl ImageCache {
     #[allow(dead_code)]
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+}
+
+/// Decode raster (`PNG`/`JPEG`/`WebP`/`GIF`) or `SVG`, returning primary sprite plus optional animation frames.
+pub fn decode_animated_image_bytes(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    url_hint: Option<&str>,
+) -> Result<(Arc<RgbaSprite>, Option<AnimatedSprite>), String> {
+    if bytes.is_empty() {
+        return Err("Empty image payload".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image payload ({} bytes) exceeds 8 MiB safety cap",
+            bytes.len()
+        ));
+    }
+    if looks_like_svg(bytes, content_type, url_hint) {
+        return Ok((Arc::new(decode_svg_bytes(bytes)?), None));
+    }
+
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Image sniff failed: {e}"))?;
+    let Some(fmt) = reader.format() else {
+        return Err("Unrecognized image format".to_string());
+    };
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Invalid image dimensions: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "Image dimensions {w}x{h} exceed 4096x4096 safety cap"
+        ));
+    }
+
+    if fmt == ImageFormat::Gif || fmt == ImageFormat::WebP {
+        let mut frames = Vec::new();
+        let mut total_rgba = 0usize;
+        if fmt == ImageFormat::Gif {
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+                collect_animation_frames(dec.into_frames(), &mut frames, &mut total_rgba);
+            }
+        } else if let Ok(dec) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+            if dec.has_animation() {
+                collect_animation_frames(dec.into_frames(), &mut frames, &mut total_rgba);
+            }
+        }
+        if frames.len() > 1 {
+            let first = frames[0].sprite.clone();
+            return Ok((
+                first,
+                Some(AnimatedSprite {
+                    frames,
+                    current: 0,
+                    elapsed_ms: 0.0,
+                }),
+            ));
+        }
+        if let Some(only) = frames.into_iter().next() {
+            return Ok((only.sprite, None));
+        }
+    }
+
+    let sprite = Arc::new(decode_image_bytes(bytes, content_type, url_hint)?);
+    Ok((sprite, None))
+}
+
+fn collect_animation_frames<'a>(
+    iter: image::Frames<'a>,
+    out: &mut Vec<AnimatedFrame>,
+    total_rgba: &mut usize,
+) {
+    for frame_res in iter {
+        if out.len() >= MAX_ANIMATED_FRAMES {
+            break;
+        }
+        let Ok(frame) = frame_res else {
+            break;
+        };
+        let (num, denom) = frame.delay().numer_denom_ms();
+        let delay_ms = (num / denom.max(1)).clamp(20, 10_000);
+        let rgba_img = frame.into_buffer();
+        let w = rgba_img.width();
+        let h = rgba_img.height();
+        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+            break;
+        }
+        let raw = rgba_img.into_raw();
+        if total_rgba.saturating_add(raw.len()) > MAX_ANIMATED_RGBA_BYTES {
+            break;
+        }
+        *total_rgba = total_rgba.saturating_add(raw.len());
+        out.push(AnimatedFrame {
+            sprite: Arc::new(RgbaSprite {
+                width: w as usize,
+                height: h as usize,
+                rgba: raw,
+            }),
+            delay_ms,
+        });
     }
 }
 
@@ -315,5 +451,35 @@ mod tests {
         let too_big = vec![0u8; MAX_IMAGE_BYTES + 1];
         assert!(decode_image_bytes(&too_big, Some("image/png"), None).is_err());
         assert!(decode_data_image_url("data:text/html,<script>1</script>").is_err());
+    }
+
+    #[test]
+    fn decodes_animated_gif_frames_and_ticks_timer() {
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let f1 = Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(50, 1),
+            );
+            let f2 = Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(50, 1),
+            );
+            enc.encode_frames([f1, f2]).expect("encode gif");
+        }
+        let (first, anim) =
+            decode_animated_image_bytes(&gif_bytes, Some("image/gif"), Some("spin.gif")).unwrap();
+        assert_eq!((first.width, first.height), (2, 2));
+        let mut anim = anim.expect("multi-frame animated gif");
+        assert_eq!(anim.frames.len(), 2);
+        assert!(anim.tick(10.0).is_none());
+        let next = anim.tick(50.0).expect("advance to frame 2");
+        assert_eq!(&next.rgba[..4], &[0, 255, 0, 255]);
     }
 }

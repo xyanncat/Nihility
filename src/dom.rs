@@ -277,6 +277,30 @@ impl Document {
         }
     }
 
+    /// Discover `<iframe src="...">` URLs resolved against `base_url` (deduplicated, capped at 8).
+    pub fn iframe_urls(&self, base_url: &Url) -> Vec<Url> {
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            if out.len() >= 8 {
+                break;
+            }
+            if let NodeData::Element(el) = &node.data {
+                if el.tag.eq_ignore_ascii_case("iframe") {
+                    if let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(resolved) = base_url.join(src) {
+                            if (resolved.scheme() == "https" || resolved.scheme() == "http")
+                                && !out.iter().any(|u| u == &resolved)
+                            {
+                                out.push(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn find_first_tag(&self, tag: &str) -> Option<NodeId> {
         let target = tag.to_ascii_lowercase();
         for (idx, node) in self.nodes.iter().enumerate() {

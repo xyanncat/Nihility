@@ -5,12 +5,16 @@ use crate::downloads::{
     default_downloads_dir, write_confirmed_download, PendingDownload,
 };
 use crate::forms::{FormControlKind, FormMethod, FormState};
-use crate::image_cache::{decode_image_bytes, ImageCache, MAX_IMAGE_BYTES};
+use crate::image_cache::{
+    decode_animated_image_bytes, AnimatedSprite, ImageCache, MAX_IMAGE_BYTES,
+};
 use crate::importer::{
     import_bookmarks_auto, import_bookmarks_from_file, import_logins_from_file,
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
-use crate::layout::{layout_document_full, LayoutOutput, MediaHitAction};
+use crate::layout::{
+    layout_document_full, layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
+};
 use crate::media::{
     decode_media_bytes, discover_media_sources, DecodedMedia, TabMediaState, MAX_MEDIA_BYTES,
 };
@@ -21,12 +25,12 @@ use crate::net::{
 use crate::paint::{FontEngine, RgbaSprite};
 use crate::script::TabScriptRuntime;
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
-use crate::style::{compute_styles, StyleTree};
+use crate::style::{compute_styles, compute_styles_for_viewport, StyleTree, StyleViewport};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::Url;
 use winit::event_loop::EventLoopProxy;
 
@@ -56,6 +60,8 @@ pub enum FetchOutcome {
         scripts: Vec<String>,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
+        animated_images: HashMap<String, AnimatedSprite>,
+        frames: HashMap<String, EmbeddedFrame>,
         media: HashMap<String, DecodedMedia>,
         media_errors: HashMap<String, String>,
         set_cookies: Vec<(Url, String)>,
@@ -94,6 +100,9 @@ pub struct TabState {
     pub styles: StyleTree,
     pub layout: LayoutOutput,
     pub page_images: HashMap<String, Arc<RgbaSprite>>,
+    pub animated_images: HashMap<String, AnimatedSprite>,
+    pub page_frames: HashMap<String, EmbeddedFrame>,
+    pub last_anim_tick: Instant,
     pub media: TabMediaState,
     pub external_css: Vec<String>,
     pub script: Option<TabScriptRuntime>,
@@ -123,6 +132,9 @@ impl TabState {
             styles: empty_styles,
             layout: LayoutOutput::empty(),
             page_images: HashMap::new(),
+            animated_images: HashMap::new(),
+            page_frames: HashMap::new(),
+            last_anim_tick: Instant::now(),
             media: TabMediaState::default(),
             external_css: Vec::new(),
             script: None,
@@ -412,7 +424,17 @@ impl BrowserState {
             );
             return;
         }
-        self.navigate_async(url, true, proxy, fonts, viewport_w);
+        let is_same_site = base_url.origin() == url.origin();
+        self.navigate_with_target(
+            url,
+            true,
+            None,
+            is_same_site,
+            None,
+            proxy,
+            fonts,
+            viewport_w,
+        );
     }
 
     fn cancel_pending_requests(&mut self, tab_idx: usize) -> u64 {
@@ -697,10 +719,8 @@ impl BrowserState {
                             tab.network_log.clear();
                             tab.console_logs.clear();
                             tab.page_images.clear();
-                            tab.media.reset();
-                tab.focused_link = None;
-                            tab.external_css.clear();
-                            tab.script = None;
+                            tab.animated_images.clear();
+                            tab.page_frames.clear();
                             tab.forms.reset();
                             tab.focused_link = None;
                             tab.pending_download = None;
@@ -811,6 +831,8 @@ impl BrowserState {
             styles,
             status: 200,
             images: HashMap::new(),
+            animated_images: HashMap::new(),
+            frames: HashMap::new(),
             media: HashMap::new(),
             media_errors: HashMap::new(),
             external_css: Vec::new(),
@@ -1042,8 +1064,17 @@ impl BrowserState {
 
     pub fn relayout(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         let tab = &mut self.tabs[self.active_tab];
+        tab.styles = compute_styles_for_viewport(
+            &tab.doc,
+            &tab.external_css,
+            StyleViewport {
+                width: viewport_w,
+                height: viewport_h,
+                dark_scheme: false,
+            },
+        );
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_full(
+        tab.layout = layout_document_with_frames(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1052,6 +1083,7 @@ impl BrowserState {
             &tab.page_images,
             Some(&tab.forms),
             Some(&tab.media),
+            &tab.page_frames,
         );
         tab.clamp_scroll(viewport_h);
     }
@@ -1089,6 +1121,60 @@ impl BrowserState {
             self.relayout(fonts, viewport_w, viewport_h);
         }
         updated
+    }
+
+    pub fn next_animation_deadline(&self) -> Option<Instant> {
+        let tab = self.active();
+        if tab.animated_images.is_empty() {
+            return None;
+        }
+        let min_wait_ms = tab
+            .animated_images
+            .values()
+            .filter_map(|anim| {
+                anim.frames.get(anim.current).map(|f| {
+                    let rem = (f.delay_ms.max(20) as f32 - anim.elapsed_ms).clamp(16.0, 1000.0);
+                    rem as u64
+                })
+            })
+            .min()
+            .unwrap_or(33);
+        Some(tab.last_anim_tick + Duration::from_millis(min_wait_ms))
+    }
+
+    pub fn tick_animations(
+        &mut self,
+        now: Instant,
+        _fonts: &FontEngine,
+        _viewport_w: f32,
+        _viewport_h: f32,
+    ) -> bool {
+        let tab = self.active_mut();
+        if tab.animated_images.is_empty() {
+            return false;
+        }
+        let elapsed_ms = now
+            .saturating_duration_since(tab.last_anim_tick)
+            .as_secs_f32()
+            * 1000.0;
+        if elapsed_ms < 16.0 {
+            return false;
+        }
+        tab.last_anim_tick = now;
+        let mut dirty = false;
+        for (url, anim) in &mut tab.animated_images {
+            if let Some(frame_sprite) = anim.tick(elapsed_ms) {
+                if let Some(old_sprite) = tab.page_images.insert(url.clone(), frame_sprite.clone()) {
+                    for img_frag in &mut tab.layout.images {
+                        if Arc::ptr_eq(&img_frag.sprite, &old_sprite) {
+                            img_frag.sprite = frame_sprite.clone();
+                        }
+                    }
+                }
+                dirty = true;
+            }
+        }
+        dirty
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) {
@@ -1272,9 +1358,17 @@ impl BrowserState {
             }
             tab.doc = new_doc;
             tab.focused_link = None;
-            tab.styles = compute_styles(&tab.doc, &tab.external_css);
+            tab.styles = compute_styles_for_viewport(
+                &tab.doc,
+                &tab.external_css,
+                StyleViewport {
+                    width: viewport_w,
+                    height: viewport_h,
+                    dark_scheme: false,
+                },
+            );
             tab.forms.sync_from_dom(&tab.doc);
-            tab.layout = layout_document_full(
+            tab.layout = layout_document_with_frames(
                 &tab.doc,
                 &tab.styles,
                 viewport_w,
@@ -1283,6 +1377,7 @@ impl BrowserState {
                 &tab.page_images,
                 Some(&tab.forms),
                 Some(&tab.media),
+                &tab.page_frames,
             );
             tab.clamp_scroll(viewport_h);
         }
@@ -1307,11 +1402,13 @@ impl BrowserState {
                 final_url,
                 title,
                 doc,
-                styles,
+                styles: _,
                 external_css,
                 scripts,
                 status,
                 images,
+                animated_images,
+                frames,
                 media,
                 media_errors,
                 set_cookies,
@@ -1333,10 +1430,16 @@ impl BrowserState {
                     .cloned()
                     .unwrap_or_default();
 
+                let viewport = StyleViewport {
+                    width: viewport_w,
+                    height: 800.0,
+                    dark_scheme: false,
+                };
                 let mut active_script = None;
                 let (final_doc, final_styles, final_title, extra_logs, extra_net) =
                     if scripts.is_empty() {
-                        (doc, styles, title, Vec::new(), Vec::new())
+                        let vp_styles = compute_styles_for_viewport(&doc, &external_css, viewport);
+                        (doc, vp_styles, title, Vec::new(), Vec::new())
                     } else {
                         let mut rt = TabScriptRuntime::new(
                             doc,
@@ -1351,7 +1454,8 @@ impl BrowserState {
                         rt.dispatch_dom_content_loaded();
                         let mut h = rt.host().borrow_mut();
                         let updated_doc = h.doc.clone();
-                        let updated_styles = compute_styles(&updated_doc, &external_css);
+                        let updated_styles =
+                            compute_styles_for_viewport(&updated_doc, &external_css, viewport);
                         let updated_title = updated_doc.title().unwrap_or(title);
                         let extra_logs = std::mem::take(&mut h.console_logs);
                         let extra_net = std::mem::take(&mut h.network_log);
@@ -1374,6 +1478,9 @@ impl BrowserState {
                 tab.external_css = external_css;
                 tab.script = active_script;
                 tab.page_images = images;
+                tab.animated_images = animated_images;
+                tab.page_frames = frames;
+                tab.last_anim_tick = Instant::now();
                 tab.media
                     .populate(&tab.doc, &tab.current_url, &media, &media_errors);
                 tab.forms.reset();
@@ -1429,6 +1536,8 @@ impl BrowserState {
                 tab.external_css.clear();
                 tab.script = None;
                 tab.page_images.clear();
+                tab.animated_images.clear();
+                tab.page_frames.clear();
                 tab.media.reset();
                 tab.forms.reset();
                 tab.focused_link = None;
@@ -1460,6 +1569,8 @@ impl BrowserState {
                 tab.external_css.clear();
                 tab.script = None;
                 tab.page_images.clear();
+                tab.animated_images.clear();
+                tab.page_frames.clear();
                 tab.media.reset();
                 tab.forms.reset();
                 tab.focused_link = None;
@@ -1482,7 +1593,7 @@ impl BrowserState {
         }
         let tab = &mut self.tabs[tab_idx];
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_full(
+        tab.layout = layout_document_with_frames(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1491,6 +1602,7 @@ impl BrowserState {
             &tab.page_images,
             Some(&tab.forms),
             Some(&tab.media),
+            &tab.page_frames,
         );
     }
 }
@@ -1548,16 +1660,21 @@ pub fn load_page_with_options(
             }
 
             let mut images = HashMap::new();
+            let mut animated_images = HashMap::new();
             for img_url in doc.image_urls(&resp.final_url) {
                 match fetch_binary_subresource(&resp.final_url, &img_url, policy, MAX_IMAGE_BYTES) {
                     Ok(Ok(bin)) => {
-                        match decode_image_bytes(
+                        match decode_animated_image_bytes(
                             &bin.bytes,
                             bin.content_type.as_deref(),
                             Some(img_url.as_str()),
                         ) {
-                            Ok(sprite) => {
-                                images.insert(img_url.as_str().to_string(), Arc::new(sprite));
+                            Ok((sprite, anim_opt)) => {
+                                let key = img_url.as_str().to_string();
+                                images.insert(key.clone(), sprite);
+                                if let Some(anim) = anim_opt {
+                                    animated_images.insert(key, anim);
+                                }
                                 network_log.push(NetworkEntry {
                                     kind: "IMG",
                                     status: bin.status.to_string(),
@@ -1726,15 +1843,72 @@ pub fn load_page_with_options(
                 }
             }
 
+            let mut frames = HashMap::new();
+            let iframe_sandbox_jar = CookieJar::new();
+            for iframe_url in doc.iframe_urls(&resp.final_url) {
+                match fetch_text_subresource(
+                    &resp.final_url,
+                    &iframe_url,
+                    policy,
+                    &iframe_sandbox_jar,
+                    "iframe",
+                ) {
+                    Ok(Ok(res)) => {
+                        network_log.push(NetworkEntry {
+                            kind: "IFRAME",
+                            status: res.status.to_string(),
+                            blocked: false,
+                            url: iframe_url.as_str().to_string(),
+                        });
+                        let f_doc = parse_html(&res.body);
+                        let f_styles = compute_styles(&f_doc, &[]);
+                        frames.insert(
+                            iframe_url.as_str().to_string(),
+                            EmbeddedFrame {
+                                doc: f_doc,
+                                styles: f_styles,
+                                base_url: Some(res.final_url),
+                            },
+                        );
+                    }
+                    Ok(Err((blocked_url, reason))) => {
+                        network_log.push(NetworkEntry {
+                            kind: "IFRAME",
+                            status: "BLOCKED".to_string(),
+                            blocked: true,
+                            url: blocked_url.as_str().to_string(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: format!("Shield blocked iframe {blocked_url}: {reason}"),
+                        });
+                        blocked_subresources.push((blocked_url, reason));
+                    }
+                    Err(err) => {
+                        network_log.push(NetworkEntry {
+                            kind: "IFRAME",
+                            status: "NET_ERR".to_string(),
+                            blocked: false,
+                            url: iframe_url.as_str().to_string(),
+                        });
+                        console_logs.push(ConsoleEntry {
+                            level: ConsoleLevel::Warn,
+                            message: err,
+                        });
+                    }
+                }
+            }
+
             console_logs.push(ConsoleEntry {
                 level: ConsoleLevel::Info,
                 message: format!(
-                    "Loaded {} ({} DOM nodes, {} images, {} scripts, {} media)",
+                    "Loaded {} ({} DOM nodes, {} images, {} scripts, {} media, {} frames)",
                     resp.final_url,
                     doc.nodes.len(),
                     images.len(),
                     scripts.len(),
-                    media.len()
+                    media.len(),
+                    frames.len()
                 ),
             });
 
@@ -1749,6 +1923,8 @@ pub fn load_page_with_options(
                 scripts,
                 status: resp.status,
                 images,
+                animated_images,
+                frames,
                 media,
                 media_errors,
                 set_cookies,

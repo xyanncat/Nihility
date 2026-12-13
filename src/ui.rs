@@ -1101,6 +1101,9 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                z_index: 0,
+                fixed: false,
+                clip: None,
             },
             TextFragment {
                 x: 10.0,
@@ -1112,6 +1115,9 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                z_index: 0,
+                fixed: false,
+                clip: None,
             },
         ];
         ui.find_query = "shield".to_string();
@@ -1134,6 +1140,9 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                z_index: 0,
+                fixed: false,
+                clip: None,
             },
             TextFragment {
                 x: 56.0,
@@ -1145,6 +1154,9 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                z_index: 0,
+                fixed: false,
+                clip: None,
             },
         ];
         ui.find_query = "private browser".to_string();

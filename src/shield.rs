@@ -184,17 +184,25 @@ pub fn is_private_or_loopback_host(host: Option<&str>) -> bool {
         return false;
     };
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
+        std::net::IpAddr::V4(v4) => is_private_v4(v4),
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_v4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
         }
     }
+}
+
+fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
 }
 
 fn matches_domain_list(host: &str, list: &[&str]) -> bool {
@@ -374,5 +382,8 @@ mod tests {
                 &Url::parse("nihility://import-bookmarks").unwrap()
             )
             .is_ok());
+        assert!(is_private_or_loopback_host(Some("::ffff:127.0.0.1")));
+        assert!(is_private_or_loopback_host(Some("::ffff:169.254.169.254")));
+        assert!(!is_private_or_loopback_host(Some("93.184.216.34")));
     }
 }

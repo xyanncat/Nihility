@@ -5,9 +5,9 @@ use crate::media::{MediaKind, MediaRenderSnapshot, TabMediaState};
 use crate::paint::RgbaSprite;
 use crate::style::{
     AlignItemsKind, BoxSizingKind, Color, ComputedStyle, Display, Edges, FlexDirectionKind,
-    FontFamilyKind, GridTrackKind, JustifyContentKind, Length, StyleTree, TextAlign,
+    FontFamilyKind, GridTrackKind, JustifyContentKind, Length, PositionKind, StyleTree, TextAlign,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use url::Url;
 
@@ -32,6 +32,10 @@ pub struct BoxFragment {
     pub background: Color,
     pub border_color: Color,
     pub border_width: Edges,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
+    pub(crate) layer_tier: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -45,12 +49,27 @@ pub struct TextFragment {
     pub bold: bool,
     pub underline: bool,
     pub mono: bool,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
+    pub(crate) layer_tier: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct ImageFragment {
     pub rect: Rect,
     pub sprite: Arc<RgbaSprite>,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
+    pub(crate) layer_tier: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddedFrame {
+    pub doc: Document,
+    pub styles: StyleTree,
+    pub base_url: Option<Url>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +80,10 @@ pub struct ControlFragment {
     pub is_placeholder: bool,
     pub checked: bool,
     pub focused: bool,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
+    pub(crate) layer_tier: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -68,12 +91,17 @@ pub struct ControlHitbox {
     pub rect: Rect,
     pub node_id: NodeId,
     pub kind: FormControlKind,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LinkHitbox {
     pub rect: Rect,
     pub href: String,
+    pub z_index: i32,
+    pub fixed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +115,10 @@ pub enum MediaHitAction {
 pub struct MediaFragment {
     pub rect: Rect,
     pub snapshot: MediaRenderSnapshot,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
+    pub(crate) layer_tier: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +128,9 @@ pub struct MediaHitbox {
     pub play_rect: Rect,
     pub seek_rect: Rect,
     pub mute_rect: Rect,
+    pub z_index: i32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
 }
 
 /// Shared sub-rectangle layout for the dark `<video>` / `<audio>` control bar.
@@ -164,43 +199,90 @@ impl LayoutOutput {
     }
 
     pub fn hit_test_media(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, MediaHitAction)> {
+        self.hit_test_media_viewport(doc_x, doc_y, 0.0)
+    }
+
+    pub fn hit_test_media_viewport(
+        &self,
+        vp_x: f32,
+        vp_y: f32,
+        scroll_y: f32,
+    ) -> Option<(NodeId, MediaHitAction)> {
+        let mut best: Option<(i32, NodeId, MediaHitAction)> = None;
         for hit in self.media_hits.iter().rev() {
-            if hit.rect.contains(doc_x, doc_y) {
-                let action = if hit.play_rect.contains(doc_x, doc_y) {
+            let y = if hit.fixed { vp_y } else { vp_y + scroll_y };
+            if let Some(c) = hit.clip {
+                if !c.contains(vp_x, y) {
+                    continue;
+                }
+            }
+            if hit.rect.contains(vp_x, y) {
+                let action = if hit.play_rect.contains(vp_x, y) {
                     MediaHitAction::TogglePlay
-                } else if hit.mute_rect.contains(doc_x, doc_y) {
+                } else if hit.mute_rect.contains(vp_x, y) {
                     MediaHitAction::ToggleMute
-                } else if hit.seek_rect.contains(doc_x, doc_y) {
-                    let ratio = ((doc_x - hit.seek_rect.x) / hit.seek_rect.width.max(1.0))
-                        .clamp(0.0, 1.0);
+                } else if hit.seek_rect.contains(vp_x, y) {
+                    let ratio =
+                        ((vp_x - hit.seek_rect.x) / hit.seek_rect.width.max(1.0)).clamp(0.0, 1.0);
                     MediaHitAction::SeekRatio(ratio)
                 } else {
                     MediaHitAction::TogglePlay
                 };
-                return Some((hit.node_id, action));
+                if best.map(|b| hit.z_index > b.0).unwrap_or(true) {
+                    best = Some((hit.z_index, hit.node_id, action));
+                }
             }
         }
-        None
+        let (_, nid, action) = best?;
+        Some((nid, action))
     }
 
     pub fn hit_test_control(&self, doc_x: f32, doc_y: f32) -> Option<(NodeId, FormControlKind)> {
-        for hit in self.control_hits.iter().rev() {
-            if hit.rect.contains(doc_x, doc_y) {
-                return Some((hit.node_id, hit.kind));
-            }
-        }
-        None
+        self.hit_test_control_viewport(doc_x, doc_y, 0.0)
     }
 
+    pub fn hit_test_control_viewport(
+        &self,
+        vp_x: f32,
+        vp_y: f32,
+        scroll_y: f32,
+    ) -> Option<(NodeId, FormControlKind)> {
+        let mut best: Option<(i32, NodeId, FormControlKind)> = None;
+        for hit in self.control_hits.iter().rev() {
+            let y = if hit.fixed { vp_y } else { vp_y + scroll_y };
+            if let Some(c) = hit.clip {
+                if !c.contains(vp_x, y) {
+                    continue;
+                }
+            }
+            if hit.rect.contains(vp_x, y) && best.map(|b| hit.z_index > b.0).unwrap_or(true) {
+                best = Some((hit.z_index, hit.node_id, hit.kind));
+            }
+        }
+        let (_, nid, kind) = best?;
+        Some((nid, kind))
+    }
+
+    #[allow(dead_code)]
     pub fn hit_test_node(&self, doc_x: f32, doc_y: f32) -> Option<NodeId> {
-        if let Some((nid, _)) = self.hit_test_control(doc_x, doc_y) {
+        self.hit_test_node_viewport(doc_x, doc_y, 0.0)
+    }
+
+    pub fn hit_test_node_viewport(&self, vp_x: f32, vp_y: f32, scroll_y: f32) -> Option<NodeId> {
+        if let Some((nid, _)) = self.hit_test_control_viewport(vp_x, vp_y, scroll_y) {
             return Some(nid);
         }
-        if let Some((nid, _)) = self.hit_test_media(doc_x, doc_y) {
+        if let Some((nid, _)) = self.hit_test_media_viewport(vp_x, vp_y, scroll_y) {
             return Some(nid);
         }
         for b in self.boxes.iter().rev() {
-            if b.rect.contains(doc_x, doc_y) {
+            let y = if b.fixed { vp_y } else { vp_y + scroll_y };
+            if let Some(c) = b.clip {
+                if !c.contains(vp_x, y) {
+                    continue;
+                }
+            }
+            if b.rect.contains(vp_x, y) {
                 return Some(b.node_id);
             }
         }
@@ -208,12 +290,31 @@ impl LayoutOutput {
     }
 
     pub fn hit_test(&self, doc_x: f32, doc_y: f32) -> Option<&str> {
-        for link in self.links.iter().rev() {
-            if link.rect.contains(doc_x, doc_y) {
-                return Some(&link.href);
+        self.hit_test_viewport(doc_x, doc_y, 0.0)
+    }
+
+    pub fn hit_test_viewport(&self, vp_x: f32, vp_y: f32, scroll_y: f32) -> Option<&str> {
+        let mut top_opaque_z = i32::MIN;
+        for b in self.boxes.iter().rev() {
+            if b.background.a > 0 {
+                let y = if b.fixed { vp_y } else { vp_y + scroll_y };
+                let in_clip = b.clip.map(|c| c.contains(vp_x, y)).unwrap_or(true);
+                if in_clip && b.rect.contains(vp_x, y) {
+                    top_opaque_z = top_opaque_z.max(b.z_index);
+                }
             }
         }
-        None
+        let mut best: Option<(i32, &str)> = None;
+        for link in self.links.iter().rev() {
+            let y = if link.fixed { vp_y } else { vp_y + scroll_y };
+            if link.rect.contains(vp_x, y)
+                && link.z_index >= top_opaque_z
+                && best.map(|b| link.z_index > b.0).unwrap_or(true)
+            {
+                best = Some((link.z_index, link.href.as_str()));
+            }
+        }
+        best.map(|(_, href)| href)
     }
 }
 
@@ -329,6 +430,60 @@ pub fn layout_document_full(
     forms: Option<&FormState>,
     media: Option<&TabMediaState>,
 ) -> LayoutOutput {
+    let empty_frames = HashMap::new();
+    layout_document_with_frames(
+        doc,
+        styles,
+        viewport_width,
+        measurer,
+        base_url,
+        images,
+        forms,
+        media,
+        &empty_frames,
+    )
+}
+
+/// Full layout including sandboxed nested `<iframe>` sub-documents (depth-capped at 1).
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_with_frames(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
+    frames: &HashMap<String, EmbeddedFrame>,
+) -> LayoutOutput {
+    layout_document_inner(
+        doc,
+        styles,
+        viewport_width,
+        measurer,
+        base_url,
+        images,
+        forms,
+        media,
+        frames,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_document_inner(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
+    frames: &HashMap<String, EmbeddedFrame>,
+    frame_depth: usize,
+) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
     let root_node = build_block_node(
         doc,
@@ -393,15 +548,39 @@ pub fn layout_document_full(
         },
     );
 
-    emit_taffy_fragments(&tree, &taffy_root, 0.0, 0.0, doc, styles, measurer, &mut out);
+    let ctx = EmitContext {
+        doc,
+        styles,
+        measurer,
+        base_url,
+        images,
+        frames,
+        frame_depth,
+        viewport_w: vw,
+    };
+    emit_taffy_fragments(&tree, &taffy_root, 0.0, 0.0, &ctx, PaintMeta::default(), &mut out);
+    out.boxes.sort_by_key(|b| (b.z_index, b.layer_tier));
+    out.images.sort_by_key(|i| (i.z_index, i.layer_tier));
+    out.texts.sort_by_key(|t| (t.z_index, t.layer_tier));
+    out.controls.sort_by_key(|c| (c.z_index, c.layer_tier));
+    out.media_boxes.sort_by_key(|m| (m.z_index, m.layer_tier));
+
+    let clamp_bottom = |rect: Rect, clip: Option<Rect>| -> f32 {
+        let bottom = rect.y + rect.height;
+        match clip {
+            Some(c) => bottom.min(c.y + c.height),
+            None => bottom,
+        }
+    };
     let root_h = tree.layout(taffy_root.taffy_id).map(|l| l.size.height).unwrap_or(0.0);
     let max_frag_h = out
         .boxes
         .iter()
-        .map(|b| b.rect.y + b.rect.height)
-        .chain(out.images.iter().map(|i| i.rect.y + i.rect.height))
-        .chain(out.controls.iter().map(|c| c.rect.y + c.rect.height))
-        .chain(out.media_boxes.iter().map(|m| m.rect.y + m.rect.height))
+        .filter(|b| !b.fixed)
+        .map(|b| clamp_bottom(b.rect, b.clip))
+        .chain(out.images.iter().filter(|i| !i.fixed).map(|i| clamp_bottom(i.rect, i.clip)))
+        .chain(out.controls.iter().filter(|c| !c.fixed).map(|c| clamp_bottom(c.rect, c.clip)))
+        .chain(out.media_boxes.iter().filter(|m| !m.fixed).map(|m| clamp_bottom(m.rect, m.clip)))
         .fold(root_h, f32::max);
     out.content_height = if max_frag_h.is_finite() {
         max_frag_h.max(0.0)
@@ -558,7 +737,13 @@ fn collect_children(
                     );
                     if matches!(
                         child_style.display,
-                        Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                        Display::Block
+                            | Display::Flex
+                            | Display::Grid
+                            | Display::ListItem
+                            | Display::Table
+                            | Display::TableRow
+                            | Display::TableCell
                     ) {
                         flush_inline_buf(block_children, inline_buf);
                         block_children.push(LayoutNode {
@@ -618,7 +803,13 @@ fn collect_children(
                     };
                     if matches!(
                         child_style.display,
-                        Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                        Display::Block
+                            | Display::Flex
+                            | Display::Grid
+                            | Display::ListItem
+                            | Display::Table
+                            | Display::TableRow
+                            | Display::TableCell
                     ) {
                         flush_inline_buf(block_children, inline_buf);
                         block_children.push(LayoutNode {
@@ -640,7 +831,13 @@ fn collect_children(
                     {
                         if matches!(
                             child_style.display,
-                            Display::Block | Display::Flex | Display::Grid | Display::ListItem
+                            Display::Block
+                                | Display::Flex
+                                | Display::Grid
+                                | Display::ListItem
+                                | Display::Table
+                                | Display::TableRow
+                                | Display::TableCell
                         ) {
                             flush_inline_buf(block_children, inline_buf);
                             block_children.push(LayoutNode {
@@ -658,7 +855,13 @@ fn collect_children(
                 }
 
                 match child_style.display {
-                    Display::Block | Display::Flex | Display::Grid | Display::ListItem => {
+                    Display::Block
+                    | Display::Flex
+                    | Display::Grid
+                    | Display::ListItem
+                    | Display::Table
+                    | Display::TableRow
+                    | Display::TableCell => {
                         flush_inline_buf(block_children, inline_buf);
                         block_children.push(build_block_node(
                             doc,
@@ -1002,22 +1205,50 @@ fn to_grid_track(track: &GridTrackKind) -> taffy::GridTemplateComponent<String> 
     }
 }
 
-fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
-    let display = match style.display {
-        Display::None => taffy::Display::None,
-        Display::Flex => taffy::Display::Flex,
-        Display::Grid => taffy::Display::Grid,
-        Display::Block | Display::ListItem | Display::Inline => taffy::Display::Block,
+fn to_taffy_inset(len: Length) -> taffy::LengthPercentageAuto {
+    match len {
+        Length::Auto => taffy::prelude::auto(),
+        Length::Px(px) => taffy::prelude::length(px),
+        Length::Percent(pct) => taffy::prelude::percent(pct / 100.0),
+    }
+}
+
+fn to_taffy_style(style: &ComputedStyle, el: Option<&ElementData>) -> taffy::Style {
+    let is_hr = el.map(|e| e.tag == "hr").unwrap_or(false);
+    let is_iframe = el.map(|e| e.tag == "iframe").unwrap_or(false);
+    let (display, override_dir) = match style.display {
+        Display::None => (taffy::Display::None, None),
+        Display::Flex => (taffy::Display::Flex, None),
+        Display::Grid => (taffy::Display::Grid, None),
+        Display::Table => (taffy::Display::Flex, Some(taffy::FlexDirection::Column)),
+        Display::TableRow => (taffy::Display::Flex, Some(taffy::FlexDirection::Row)),
+        Display::Block | Display::ListItem | Display::Inline | Display::TableCell => {
+            (taffy::Display::Block, None)
+        }
     };
     let box_sizing = match style.box_sizing {
         BoxSizingKind::BorderBox => taffy::BoxSizing::BorderBox,
         BoxSizingKind::ContentBox => taffy::BoxSizing::ContentBox,
     };
-    let flex_direction = match style.flex_direction {
+    let flex_direction = override_dir.unwrap_or(match style.flex_direction {
         FlexDirectionKind::Row => taffy::FlexDirection::Row,
         FlexDirectionKind::Column => taffy::FlexDirection::Column,
         FlexDirectionKind::RowReverse => taffy::FlexDirection::RowReverse,
         FlexDirectionKind::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+    });
+    let position = match style.position {
+        PositionKind::Static | PositionKind::Relative => taffy::Position::Relative,
+        PositionKind::Absolute | PositionKind::Fixed => taffy::Position::Absolute,
+    };
+    let inset = if style.position == PositionKind::Static {
+        taffy::Rect::auto()
+    } else {
+        taffy::Rect {
+            top: to_taffy_inset(style.top),
+            right: to_taffy_inset(style.right),
+            bottom: to_taffy_inset(style.bottom),
+            left: to_taffy_inset(style.left),
+        }
     };
     let justify_content = match style.justify_content {
         JustifyContentKind::FlexStart => Some(taffy::JustifyContent::FlexStart),
@@ -1034,19 +1265,55 @@ fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
         AlignItemsKind::FlexEnd => Some(taffy::AlignItems::FlexEnd),
     };
 
+    let width = if is_iframe && style.width == Length::Auto {
+        let attr_w = el
+            .and_then(|e| e.attr("width"))
+            .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(300.0)
+            .clamp(40.0, 2000.0);
+        taffy::prelude::length(attr_w)
+    } else {
+        to_taffy_dim(style.width)
+    };
+
     let height = if is_hr && style.height == Length::Auto {
         taffy::prelude::length(1.0_f32)
+    } else if is_iframe && style.height == Length::Auto {
+        let attr_h = el
+            .and_then(|e| e.attr("height"))
+            .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(150.0)
+            .clamp(30.0, 2000.0);
+        taffy::prelude::length(attr_h)
     } else {
         to_taffy_dim(style.height)
     };
 
+    let (flex_grow, flex_basis) = if style.display == Display::TableCell {
+        if matches!(style.width, Length::Auto) {
+            (
+                if style.flex_grow == 0.0 {
+                    1.0
+                } else {
+                    style.flex_grow
+                },
+                taffy::prelude::length(0.0_f32),
+            )
+        } else {
+            (style.flex_grow, to_taffy_dim(style.width))
+        }
+    } else {
+        (style.flex_grow, to_taffy_dim(style.flex_basis))
+    };
+
     taffy::Style {
         display,
+        position,
+        inset,
         box_sizing,
-        size: taffy::Size {
-            width: to_taffy_dim(style.width),
-            height,
-        },
+        size: taffy::Size { width, height },
         max_size: taffy::Size {
             width: to_taffy_dim(style.max_width),
             height: taffy::prelude::auto(),
@@ -1085,9 +1352,9 @@ fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
         },
         justify_content,
         align_items,
-        flex_grow: style.flex_grow,
+        flex_grow,
         flex_shrink: style.flex_shrink,
-        flex_basis: to_taffy_dim(style.flex_basis),
+        flex_basis,
         gap: taffy::Size {
             width: taffy::prelude::length(style.column_gap),
             height: taffy::prelude::length(style.row_gap),
@@ -1096,6 +1363,44 @@ fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
         grid_template_rows: style.grid_template_rows.iter().map(to_grid_track).collect(),
         ..Default::default()
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PaintMeta {
+    z_index: i32,
+    fixed: bool,
+    layer_tier: u8,
+}
+
+struct EmitContext<'a> {
+    doc: &'a Document,
+    styles: &'a StyleTree,
+    measurer: &'a dyn TextMeasurer,
+    base_url: Option<&'a Url>,
+    images: &'a HashMap<String, Arc<RgbaSprite>>,
+    frames: &'a HashMap<String, EmbeddedFrame>,
+    frame_depth: usize,
+    viewport_w: f32,
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    Rect {
+        x: x1,
+        y: y1,
+        width: (x2 - x1).max(0.0),
+        height: (y2 - y1).max(0.0),
+    }
+}
+
+fn merge_clip(existing: Option<Rect>, clip: Rect) -> Option<Rect> {
+    Some(match existing {
+        Some(prev) => intersect_rect(prev, clip),
+        None => clip,
+    })
 }
 
 fn build_taffy_tree<'a>(
@@ -1108,12 +1413,15 @@ fn build_taffy_tree<'a>(
     match &node.kind {
         BoxKind::Block(dom_id) => {
             let style = styles.get(*dom_id);
-            let is_hr =
-                matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "hr");
-            let t_style = to_taffy_style(style, is_hr);
+            let el = match &doc.nodes[*dom_id].data {
+                NodeData::Element(e) => Some(e),
+                _ => None,
+            };
+            let is_leaf_tag = el.map(|e| e.tag == "hr" || e.tag == "iframe").unwrap_or(false);
+            let t_style = to_taffy_style(style, el);
             let mut child_handles = Vec::with_capacity(node.children.len());
             let mut child_ids = Vec::with_capacity(node.children.len());
-            if !is_hr {
+            if !is_leaf_tag {
                 for ch in &node.children {
                     if let Some(h) = build_taffy_tree(tree, ch, doc, styles, runs) {
                         child_ids.push(h.taffy_id);
@@ -1174,28 +1482,60 @@ fn build_taffy_tree<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_taffy_fragments(
     tree: &taffy::TaffyTree<usize>,
     handle: &TaffyHandle<'_>,
     parent_x: f32,
     parent_y: f32,
-    doc: &Document,
-    styles: &StyleTree,
-    measurer: &dyn TextMeasurer,
+    ctx: &EmitContext<'_>,
+    parent_meta: PaintMeta,
     out: &mut LayoutOutput,
 ) {
     let Ok(layout) = tree.layout(handle.taffy_id) else {
         return;
     };
-    let abs_x = parent_x + layout.location.x;
-    let abs_y = parent_y + layout.location.y;
+    let mut abs_x = parent_x + layout.location.x;
+    let mut abs_y = parent_y + layout.location.y;
 
     match &handle.node.kind {
         BoxKind::Block(dom_id) => {
-            let style = styles.get(*dom_id);
-            let is_body =
-                matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
+            let style = ctx.styles.get(*dom_id);
+            if style.position == PositionKind::Fixed {
+                match style.left {
+                    Length::Px(px) => abs_x = px,
+                    Length::Percent(pct) => abs_x = ctx.viewport_w * (pct / 100.0),
+                    Length::Auto => match style.right {
+                        Length::Px(rx) => abs_x = (ctx.viewport_w - layout.size.width - rx).max(0.0),
+                        Length::Percent(pct) => {
+                            let rx = ctx.viewport_w * (pct / 100.0);
+                            abs_x = (ctx.viewport_w - layout.size.width - rx).max(0.0);
+                        }
+                        Length::Auto => {}
+                    },
+                }
+                if let Length::Px(py) = style.top {
+                    abs_y = py;
+                }
+            }
+            let el_opt = match &ctx.doc.nodes[*dom_id].data {
+                NodeData::Element(el) => Some(el),
+                _ => None,
+            };
+            let is_positioned = style.position != PositionKind::Static;
+            let meta = PaintMeta {
+                z_index: if is_positioned || style.z_index != 0 {
+                    style.z_index
+                } else {
+                    parent_meta.z_index
+                },
+                fixed: parent_meta.fixed || style.position == PositionKind::Fixed,
+                layer_tier: if is_positioned {
+                    parent_meta.layer_tier.saturating_add(1).min(200)
+                } else {
+                    parent_meta.layer_tier
+                },
+            };
+            let is_body = el_opt.map(|el| el.tag == "body").unwrap_or(false);
             if style.display != Display::None {
                 out.boxes.push(BoxFragment {
                     node_id: *dom_id,
@@ -1212,15 +1552,43 @@ fn emit_taffy_fragments(
                     },
                     border_color: style.border_color,
                     border_width: style.border_width,
+                    z_index: meta.z_index,
+                    fixed: meta.fixed,
+                    clip: None,
+                    layer_tier: meta.layer_tier,
                 });
             }
+            if ctx.frame_depth == 0 {
+                if let Some(el) = el_opt {
+                    if el.tag == "iframe" {
+                        let inner = Rect {
+                            x: abs_x + style.border_width.left + style.padding.left,
+                            y: abs_y + style.border_width.top + style.padding.top,
+                            width: (layout.size.width
+                                - style.border_width.left
+                                - style.border_width.right
+                                - style.padding.left
+                                - style.padding.right)
+                                .max(1.0),
+                            height: (layout.size.height
+                                - style.border_width.top
+                                - style.border_width.bottom
+                                - style.padding.top
+                                - style.padding.bottom)
+                                .max(1.0),
+                        };
+                        emit_iframe_sublayout(el, inner, ctx, meta, out);
+                        return;
+                    }
+                }
+            }
             for ch in &handle.children {
-                emit_taffy_fragments(tree, ch, abs_x, abs_y, doc, styles, measurer, out);
+                emit_taffy_fragments(tree, ch, abs_x, abs_y, ctx, meta, out);
             }
         }
         BoxKind::AnonymousBlock => {
             for ch in &handle.children {
-                emit_taffy_fragments(tree, ch, abs_x, abs_y, doc, styles, measurer, out);
+                emit_taffy_fragments(tree, ch, abs_x, abs_y, ctx, parent_meta, out);
             }
         }
         BoxKind::InlineRun(atoms) => {
@@ -1229,11 +1597,172 @@ fn emit_taffy_fragments(
                 abs_x,
                 abs_y,
                 layout.size.width.max(1.0),
-                measurer,
+                ctx.measurer,
+                parent_meta,
                 Some(out),
             );
         }
     }
+}
+
+fn emit_iframe_sublayout(
+    el: &ElementData,
+    inner: Rect,
+    ctx: &EmitContext<'_>,
+    meta: PaintMeta,
+    out: &mut LayoutOutput,
+) {
+    let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let resolved = ctx
+        .base_url
+        .and_then(|b| b.join(src).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| src.to_string());
+    let Some(frame) = ctx.frames.get(&resolved) else {
+        return;
+    };
+
+    let child_out = layout_document_inner(
+        &frame.doc,
+        &frame.styles,
+        inner.width.max(120.0),
+        ctx.measurer,
+        frame.base_url.as_ref(),
+        ctx.images,
+        None,
+        None,
+        &HashMap::new(),
+        ctx.frame_depth + 1,
+    );
+
+    let frame_tier = meta.layer_tier.saturating_add(1).min(200);
+    out.boxes.push(BoxFragment {
+        node_id: 0,
+        rect: inner,
+        background: child_out.page_bg,
+        border_color: Color::TRANSPARENT,
+        border_width: Edges::default(),
+        z_index: meta.z_index,
+        fixed: meta.fixed,
+        clip: Some(inner),
+        layer_tier: frame_tier,
+    });
+
+    for mut b in child_out.boxes {
+        b.rect.x += inner.x;
+        b.rect.y += inner.y;
+        b.z_index = meta.z_index + b.z_index;
+        b.fixed = meta.fixed;
+        b.layer_tier = frame_tier.saturating_add(b.layer_tier).min(200);
+        b.clip = merge_clip(
+            b.clip.map(|c| Rect {
+                x: c.x + inner.x,
+                y: c.y + inner.y,
+                width: c.width,
+                height: c.height,
+            }),
+            inner,
+        );
+        out.boxes.push(b);
+    }
+    for mut img in child_out.images {
+        img.rect.x += inner.x;
+        img.rect.y += inner.y;
+        img.z_index = meta.z_index + img.z_index;
+        img.fixed = meta.fixed;
+        img.layer_tier = frame_tier.saturating_add(img.layer_tier).min(200);
+        img.clip = merge_clip(
+            img.clip.map(|c| Rect {
+                x: c.x + inner.x,
+                y: c.y + inner.y,
+                width: c.width,
+                height: c.height,
+            }),
+            inner,
+        );
+        out.images.push(img);
+    }
+    for mut ctrl in child_out.controls {
+        ctrl.rect.x += inner.x;
+        ctrl.rect.y += inner.y;
+        ctrl.z_index = meta.z_index + ctrl.z_index;
+        ctrl.fixed = meta.fixed;
+        ctrl.layer_tier = frame_tier.saturating_add(ctrl.layer_tier).min(200);
+        ctrl.clip = merge_clip(ctrl.clip, inner);
+        out.controls.push(ctrl);
+    }
+    for mut m in child_out.media_boxes {
+        m.rect.x += inner.x;
+        m.rect.y += inner.y;
+        m.z_index = meta.z_index + m.z_index;
+        m.fixed = meta.fixed;
+        m.layer_tier = frame_tier.saturating_add(m.layer_tier).min(200);
+        m.clip = merge_clip(m.clip, inner);
+        out.media_boxes.push(m);
+    }
+    for mut txt in child_out.texts {
+        txt.x += inner.x;
+        txt.y += inner.y;
+        txt.z_index = meta.z_index + txt.z_index;
+        txt.fixed = meta.fixed;
+        txt.layer_tier = frame_tier.saturating_add(txt.layer_tier).min(200);
+        txt.clip = merge_clip(
+            txt.clip.map(|c| Rect {
+                x: c.x + inner.x,
+                y: c.y + inner.y,
+                width: c.width,
+                height: c.height,
+            }),
+            inner,
+        );
+        out.texts.push(txt);
+    }
+    for mut link in child_out.links {
+        // Resolve link strictly against iframe base URL and allow only http/https schemes.
+        let safe_href = frame
+            .base_url
+            .as_ref()
+            .and_then(|b| b.join(link.href.trim()).ok())
+            .filter(|u| u.scheme() == "https" || u.scheme() == "http");
+        let Some(resolved_href) = safe_href else {
+            continue;
+        };
+        link.href = resolved_href.to_string();
+        link.rect.x += inner.x;
+        link.rect.y += inner.y;
+        link.z_index = meta.z_index + link.z_index;
+        link.fixed = meta.fixed;
+        let clipped = intersect_rect(link.rect, inner);
+        if clipped.width > 0.0 && clipped.height > 0.0 {
+            link.rect = clipped;
+            out.links.push(link);
+        }
+    }
+}
+
+pub(crate) fn collect_paint_z_layers(layout: &LayoutOutput) -> Vec<(i32, u8)> {
+    let mut set = BTreeSet::new();
+    for b in &layout.boxes {
+        set.insert((b.z_index, b.layer_tier));
+    }
+    for i in &layout.images {
+        set.insert((i.z_index, i.layer_tier));
+    }
+    for c in &layout.controls {
+        set.insert((c.z_index, c.layer_tier));
+    }
+    for m in &layout.media_boxes {
+        set.insert((m.z_index, m.layer_tier));
+    }
+    for t in &layout.texts {
+        set.insert((t.z_index, t.layer_tier));
+    }
+    if set.is_empty() {
+        set.insert((0, 0));
+    }
+    set.into_iter().collect()
 }
 
 enum PendingKind {
@@ -1274,7 +1803,7 @@ fn measure_inline_run(
     max_width: f32,
     measurer: &dyn TextMeasurer,
 ) -> (f32, f32) {
-    run_inline_pass(atoms, 0.0, 0.0, max_width, measurer, None)
+    run_inline_pass(atoms, 0.0, 0.0, max_width, measurer, PaintMeta::default(), None)
 }
 
 fn run_inline_pass(
@@ -1283,6 +1812,7 @@ fn run_inline_pass(
     origin_y: f32,
     max_width: f32,
     measurer: &dyn TextMeasurer,
+    meta: PaintMeta,
     mut out: Option<&mut LayoutOutput>,
 ) -> (f32, f32) {
     let mut y = origin_y;
@@ -1321,6 +1851,8 @@ fn run_inline_pass(
                         height: line_h,
                     },
                     href,
+                    z_index: meta.z_index,
+                    fixed: meta.fixed,
                 });
             }
             match item.kind {
@@ -1336,6 +1868,10 @@ fn run_inline_pass(
                         bold: style.bold,
                         underline: style.underline,
                         mono: style.font_family == FontFamilyKind::Monospace,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
+                        layer_tier: meta.layer_tier,
                     });
                 }
                 PendingKind::Image { sprite, draw_h } => {
@@ -1348,6 +1884,10 @@ fn run_inline_pass(
                             height: draw_h,
                         },
                         sprite,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
+                        layer_tier: meta.layer_tier,
                     });
                 }
                 PendingKind::Control {
@@ -1370,6 +1910,9 @@ fn run_inline_pass(
                         rect,
                         node_id,
                         kind,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
                     });
                     out.controls.push(ControlFragment {
                         rect,
@@ -1378,6 +1921,10 @@ fn run_inline_pass(
                         is_placeholder,
                         checked,
                         focused,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
+                        layer_tier: meta.layer_tier,
                     });
                 }
                 PendingKind::Media {
@@ -1399,8 +1946,18 @@ fn run_inline_pass(
                         play_rect,
                         seek_rect,
                         mute_rect,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
                     });
-                    out.media_boxes.push(MediaFragment { rect, snapshot });
+                    out.media_boxes.push(MediaFragment {
+                        rect,
+                        snapshot,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                        clip: None,
+                        layer_tier: meta.layer_tier,
+                    });
                 }
             }
         }
@@ -1720,5 +2277,119 @@ mod tests {
         assert_eq!(g_boxes.len(), 2);
         assert!((g_boxes[0].rect.y - g_boxes[1].rect.y).abs() < 1.0);
         assert!(g_boxes[1].rect.x > g_boxes[0].rect.x + 310.0);
+    }
+
+    #[test]
+    fn lays_out_position_z_index_table_and_clipped_iframe() {
+        let html = r#"
+            <html><head><style>
+                body { margin: 0; }
+                .back { position: relative; z-index: 1; height: 40px; background-color: #111111; }
+                .front { position: fixed; top: 0; left: 0; width: 120px; height: 30px; z-index: 10; background-color: #222222; }
+            </style></head><body>
+                <div class="front">Sticky</div>
+                <div class="back">Back</div>
+                <table>
+                    <tr><td id="c1">A</td><td id="c2">B</td></tr>
+                </table>
+                <iframe src="https://example.com/embed.html" width="180" height="90"></iframe>
+            </body></html>
+        "#;
+        let doc = parse_html(html);
+        let styles = compute_styles(&doc, &[]);
+        let base = Url::parse("https://example.com/").unwrap();
+        let iframe_doc = parse_html(r#"<html><body><p>Inside</p><iframe src="https://example.com/nested"></iframe></body></html>"#);
+        let iframe_styles = compute_styles(&iframe_doc, &[]);
+        let mut frames = HashMap::new();
+        frames.insert(
+            "https://example.com/embed.html".to_string(),
+            EmbeddedFrame {
+                doc: iframe_doc,
+                styles: iframe_styles,
+                base_url: Some(Url::parse("https://example.com/embed.html").unwrap()),
+            },
+        );
+        let layout = layout_document_with_frames(
+            &doc,
+            &styles,
+            600.0,
+            &FixedMeasurer,
+            Some(&base),
+            &HashMap::new(),
+            None,
+            None,
+            &frames,
+        );
+        let front_idx = layout.boxes.iter().position(|b| b.z_index == 10).unwrap();
+        let back_idx = layout.boxes.iter().position(|b| b.z_index == 1).unwrap();
+        assert!(front_idx > back_idx);
+        assert!(layout.boxes[front_idx].fixed);
+
+        let cells: Vec<&BoxFragment> = layout
+            .boxes
+            .iter()
+            .filter(|b| {
+                matches!(&doc.nodes[b.node_id].data, NodeData::Element(e) if e.tag == "td")
+            })
+            .collect();
+        assert_eq!(cells.len(), 2);
+        assert!(cells[1].rect.x > cells[0].rect.x);
+        assert!((cells[0].rect.y - cells[1].rect.y).abs() < 1.0);
+
+        let iframe_txt = layout.texts.iter().find(|t| t.text == "Inside").unwrap();
+        let clip = iframe_txt.clip.expect("iframe text clipped");
+        assert!((clip.width - 178.0).abs() < 1.0);
+        // Fixed navbar remains clickable while viewport is scrolled
+        assert!(layout.hit_test_viewport(20.0, 10.0, 500.0).is_none());
+    }
+
+    #[test]
+    fn iframe_sanitizes_unsafe_links_and_aligns_table_columns() {
+        let html = r#"
+            <html><body>
+                <table>
+                    <tr><td>Short</td><td>MuchLongerHeaderText</td></tr>
+                    <tr><td>A</td><td>B</td></tr>
+                </table>
+                <iframe src="https://example.com/frame.html" width="240" height="80"></iframe>
+            </body></html>
+        "#;
+        let doc = parse_html(html);
+        let styles = compute_styles(&doc, &[]);
+        let base = Url::parse("https://example.com/").unwrap();
+        let iframe_doc = parse_html(
+            r#"<html><body><a href="/sub">Ok</a> <a href="file:///etc/passwd">Evil</a></body></html>"#,
+        );
+        let iframe_styles = compute_styles(&iframe_doc, &[]);
+        let mut frames = HashMap::new();
+        frames.insert(
+            "https://example.com/frame.html".to_string(),
+            EmbeddedFrame {
+                doc: iframe_doc,
+                styles: iframe_styles,
+                base_url: Some(Url::parse("https://example.com/frame.html").unwrap()),
+            },
+        );
+        let layout = layout_document_with_frames(
+            &doc,
+            &styles,
+            600.0,
+            &FixedMeasurer,
+            Some(&base),
+            &HashMap::new(),
+            None,
+            None,
+            &frames,
+        );
+        let cells: Vec<&BoxFragment> = layout
+            .boxes
+            .iter()
+            .filter(|b| matches!(&doc.nodes[b.node_id].data, NodeData::Element(e) if e.tag == "td"))
+            .collect();
+        assert_eq!(cells.len(), 4);
+        assert!((cells[0].rect.x - cells[2].rect.x).abs() < 1.0);
+        assert!((cells[1].rect.x - cells[3].rect.x).abs() < 1.0);
+        assert!(layout.links.iter().any(|l| l.href == "https://example.com/sub"));
+        assert!(!layout.links.iter().any(|l| l.href.starts_with("file:")));
     }
 }
