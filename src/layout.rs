@@ -227,25 +227,27 @@ pub fn layout_document_with_assets(
             width: taffy::AvailableSpace::Definite(vw),
             height: taffy::AvailableSpace::MaxContent,
         },
-        |inputs, _node_id, node_ctx, style| {
-            taffy::compute_leaf_layout(inputs, style, |known, avail| {
-                let Some(&run_idx) = node_ctx.as_deref() else {
-                    return taffy::Size::ZERO;
-                };
-                let avail_w = known
-                    .width
-                    .unwrap_or(match avail.width {
-                        taffy::AvailableSpace::Definite(w) => w,
-                        taffy::AvailableSpace::MinContent => 1.0,
-                        taffy::AvailableSpace::MaxContent => 10_000.0,
-                    })
-                    .max(1.0);
-                let (w, h) = measure_inline_run(runs[run_idx], avail_w, measurer);
-                taffy::Size {
-                    width: known.width.unwrap_or(w),
-                    height: known.height.unwrap_or(h),
-                }
-            })
+        |known_dimensions: taffy::Size<Option<f32>>,
+         available_space: taffy::Size<taffy::AvailableSpace>,
+         _node_id,
+         node_ctx,
+         _style| {
+            let Some(&run_idx) = node_ctx.as_deref() else {
+                return taffy::Size::ZERO;
+            };
+            let avail_w = known_dimensions
+                .width
+                .unwrap_or(match available_space.width {
+                    taffy::AvailableSpace::Definite(w) => w,
+                    taffy::AvailableSpace::MinContent => 1.0,
+                    taffy::AvailableSpace::MaxContent => 10_000.0,
+                })
+                .max(1.0);
+            let (w, h) = measure_inline_run(runs[run_idx], avail_w, measurer);
+            taffy::Size {
+                width: known_dimensions.width.unwrap_or(w),
+                height: known_dimensions.height.unwrap_or(h),
+            }
         },
     );
 
@@ -821,7 +823,7 @@ fn to_taffy_style(style: &ComputedStyle, is_hr: bool) -> taffy::Style {
     };
 
     let height = if is_hr && style.height == Length::Auto {
-        taffy::prelude::length(1.0)
+        taffy::prelude::length(1.0_f32)
     } else {
         to_taffy_dim(style.height)
     };
