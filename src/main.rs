@@ -8,11 +8,13 @@ mod importer;
 mod layout;
 mod net;
 mod paint;
+mod script;
 mod shield;
 mod style;
 mod ui;
 
 use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
+use crate::cookies::CookieJar;
 use crate::devtools::{
     devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
 };
@@ -20,15 +22,18 @@ use crate::forms::FormControlKind;
 use crate::layout::layout_document_with_assets;
 use crate::net::normalize_url;
 use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite};
+use crate::script::TabScriptRuntime;
 use crate::shield::ShieldPolicy;
+use crate::style::compute_styles;
 use crate::ui::{render_browser_frame, ToolbarLayout, UiAction, UiState, CHROME_HEIGHT};
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::time::Instant;
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Cursor, CursorIcon, Icon, Window, WindowId};
 
@@ -419,11 +424,16 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         let doc_x = mx - tb.viewport.x;
                         let doc_y = (my - tb.viewport.y) + self.browser.active().scroll_y;
+                        let clicked_node = self.browser.active().layout.hit_test_node(doc_x, doc_y);
                         if let Some((node_id, kind)) =
                             self.browser.active().layout.hit_test_control(doc_x, doc_y)
                         {
                             self.browser
                                 .handle_control_click(node_id, kind, &self.proxy, &self.fonts, vw, vh);
+                            if kind != FormControlKind::Submit {
+                                self.browser
+                                    .dispatch_click_event(node_id, &self.fonts, vw, vh);
+                            }
                             self.sync_window_and_redraw();
                             return;
                         }
@@ -441,6 +451,12 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         {
                             self.browser
                                 .navigate_viewport_link(&href, &self.proxy, &self.fonts, vw);
+                            self.sync_window_and_redraw();
+                            return;
+                        }
+                        if let Some(node_id) = clicked_node {
+                            self.browser
+                                .dispatch_click_event(node_id, &self.fonts, vw, vh);
                             self.sync_window_and_redraw();
                             return;
                         }
@@ -713,6 +729,23 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let tb = self.toolbar_layout();
+        if self.browser.tick_script_timers(
+            Instant::now(),
+            &self.fonts,
+            tb.viewport.width,
+            tb.viewport.height,
+        ) {
+            self.sync_window_and_redraw();
+        }
+        if let Some(deadline) = self.browser.next_script_deadline() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
 }
 
 fn run_headless_check(target: &str) -> Result<(), String> {
@@ -721,14 +754,36 @@ fn run_headless_check(target: &str) -> Result<(), String> {
     match load_page_sync(&url, &policy)? {
         FetchOutcome::Loaded {
             final_url,
-            title,
-            doc,
-            styles,
+            mut title,
+            mut doc,
+            mut styles,
+            external_css,
+            scripts,
             status,
             images,
-            blocked_subresources,
+            mut blocked_subresources,
             ..
         } => {
+            if !scripts.is_empty() {
+                let mut rt = TabScriptRuntime::new(
+                    doc,
+                    final_url.clone(),
+                    policy,
+                    CookieJar::new(),
+                    std::collections::HashMap::new(),
+                );
+                for src in &scripts {
+                    rt.eval_script(src);
+                }
+                rt.dispatch_dom_content_loaded();
+                let mut h = rt.host().borrow_mut();
+                doc = h.doc.clone();
+                if let Some(t) = doc.title() {
+                    title = t;
+                }
+                blocked_subresources.extend(std::mem::take(&mut h.blocked_subresources));
+                styles = compute_styles(&doc, &external_css);
+            }
             let fonts = FontEngine::new();
             let layout = layout_document_with_assets(
                 &doc,

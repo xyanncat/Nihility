@@ -1,6 +1,6 @@
 use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
-use crate::dom::{parse_html, Document, NodeId};
+use crate::dom::{parse_html, Document, NodeId, ScriptSource};
 use crate::forms::{FormControlKind, FormMethod, FormState};
 use crate::image_cache::{decode_image_bytes, ImageCache, MAX_IMAGE_BYTES};
 use crate::importer::{
@@ -10,15 +10,17 @@ use crate::importer::{
 use crate::layout::{layout_document_with_assets, LayoutOutput};
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
-    fetch_stylesheets_checked, normalize_url,
+    fetch_stylesheets_checked, fetch_text_subresource, normalize_url,
 };
 use crate::paint::{FontEngine, RgbaSprite};
+use crate::script::TabScriptRuntime;
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
 use crate::style::{compute_styles, StyleTree};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
 
@@ -43,6 +45,8 @@ pub enum FetchOutcome {
         title: String,
         doc: Document,
         styles: StyleTree,
+        external_css: Vec<String>,
+        scripts: Vec<String>,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
         set_cookies: Vec<(Url, String)>,
@@ -75,6 +79,8 @@ pub struct TabState {
     pub styles: StyleTree,
     pub layout: LayoutOutput,
     pub page_images: HashMap<String, Arc<RgbaSprite>>,
+    pub external_css: Vec<String>,
+    pub script: Option<TabScriptRuntime>,
     pub forms: FormState,
     pub scroll_y: f32,
     pub loading: bool,
@@ -99,6 +105,8 @@ impl TabState {
             styles: empty_styles,
             layout: LayoutOutput::empty(),
             page_images: HashMap::new(),
+            external_css: Vec::new(),
+            script: None,
             forms: FormState::default(),
             scroll_y: 0.0,
             loading: false,
@@ -154,6 +162,7 @@ pub struct BrowserState {
     pub import_notes: Vec<String>,
     pub image_cache: ImageCache,
     pub cookie_jar: CookieJar,
+    pub local_storage: HashMap<String, HashMap<String, String>>,
     next_tab_id: u64,
     next_request_id: u64,
     in_flight_fetches: Arc<AtomicUsize>,
@@ -171,6 +180,7 @@ impl BrowserState {
             import_notes: Vec::new(),
             image_cache: ImageCache::new(),
             cookie_jar: CookieJar::new(),
+            local_storage: HashMap::new(),
             next_tab_id: 2,
             next_request_id: 1,
             in_flight_fetches: Arc::new(AtomicUsize::new(0)),
@@ -667,10 +677,13 @@ impl BrowserState {
                             tab.network_log.clear();
                             tab.console_logs.clear();
                             tab.page_images.clear();
+                            tab.external_css.clear();
+                            tab.script = None;
                             tab.forms.reset();
                         }
                         self.image_cache.clear();
                         self.cookie_jar.clear();
+                        self.local_storage.clear();
                         self.bookmarks.clear();
                         for entry in &mut self.vault {
                             entry.wipe_secret();
@@ -774,6 +787,8 @@ impl BrowserState {
             styles,
             status: 200,
             images: HashMap::new(),
+            external_css: Vec::new(),
+            scripts: Vec::new(),
             set_cookies: Vec::new(),
             blocked_subresources: Vec::new(),
             network_log: vec![NetworkEntry {
@@ -1023,6 +1038,88 @@ impl BrowserState {
         tab.clamp_scroll(viewport_h);
     }
 
+    pub fn dispatch_click_event(&mut self, node_id: NodeId, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
+        let tab_idx = self.active_tab;
+        let dirty = if let Some(rt) = &mut self.tabs[tab_idx].script {
+            rt.dispatch_node_event(node_id, "click")
+        } else {
+            false
+        };
+        self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
+    }
+
+    pub fn next_script_deadline(&self) -> Option<Instant> {
+        self.active()
+            .script
+            .as_ref()
+            .and_then(|rt| rt.next_timer_deadline())
+    }
+
+    pub fn tick_script_timers(&mut self, now: Instant, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) -> bool {
+        let tab_idx = self.active_tab;
+        let Some(rt) = &mut self.tabs[tab_idx].script else {
+            return false;
+        };
+        let dirty = rt.tick_timers(now);
+        let has_logs = !rt.host().borrow().console_logs.is_empty()
+            || !rt.host().borrow().network_log.is_empty();
+        if dirty || has_logs {
+            self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
+            return dirty;
+        }
+        false
+    }
+
+    fn sync_script_changes(
+        &mut self,
+        tab_idx: usize,
+        dirty: bool,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let (doc_opt, cookies, storage_key, storage_map, logs, nets, blocks) = {
+            let Some(rt) = &mut self.tabs[tab_idx].script else {
+                return;
+            };
+            let mut h = rt.host().borrow_mut();
+            let doc_opt = if dirty { Some(h.doc.clone()) } else { None };
+            let logs = std::mem::take(&mut h.console_logs);
+            let nets = std::mem::take(&mut h.network_log);
+            let blocks = std::mem::take(&mut h.blocked_subresources);
+            let cookies = h.cookie_jar.clone();
+            let origin_key = h.current_url.origin().ascii_serialization();
+            let storage_map = h.origin_storage.clone();
+            (doc_opt, cookies, origin_key, storage_map, logs, nets, blocks)
+        };
+        for (u, reason) in blocks {
+            self.shield.record_block(&u, &reason);
+        }
+        self.cookie_jar = cookies;
+        self.local_storage.insert(storage_key, storage_map);
+        let tab = &mut self.tabs[tab_idx];
+        tab.console_logs.extend(logs);
+        tab.network_log.extend(nets);
+        if let Some(new_doc) = doc_opt {
+            if let Some(t) = new_doc.title() {
+                tab.page_title = t;
+            }
+            tab.doc = new_doc;
+            tab.styles = compute_styles(&tab.doc, &tab.external_css);
+            tab.forms.sync_from_dom(&tab.doc);
+            tab.layout = layout_document_with_assets(
+                &tab.doc,
+                &tab.styles,
+                viewport_w,
+                fonts,
+                Some(&tab.current_url),
+                &tab.page_images,
+                Some(&tab.forms),
+            );
+            tab.clamp_scroll(viewport_h);
+        }
+    }
+
     fn apply_outcome_to_tab(
         &mut self,
         tab_idx: usize,
@@ -1043,6 +1140,8 @@ impl BrowserState {
                 title,
                 doc,
                 styles,
+                external_css,
+                scripts,
                 status,
                 images,
                 set_cookies,
@@ -1057,16 +1156,60 @@ impl BrowserState {
                 for (k, sprite) in &images {
                     self.image_cache.insert(k.clone(), sprite.clone());
                 }
+                let origin_key = final_url.origin().ascii_serialization();
+                let origin_storage = self
+                    .local_storage
+                    .get(&origin_key)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut active_script = None;
+                let (final_doc, final_styles, final_title, extra_logs, extra_net) =
+                    if scripts.is_empty() {
+                        (doc, styles, title, Vec::new(), Vec::new())
+                    } else {
+                        let mut rt = TabScriptRuntime::new(
+                            doc,
+                            final_url.clone(),
+                            self.shield.policy.clone(),
+                            self.cookie_jar.clone(),
+                            origin_storage,
+                        );
+                        for src in &scripts {
+                            rt.eval_script(src);
+                        }
+                        rt.dispatch_dom_content_loaded();
+                        let mut h = rt.host().borrow_mut();
+                        let updated_doc = h.doc.clone();
+                        let updated_styles = compute_styles(&updated_doc, &external_css);
+                        let updated_title = updated_doc.title().unwrap_or(title);
+                        let extra_logs = std::mem::take(&mut h.console_logs);
+                        let extra_net = std::mem::take(&mut h.network_log);
+                        let extra_blocks = std::mem::take(&mut h.blocked_subresources);
+                        self.cookie_jar = h.cookie_jar.clone();
+                        self.local_storage.insert(origin_key, h.origin_storage.clone());
+                        drop(h);
+                        for (bu, br) in extra_blocks {
+                            self.shield.record_block(&bu, &br);
+                        }
+                        active_script = Some(rt);
+                        (updated_doc, updated_styles, updated_title, extra_logs, extra_net)
+                    };
+
                 let tab = &mut self.tabs[tab_idx];
                 tab.current_url = final_url.clone();
-                tab.page_title = title;
-                tab.doc = doc;
-                tab.styles = styles;
+                tab.page_title = final_title;
+                tab.doc = final_doc;
+                tab.styles = final_styles;
+                tab.external_css = external_css;
+                tab.script = active_script;
                 tab.page_images = images;
                 tab.forms.reset();
                 tab.forms.sync_from_dom(&tab.doc);
                 tab.network_log = network_log;
+                tab.network_log.extend(extra_net);
                 tab.console_logs = console_logs;
+                tab.console_logs.extend(extra_logs);
                 tab.status_text = format!("HTTP {status}");
                 if push_history {
                     tab.push_history_url(final_url);
@@ -1082,6 +1225,8 @@ impl BrowserState {
                 tab.page_title = "Blocked by Nihility Shield".to_string();
                 tab.doc = doc;
                 tab.styles = styles;
+                tab.external_css.clear();
+                tab.script = None;
                 tab.page_images.clear();
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
@@ -1107,6 +1252,8 @@ impl BrowserState {
                 tab.page_title = "Navigation Error — Nihility".to_string();
                 tab.doc = doc;
                 tab.styles = styles;
+                tab.external_css.clear();
+                tab.script = None;
                 tab.page_images.clear();
                 tab.network_log = vec![NetworkEntry {
                     kind: "DOC",
@@ -1158,7 +1305,7 @@ pub fn load_page_with_options(
                 blocked: false,
                 url: resp.final_url.as_str().to_string(),
             }];
-            let set_cookies = resp.set_cookies;
+            let mut set_cookies = resp.set_cookies;
             let mut console_logs = Vec::new();
 
             let doc = parse_html(&resp.body);
@@ -1242,13 +1389,66 @@ pub fn load_page_with_options(
                 }
             }
 
+            let mut scripts = Vec::new();
+            for source in doc.discover_scripts(&resp.final_url) {
+                match source {
+                    ScriptSource::Inline(code) => scripts.push(code),
+                    ScriptSource::External(script_url) => {
+                        match fetch_text_subresource(
+                            &resp.final_url,
+                            &script_url,
+                            policy,
+                            jar_snapshot,
+                            "script",
+                        ) {
+                            Ok(Ok(res)) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "JS",
+                                    status: res.status.to_string(),
+                                    blocked: false,
+                                    url: script_url.as_str().to_string(),
+                                });
+                                set_cookies.extend(res.set_cookies);
+                                scripts.push(res.text);
+                            }
+                            Ok(Err((blocked_url, reason))) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "JS",
+                                    status: "BLOCKED".to_string(),
+                                    blocked: true,
+                                    url: blocked_url.as_str().to_string(),
+                                });
+                                console_logs.push(ConsoleEntry {
+                                    level: ConsoleLevel::Warn,
+                                    message: format!("Shield blocked script {blocked_url}: {reason}"),
+                                });
+                                blocked_subresources.push((blocked_url, reason));
+                            }
+                            Err(err) => {
+                                network_log.push(NetworkEntry {
+                                    kind: "JS",
+                                    status: "NET_ERR".to_string(),
+                                    blocked: false,
+                                    url: script_url.as_str().to_string(),
+                                });
+                                console_logs.push(ConsoleEntry {
+                                    level: ConsoleLevel::Warn,
+                                    message: err,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             console_logs.push(ConsoleEntry {
                 level: ConsoleLevel::Info,
                 message: format!(
-                    "Loaded {} ({} DOM nodes, {} images)",
+                    "Loaded {} ({} DOM nodes, {} images, {} scripts)",
                     resp.final_url,
                     doc.nodes.len(),
-                    images.len()
+                    images.len(),
+                    scripts.len()
                 ),
             });
 
@@ -1259,6 +1459,8 @@ pub fn load_page_with_options(
                 title,
                 doc,
                 styles,
+                external_css: css_blocks,
+                scripts,
                 status: resp.status,
                 images,
                 set_cookies,

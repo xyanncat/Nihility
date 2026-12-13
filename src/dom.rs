@@ -10,6 +10,13 @@ use url::Url;
 
 pub type NodeId = usize;
 pub const MAX_DOM_DEPTH: usize = 256;
+pub const MAX_DOM_NODES: usize = 16_384;
+
+#[derive(Debug, Clone)]
+pub enum ScriptSource {
+    Inline(String),
+    External(Url),
+}
 
 #[derive(Debug, Clone)]
 pub struct ElementData {
@@ -213,6 +220,286 @@ impl Document {
             truncated.push_str("...");
         }
         truncated
+    }
+
+    /// Discover `<script>` elements in document order (external URLs + inline sources, capped at 32).
+    pub fn discover_scripts(&self, base_url: &Url) -> Vec<ScriptSource> {
+        let mut out = Vec::new();
+        self.walk_scripts(self.root(), base_url, 0, &mut out);
+        out
+    }
+
+    fn walk_scripts(
+        &self,
+        node_id: NodeId,
+        base_url: &Url,
+        depth: usize,
+        out: &mut Vec<ScriptSource>,
+    ) {
+        if depth > MAX_DOM_DEPTH || out.len() >= 32 {
+            return;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if let NodeData::Element(el) = &node.data {
+            if el.tag == "template" {
+                return;
+            }
+            if el.tag == "script" {
+                let is_js = el
+                    .attr("type")
+                    .map(|t| {
+                        let l = t.trim().to_ascii_lowercase();
+                        l.is_empty()
+                            || l == "text/javascript"
+                            || l == "application/javascript"
+                            || l == "module"
+                    })
+                    .unwrap_or(true);
+                if is_js {
+                    if let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(resolved) = base_url.join(src) {
+                            out.push(ScriptSource::External(resolved));
+                        }
+                    } else {
+                        let inline = self.collect_text(&node.children, 0);
+                        if !inline.trim().is_empty() {
+                            out.push(ScriptSource::Inline(inline));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for &child in &node.children {
+            self.walk_scripts(child, base_url, depth + 1, out);
+        }
+    }
+
+    pub fn find_first_tag(&self, tag: &str) -> Option<NodeId> {
+        let target = tag.to_ascii_lowercase();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let NodeData::Element(el) = &node.data {
+                if el.tag == target {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_by_id(&self, id: &str) -> Option<NodeId> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let NodeData::Element(el) = &node.data {
+                if el.id.as_deref() == Some(needle) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn query_selector(&self, selector: &str) -> Option<NodeId> {
+        let s = selector.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(id) = s.strip_prefix('#') {
+            return self.find_by_id(id);
+        }
+        if let Some(cls) = s.strip_prefix('.') {
+            return self.nodes.iter().position(|n| match &n.data {
+                NodeData::Element(el) => el.classes.iter().any(|c| c == cls),
+                _ => false,
+            });
+        }
+        if let Some((tag_part, cls_part)) = s.split_once('.') {
+            let tag_low = tag_part.to_ascii_lowercase();
+            return self.nodes.iter().position(|n| match &n.data {
+                NodeData::Element(el) => {
+                    el.tag == tag_low && el.classes.iter().any(|c| c == cls_part)
+                }
+                _ => false,
+            });
+        }
+        self.find_first_tag(s)
+    }
+
+    pub fn create_element(&mut self, tag: &str) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_DOM_NODES {
+            return None;
+        }
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let qual_name = QualName::new(
+            None,
+            html5ever::ns!(html),
+            LocalName::from(lower.as_str()),
+        );
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            data: NodeData::Element(ElementData {
+                qual_name,
+                tag: lower,
+                attrs: Vec::new(),
+                id: None,
+                classes: Vec::new(),
+            }),
+        });
+        Some(id)
+    }
+
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || parent == child {
+            return false;
+        }
+        // Prevent creating ancestor cycles
+        let mut cur = Some(parent);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            if id == child || steps > MAX_DOM_DEPTH {
+                return false;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+            steps += 1;
+        }
+        if let Some(old_parent) = self.nodes[child].parent.take() {
+            self.nodes[old_parent].children.retain(|&c| c != child);
+        }
+        self.nodes[child].parent = Some(parent);
+        self.nodes[parent].children.push(child);
+        true
+    }
+
+    pub fn get_text_content(&self, node_id: NodeId) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
+        match &node.data {
+            NodeData::Text(t) => t.clone(),
+            _ => self.collect_text(&node.children, 0),
+        }
+    }
+
+    pub fn set_text_content(&mut self, node_id: NodeId, text: &str) {
+        if node_id >= self.nodes.len() {
+            return;
+        }
+        let old_children = std::mem::take(&mut self.nodes[node_id].children);
+        for c in old_children {
+            self.nodes[c].parent = None;
+        }
+        if !text.is_empty() && self.nodes.len() < MAX_DOM_NODES {
+            let tid = self.nodes.len();
+            self.nodes.push(Node {
+                parent: Some(node_id),
+                children: Vec::new(),
+                data: NodeData::Text(text.to_string()),
+            });
+            self.nodes[node_id].children.push(tid);
+        }
+    }
+
+    pub fn set_inner_html(&mut self, node_id: NodeId, html_fragment: &str) {
+        if node_id >= self.nodes.len() {
+            return;
+        }
+        let old_children = std::mem::take(&mut self.nodes[node_id].children);
+        for c in old_children {
+            self.nodes[c].parent = None;
+        }
+        let wrapped = format!("<!doctype html><html><body>{html_fragment}</body></html>");
+        let parsed = parse_html(&wrapped);
+        let Some(body_id) = parsed.find_first_tag("body") else {
+            return;
+        };
+        let body_children = parsed.nodes[body_id].children.clone();
+        for src_child in body_children {
+            if let Some(cloned_id) = self.clone_subtree_from(&parsed, src_child, 0) {
+                self.append_child(node_id, cloned_id);
+            }
+        }
+    }
+
+    fn clone_subtree_from(&mut self, src: &Document, src_id: NodeId, depth: usize) -> Option<NodeId> {
+        if depth > MAX_DOM_DEPTH || self.nodes.len() >= MAX_DOM_NODES {
+            return None;
+        }
+        let src_node = src.nodes.get(src_id)?;
+        let new_id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            data: src_node.data.clone(),
+        });
+        for &child in &src_node.children {
+            if let Some(cid) = self.clone_subtree_from(src, child, depth + 1) {
+                self.nodes[cid].parent = Some(new_id);
+                self.nodes[new_id].children.push(cid);
+            }
+        }
+        Some(new_id)
+    }
+
+    pub fn get_attribute(&self, node_id: NodeId, name: &str) -> Option<String> {
+        match &self.nodes.get(node_id)?.data {
+            NodeData::Element(el) => el.attr(name).map(str::to_string),
+            _ => None,
+        }
+    }
+
+    pub fn set_attribute(&mut self, node_id: NodeId, name: &str, value: &str) {
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        let NodeData::Element(el) = &mut node.data else {
+            return;
+        };
+        if let Some((_, existing_val)) = el
+            .attrs
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            *existing_val = value.to_string();
+        } else {
+            el.attrs.push((name.to_ascii_lowercase(), value.to_string()));
+        }
+        if name.eq_ignore_ascii_case("id") {
+            let trimmed = value.trim();
+            el.id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        } else if name.eq_ignore_ascii_case("class") {
+            el.classes = value.split_whitespace().map(str::to_string).collect();
+        }
+    }
+
+    pub fn set_inline_style_prop(&mut self, node_id: NodeId, prop_camel: &str, value: &str) {
+        let css_prop = camel_to_kebab(prop_camel);
+        let prev = self.get_attribute(node_id, "style").unwrap_or_default();
+        let mut next = prev.trim().to_string();
+        if !next.is_empty() && !next.ends_with(';') {
+            next.push(';');
+        }
+        next.push_str(&format!(" {css_prop}: {value};"));
+        self.set_attribute(node_id, "style", &next);
+    }
+
+    pub fn set_title(&mut self, new_title: &str) {
+        if let Some(tid) = self.find_first_tag("title") {
+            self.set_text_content(tid, new_title);
+        }
     }
 
     fn collect_text(&self, ids: &[NodeId], depth: usize) -> String {
@@ -537,6 +824,19 @@ impl TreeSink for DomSink {
             doc.nodes[*new_parent].children.push(child_id);
         }
     }
+}
+
+fn camel_to_kebab(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn push_escaped_xml(out: &mut String, input: &str) {

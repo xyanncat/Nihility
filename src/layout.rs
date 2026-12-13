@@ -26,6 +26,7 @@ impl Rect {
 
 #[derive(Debug, Clone)]
 pub struct BoxFragment {
+    pub node_id: NodeId,
     pub rect: Rect,
     pub background: Color,
     pub border_color: Color,
@@ -104,6 +105,18 @@ impl LayoutOutput {
         for hit in self.control_hits.iter().rev() {
             if hit.rect.contains(doc_x, doc_y) {
                 return Some((hit.node_id, hit.kind));
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_node(&self, doc_x: f32, doc_y: f32) -> Option<NodeId> {
+        if let Some((nid, _)) = self.hit_test_control(doc_x, doc_y) {
+            return Some(nid);
+        }
+        for b in self.boxes.iter().rev() {
+            if b.rect.contains(doc_x, doc_y) {
+                return Some(b.node_id);
             }
         }
         None
@@ -985,6 +998,7 @@ fn emit_taffy_fragments(
                 matches!(&doc.nodes[*dom_id].data, NodeData::Element(el) if el.tag == "body");
             if style.display != Display::None {
                 out.boxes.push(BoxFragment {
+                    node_id: *dom_id,
                     rect: Rect {
                         x: abs_x,
                         y: abs_y,

@@ -169,6 +169,54 @@ pub fn fetch_document(url: &Url) -> Result<ResourceResponse, String> {
     }
 }
 
+/// Fetch a single bounded text subresource (CSS, JS, or JS `fetch()`) enforcing Shield + origin rules.
+pub fn fetch_text_subresource(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    jar_snapshot: &CookieJar,
+    kind_label: &str,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    let base_is_web = matches!(base_url.scheme(), "http" | "https");
+    if base_is_web && target_url.scheme() == "file" {
+        return Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(format!(
+                "web page cannot load local file:// {kind_label}"
+            )),
+        )));
+    }
+    let checker = ShieldState {
+        policy: policy.clone(),
+        ..Default::default()
+    };
+    if let Err(reason) = checker.check_url(target_url) {
+        return Ok(Err((target_url.clone(), reason)));
+    }
+    match target_url.scheme() {
+        "file" => {
+            let path = target_url
+                .to_file_path()
+                .map_err(|_| format!("Invalid file {kind_label} URL: {target_url}"))?;
+            let bytes = read_file_bounded(&path, MAX_DOCUMENT_BYTES)?;
+            Ok(Ok(ResourceResponse {
+                final_url: target_url.clone(),
+                status: 200,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+                set_cookies: Vec::new(),
+            }))
+        }
+        "http" | "https" => {
+            let same_site = base_url.origin() == target_url.origin();
+            fetch_http_checked(target_url, &checker, jar_snapshot, same_site, None)
+        }
+        other => Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsupportedScheme(other.to_string()),
+        ))),
+    }
+}
+
 /// Fetch external `<link rel="stylesheet">` CSS documents, blocking ad/tracker/insecure/file URLs.
 pub fn fetch_stylesheets_checked(
     base_url: &Url,
@@ -178,46 +226,16 @@ pub fn fetch_stylesheets_checked(
     if !matches!(base_url.scheme(), "http" | "https" | "file") {
         return (Vec::new(), Vec::new());
     }
-    let base_is_web = matches!(base_url.scheme(), "http" | "https");
-    let checker = ShieldState {
-        policy: policy.clone(),
-        ..Default::default()
-    };
+    let empty_jar = CookieJar::new();
     let mut sheets = Vec::new();
     let mut blocked = Vec::new();
 
     for css_url in urls.iter().take(8) {
-        if base_is_web && css_url.scheme() == "file" {
-            blocked.push((
-                css_url.clone(),
-                BlockReason::UnsafeOriginTransition(
-                    "web page cannot load local file:// stylesheet".to_string(),
-                ),
-            ));
-            continue;
-        }
-        if let Err(reason) = checker.check_url(css_url) {
-            blocked.push((css_url.clone(), reason));
-            continue;
-        }
-        match css_url.scheme() {
-            "file" => {
-                if let Ok(path) = css_url.to_file_path() {
-                    if let Ok(bytes) = read_file_bounded(&path, MAX_DOCUMENT_BYTES) {
-                        sheets.push(String::from_utf8_lossy(&bytes).into_owned());
-                    }
-                }
+        if let Ok(outcome) = fetch_text_subresource(base_url, css_url, policy, &empty_jar, "stylesheet") {
+            match outcome {
+                Ok(resp) => sheets.push(resp.body),
+                Err((blocked_url, reason)) => blocked.push((blocked_url, reason)),
             }
-            "http" | "https" => {
-                let empty_jar = CookieJar::new();
-                if let Ok(outcome) = fetch_http_checked(css_url, &checker, &empty_jar, true, None) {
-                    match outcome {
-                        Ok(resp) => sheets.push(resp.body),
-                        Err((blocked_url, reason)) => blocked.push((blocked_url, reason)),
-                    }
-                }
-            }
-            _ => {}
         }
     }
     (sheets, blocked)
@@ -512,9 +530,9 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.3 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.4 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">Lightweight pure-Rust browser with CSS Flexbox &amp; Grid, interactive HTML forms, RAM-only cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
+    <p class="lead">Lightweight pure-Rust browser with sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
     <div class="card">
       <h2>Privacy &amp; Import Controls</h2>
