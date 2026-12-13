@@ -127,6 +127,7 @@ struct LayoutCtx<'a> {
 }
 
 /// Build the Nihility box tree and compute fragment coordinates for `viewport_width`.
+#[allow(dead_code)]
 pub fn layout_document(
     doc: &Document,
     styles: &StyleTree,

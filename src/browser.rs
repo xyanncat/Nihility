@@ -854,6 +854,7 @@ impl BrowserState {
         self.navigate_with_target(url, false, idx, proxy, fonts, viewport_w);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_fetch_complete(
         &mut self,
         tab_id: u64,

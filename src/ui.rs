@@ -279,6 +279,7 @@ impl UiState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_browser_frame(
     pixels: &mut [u32],
     width: usize,

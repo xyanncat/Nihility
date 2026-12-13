@@ -22,6 +22,7 @@ impl ImageCache {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn get(&self, key: &str) -> Option<Arc<RgbaSprite>> {
         self.entries.get(key).cloned()
     }
@@ -56,6 +57,7 @@ impl ImageCache {
         self.total_bytes = 0;
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -122,12 +124,14 @@ pub fn decode_svg_bytes(bytes: &[u8]) -> Result<RgbaSprite, String> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("SVG payload exceeds 8 MiB cap".to_string());
     }
-    let mut opt = usvg::Options::default();
-    // Explicitly disable local resource directory and external <image> href fetches for privacy/SSRF safety.
-    opt.resources_dir = None;
-    opt.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: Box::new(|_mime, _data, _opts| None),
-        resolve_string: Box::new(|_href, _opts| None),
+    let opt = usvg::Options {
+        resources_dir: None,
+        // Explicitly disable local resource directory and external <image> href fetches for privacy/SSRF safety.
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_mime, _data, _opts| None),
+            resolve_string: Box::new(|_href, _opts| None),
+        },
+        ..Default::default()
     };
 
     let tree = usvg::Tree::from_data(bytes, &opt).map_err(|e| format!("SVG parse failed: {e}"))?;
