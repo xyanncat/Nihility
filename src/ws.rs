@@ -31,7 +31,6 @@ pub enum WsEvent {
 
 pub struct WsHandle {
     pub id: i32,
-    pub url: Url,
     pub cmd_tx: mpsc::Sender<WsCommand>,
     pub event_rx: mpsc::Receiver<WsEvent>,
 }
@@ -161,9 +160,11 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
         req.headers_mut()
             .insert("user-agent", HeaderValue::from_static("Nihility/0.10 (Private; Rust)"));
 
-        let mut cfg = WebSocketConfig::default();
-        cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-        cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+        let cfg = WebSocketConfig {
+            max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_WS_MESSAGE_BYTES),
+            ..Default::default()
+        };
 
         let (mut socket, _) = match client_tls_with_config(req, stream, Some(cfg), None) {
             Ok(pair) => pair,
@@ -183,7 +184,7 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
                 match cmd_rx.try_recv() {
                     Ok(WsCommand::SendText(txt)) => {
                         if txt.len() <= MAX_WS_MESSAGE_BYTES
-                            && socket.send(Message::Text(txt.into())).is_err()
+                            && socket.send(Message::Text(txt)).is_err()
                         {
                             let _ = event_tx.send(WsEvent::Error("WebSocket send failed".to_string()));
                             let _ = event_tx.send(WsEvent::Close(1006, "Send error".to_string()));
@@ -245,7 +246,6 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
 
     WsHandle {
         id,
-        url: target_url,
         cmd_tx,
         event_rx,
     }

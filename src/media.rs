@@ -1246,6 +1246,14 @@ fn yuv_to_rgb_bt601(y: u8, u: u8, v: u8, full_range: bool) -> (u8, u8, u8) {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybackInit {
+    pub auto_start: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub seek_secs: Option<f32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaRenderSnapshot {
     pub kind: MediaKind,
@@ -1411,12 +1419,9 @@ impl TabMediaState {
         node_id: NodeId,
         kind: MediaKind,
         decoded: DecodedMedia,
-        auto_start: bool,
-        muted: bool,
-        volume: f32,
-        seek_secs: Option<f32>,
+        init: PlaybackInit,
     ) {
-        if auto_start {
+        if init.auto_start {
             self.ensure_audio_device();
         }
         let duration_secs = decoded.duration_secs;
@@ -1426,16 +1431,17 @@ impl TabMediaState {
                 sink.stop();
             }
         }
-        let initial_pos = seek_secs
+        let initial_pos = init
+            .seek_secs
             .filter(|s| s.is_finite() && *s >= 0.0)
             .map(|s| if duration_secs > 0.0 { s.min(duration_secs) } else { s })
             .unwrap_or(0.0);
         let mut entry = MediaPlayerEntry {
             kind,
             decoded: Some(decoded),
-            playing: auto_start,
-            muted,
-            volume: volume.clamp(0.0, 1.0),
+            playing: init.auto_start,
+            muted: init.muted,
+            volume: init.volume.clamp(0.0, 1.0),
             loop_playback: false,
             position_secs: initial_pos,
             duration_secs,
@@ -1443,7 +1449,7 @@ impl TabMediaState {
             status_label: label,
             sink: None,
         };
-        if auto_start {
+        if init.auto_start {
             Self::sync_audio_sink(&mut entry, self.audio_device.as_ref());
         }
         self.players.insert(node_id, entry);

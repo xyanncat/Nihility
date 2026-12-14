@@ -36,6 +36,7 @@ pub const MAX_STORAGE_ENTRIES: usize = 256;
 pub const MAX_INFLIGHT_JS_FETCH: usize = 4;
 
 type FetchThreadOutcome = Result<Result<ResourceResponse, (Url, BlockReason)>, String>;
+type FetchCompletedEntry = (u16, Vec<(String, String)>, String);
 
 struct InflightJsFetch {
     id: i32,
@@ -86,7 +87,7 @@ pub struct ScriptHostState {
     pub cookie_writes: Vec<(Option<Url>, String)>,
     next_timer_id: i32,
     inflight_fetches: Vec<InflightJsFetch>,
-    completed_fetches: HashMap<i32, Result<(u16, Vec<(String, String)>, String), String>>,
+    completed_fetches: HashMap<i32, Result<FetchCompletedEntry, String>>,
     next_fetch_id: i32,
     websockets: Vec<WsHandle>,
     next_ws_id: i32,

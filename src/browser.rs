@@ -16,8 +16,8 @@ use crate::layout::{
     layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
 };
 use crate::media::{
-    decode_media_bytes, discover_media_sources, DecodedMedia, MediaKind, TabMediaState,
-    MAX_MEDIA_BYTES,
+    decode_media_bytes, discover_media_sources, DecodedMedia, MediaKind, PlaybackInit,
+    TabMediaState, MAX_MEDIA_BYTES,
 };
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
@@ -1681,8 +1681,17 @@ impl BrowserState {
                         blocked: false,
                         url: url.as_str().to_string(),
                     });
-                    tab.media
-                        .set_decoded(node_id, kind, decoded, auto_play, muted, volume, seek_secs);
+                    tab.media.set_decoded(
+                        node_id,
+                        kind,
+                        decoded,
+                        PlaybackInit {
+                            auto_start: auto_play,
+                            muted,
+                            volume,
+                            seek_secs,
+                        },
+                    );
                 }
                 Ok(Err((blocked_url, reason))) => {
                     self.shield.record_block(&blocked_url, &reason);
