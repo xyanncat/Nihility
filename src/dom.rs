@@ -411,6 +411,120 @@ impl Document {
         }
     }
 
+    pub fn create_text_node(&mut self, text: &str) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_DOM_NODES {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            data: NodeData::Text(text.to_string()),
+        });
+        Some(id)
+    }
+
+    pub fn tag_name(&self, node_id: NodeId) -> Option<String> {
+        match &self.nodes.get(node_id)?.data {
+            NodeData::Element(el) => Some(el.tag.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
+    pub fn parent_element(&self, node_id: NodeId) -> Option<NodeId> {
+        let pid = self.nodes.get(node_id)?.parent?;
+        match &self.nodes.get(pid)?.data {
+            NodeData::Element(_) => Some(pid),
+            _ => None,
+        }
+    }
+
+    pub fn element_children(&self, node_id: NodeId) -> Vec<NodeId> {
+        let Some(node) = self.nodes.get(node_id) else {
+            return Vec::new();
+        };
+        node.children
+            .iter()
+            .copied()
+            .filter(|&cid| matches!(self.nodes.get(cid).map(|n| &n.data), Some(NodeData::Element(_))))
+            .collect()
+    }
+
+    pub fn sibling_element(&self, node_id: NodeId, forward: bool) -> Option<NodeId> {
+        let pid = self.nodes.get(node_id)?.parent?;
+        let siblings = &self.nodes.get(pid)?.children;
+        let pos = siblings.iter().position(|&c| c == node_id)?;
+        if forward {
+            siblings[pos + 1..]
+                .iter()
+                .copied()
+                .find(|&c| matches!(self.nodes.get(c).map(|n| &n.data), Some(NodeData::Element(_))))
+        } else {
+            siblings[..pos]
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| matches!(self.nodes.get(c).map(|n| &n.data), Some(NodeData::Element(_))))
+        }
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) -> bool {
+        let Some(rc) = ref_child else {
+            return self.append_child(parent, new_child);
+        };
+        if parent >= self.nodes.len()
+            || new_child >= self.nodes.len()
+            || rc >= self.nodes.len()
+            || parent == new_child
+            || self.nodes[rc].parent != Some(parent)
+        {
+            return false;
+        }
+        if new_child == rc {
+            return true;
+        }
+        let mut cur = Some(parent);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            if id == new_child || steps > MAX_DOM_DEPTH {
+                return false;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+            steps += 1;
+        }
+        if let Some(old_parent) = self.nodes[new_child].parent.take() {
+            self.nodes[old_parent].children.retain(|&c| c != new_child);
+        }
+        self.nodes[new_child].parent = Some(parent);
+        if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == rc) {
+            self.nodes[parent].children.insert(pos, new_child);
+        } else {
+            self.nodes[parent].children.push(new_child);
+        }
+        true
+    }
+
+    pub fn clone_node(&mut self, node_id: NodeId, deep: bool, depth: usize) -> Option<NodeId> {
+        if depth > MAX_DOM_DEPTH || self.nodes.len() >= MAX_DOM_NODES {
+            return None;
+        }
+        let node = self.nodes.get(node_id)?.clone();
+        let new_id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            data: node.data,
+        });
+        if deep {
+            for cid in node.children {
+                if let Some(cloned_child) = self.clone_node(cid, true, depth + 1) {
+                    self.append_child(new_id, cloned_child);
+                }
+            }
+        }
+        Some(new_id)
+    }
+
     pub fn create_element(&mut self, tag: &str) -> Option<NodeId> {
         if self.nodes.len() >= MAX_DOM_NODES {
             return None;
@@ -625,6 +739,21 @@ impl Document {
             };
         } else if name.eq_ignore_ascii_case("class") {
             el.classes = value.split_whitespace().map(str::to_string).collect();
+        }
+    }
+
+    pub fn remove_attribute(&mut self, node_id: NodeId, name: &str) {
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        let NodeData::Element(el) = &mut node.data else {
+            return;
+        };
+        el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        if name.eq_ignore_ascii_case("id") {
+            el.id = None;
+        } else if name.eq_ignore_ascii_case("class") {
+            el.classes.clear();
         }
     }
 

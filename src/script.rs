@@ -2,11 +2,16 @@ use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
 use crate::dom::{Document, NodeId};
 use crate::net::{
-    check_cors, fetch_text_subresource, fetch_text_subresource_with_body, ResourceResponse,
+    check_cors, fetch_text_subresource, fetch_text_subresource_with_options, sanitize_fetch_method,
+    ResourceResponse,
 };
 use crate::shield::{is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState};
 use crate::style::{
     compute_styles_for_viewport, Display, Length, PositionKind, StyleViewport,
+};
+use crate::ws::{
+    spawn_ws_worker, validate_ws_url, WsCommand, WsEvent, WsHandle, MAX_WEBSOCKETS_PER_TAB,
+    MAX_WS_MESSAGE_BYTES, MAX_WS_QUEUED_EVENTS,
 };
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{
@@ -50,12 +55,23 @@ struct WasmSlot {
     instance: Instance,
 }
 
+#[derive(Debug, Clone)]
+pub enum JsMediaCommand {
+    Load { node_id: NodeId, src: String },
+    Play { node_id: NodeId },
+    Pause { node_id: NodeId },
+    Seek { node_id: NodeId, time_secs: f32 },
+    SetMuted { node_id: NodeId, muted: bool },
+    SetVolume { node_id: NodeId, volume: f32 },
+}
+
 pub struct ScriptHostState {
     pub doc: Document,
     pub current_url: Url,
     pub policy: ShieldPolicy,
     pub cookie_jar: CookieJar,
     pub origin_storage: HashMap<String, String>,
+    pub session_storage: HashMap<String, String>,
     pub external_css: Vec<String>,
     pub viewport_w: f32,
     pub viewport_h: f32,
@@ -65,10 +81,16 @@ pub struct ScriptHostState {
     pub dom_dirty: bool,
     pub pending_history_urls: Vec<(bool, Url)>,
     pub pending_timers: Vec<PendingTimer>,
+    pub pending_media_cmds: Vec<JsMediaCommand>,
+    pub media_status: HashMap<NodeId, (f32, f32, bool, bool)>,
+    pub cookie_writes: Vec<(Option<Url>, String)>,
     next_timer_id: i32,
     inflight_fetches: Vec<InflightJsFetch>,
-    completed_fetches: HashMap<i32, Result<(u16, String), String>>,
+    completed_fetches: HashMap<i32, Result<(u16, Vec<(String, String)>, String), String>>,
     next_fetch_id: i32,
+    websockets: Vec<WsHandle>,
+    next_ws_id: i32,
+    started_at: Instant,
     wasm_instances: Vec<WasmSlot>,
 }
 
@@ -94,6 +116,7 @@ impl TabScriptRuntime {
             policy,
             cookie_jar,
             origin_storage,
+            session_storage: HashMap::new(),
             external_css: Vec::new(),
             viewport_w: 1120.0,
             viewport_h: 760.0,
@@ -103,10 +126,16 @@ impl TabScriptRuntime {
             dom_dirty: false,
             pending_history_urls: Vec::new(),
             pending_timers: Vec::new(),
+            pending_media_cmds: Vec::new(),
+            media_status: HashMap::new(),
+            cookie_writes: Vec::new(),
             next_timer_id: 1,
             inflight_fetches: Vec::new(),
             completed_fetches: HashMap::new(),
             next_fetch_id: 1,
+            websockets: Vec::new(),
+            next_ws_id: 1,
+            started_at: Instant::now(),
             wasm_instances: Vec::new(),
         }));
 
@@ -242,12 +271,67 @@ impl TabScriptRuntime {
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let h = self.host.borrow();
         let timer_min = h.pending_timers.iter().map(|t| t.fire_at).min();
-        if !h.inflight_fetches.is_empty() {
+        if !h.inflight_fetches.is_empty() || !h.websockets.is_empty() {
             let poll_at = Instant::now() + Duration::from_millis(20);
             Some(timer_min.map(|t| t.min(poll_at)).unwrap_or(poll_at))
         } else {
             timer_min
         }
+    }
+
+    pub fn poll_websockets(&mut self) -> bool {
+        let mut events: Vec<(i32, WsEvent)> = Vec::new();
+        let mut closed_ids: Vec<i32> = Vec::new();
+        {
+            let mut h = self.host.borrow_mut();
+            for ws in &mut h.websockets {
+                let mut count = 0usize;
+                while count < MAX_WS_QUEUED_EVENTS {
+                    match ws.event_rx.try_recv() {
+                        Ok(ev) => {
+                            let is_close = matches!(ev, WsEvent::Close(_, _));
+                            events.push((ws.id, ev));
+                            count += 1;
+                            if is_close {
+                                closed_ids.push(ws.id);
+                                break;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            events.push((ws.id, WsEvent::Close(1006, "Disconnected".to_string())));
+                            closed_ids.push(ws.id);
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+            if !closed_ids.is_empty() {
+                h.websockets.retain(|w| !closed_ids.contains(&w.id));
+            }
+        }
+        if events.is_empty() {
+            return false;
+        }
+        for (id, ev) in events {
+            let code = match ev {
+                WsEvent::Open => format!("__nih_ws_event({id}, 'open', '', 0);"),
+                WsEvent::Message(msg) => {
+                    let msg_json = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("__nih_ws_event({id}, 'message', {msg_json}, 0);")
+                }
+                WsEvent::Error(err) => {
+                    let err_json = serde_json::to_string(&err).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("__nih_ws_event({id}, 'error', {err_json}, 0);")
+                }
+                WsEvent::Close(code, reason) => {
+                    let r_json = serde_json::to_string(&reason).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("__nih_ws_event({id}, 'close', {r_json}, {code});")
+                }
+            };
+            self.eval_script(&code);
+        }
+        self.take_dirty()
     }
 
     pub fn poll_inflight_fetches(&mut self) -> bool {
@@ -299,7 +383,14 @@ impl TabScriptRuntime {
                             || resp.access_control_allow_origin.is_some());
                         if same_orig_no_bounce || (acao_ok && resp.final_url.origin() != page_origin)
                         {
-                            h.cookie_jar.apply_set_cookies(&resp.set_cookies);
+                            if same_orig_no_bounce {
+                                h.cookie_jar.apply_set_cookies(&resp.set_cookies);
+                                for (u, c) in &resp.set_cookies {
+                                    if h.cookie_writes.len() < 128 {
+                                        h.cookie_writes.push((Some(u.clone()), c.clone()));
+                                    }
+                                }
+                            }
                             if h.network_log.len() < 256 {
                                 h.network_log.push(NetworkEntry {
                                     kind: "JS ",
@@ -308,7 +399,8 @@ impl TabScriptRuntime {
                                     url: resp.final_url.as_str().to_string(),
                                 });
                             }
-                            h.completed_fetches.insert(id, Ok((resp.status, resp.body)));
+                            h.completed_fetches
+                                .insert(id, Ok((resp.status, resp.headers, resp.body)));
                             true
                         } else {
                             if h.network_log.len() < 256 {
@@ -365,6 +457,7 @@ impl TabScriptRuntime {
 
     pub fn tick_timers(&mut self, now: Instant) -> bool {
         let mut did_anything = self.poll_inflight_fetches();
+        did_anything |= self.poll_websockets();
         let mut due = Vec::new();
         {
             let mut h = self.host.borrow_mut();
@@ -429,10 +522,18 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_query", 1, native_query),
         ("__nih_query_all", 1, native_query_all),
         ("__nih_create_el", 1, native_create_el),
+        ("__nih_create_text", 1, native_create_text),
         ("__nih_body_id", 0, native_body_id),
+        ("__nih_head_id", 0, native_head_id),
         ("__nih_root_id", 0, native_root_id),
         ("__nih_append_child", 2, native_append_child),
+        ("__nih_insert_before", 3, native_insert_before),
         ("__nih_remove_child", 2, native_remove_child),
+        ("__nih_clone_node", 2, native_clone_node),
+        ("__nih_tag_name", 1, native_tag_name),
+        ("__nih_parent_el", 1, native_parent_el),
+        ("__nih_children_ids", 1, native_children_ids),
+        ("__nih_sibling_el", 2, native_sibling_el),
         ("__nih_class_list", 3, native_class_list),
         ("__nih_get_computed_style", 1, native_get_computed_style),
         ("__nih_get_text", 1, native_get_text),
@@ -440,20 +541,35 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_set_html", 2, native_set_html),
         ("__nih_get_attr", 2, native_get_attr),
         ("__nih_set_attr", 3, native_set_attr),
+        ("__nih_remove_attr", 2, native_remove_attr),
         ("__nih_set_checked", 2, native_set_checked),
         ("__nih_set_style", 3, native_set_style),
         ("__nih_get_title", 0, native_get_title),
         ("__nih_set_title", 1, native_set_title),
+        ("__nih_cookie_get", 0, native_cookie_get),
+        ("__nih_cookie_set", 1, native_cookie_set),
         ("__nih_history_state", 2, native_history_state),
         ("__nih_parse_url", 2, native_parse_url),
+        ("__nih_viewport", 0, native_viewport),
+        ("__nih_perf_now", 0, native_perf_now),
+        ("__nih_crypto_random", 1, native_crypto_random),
         ("__nih_set_timer", 2, native_set_timer),
         ("__nih_clear_timer", 1, native_clear_timer),
         ("__nih_storage_get", 1, native_storage_get),
         ("__nih_storage_set", 2, native_storage_set),
         ("__nih_storage_rm", 1, native_storage_rm),
         ("__nih_storage_clear", 0, native_storage_clear),
-        ("__nih_fetch_start", 2, native_fetch_start),
+        ("__nih_session_get", 1, native_session_get),
+        ("__nih_session_set", 2, native_session_set),
+        ("__nih_session_rm", 1, native_session_rm),
+        ("__nih_session_clear", 0, native_session_clear),
+        ("__nih_fetch_start", 4, native_fetch_start),
         ("__nih_take_fetch_result", 1, native_take_fetch_result),
+        ("__nih_ws_connect", 1, native_ws_connect),
+        ("__nih_ws_send", 2, native_ws_send),
+        ("__nih_ws_close", 3, native_ws_close),
+        ("__nih_media_cmd", 4, native_media_cmd),
+        ("__nih_media_info", 1, native_media_info),
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
     ];
@@ -523,6 +639,192 @@ fn native_query_all(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let ids = with_bridge(ctx, |h| Ok(h.doc.query_selector_all(&sel)))?;
     let vals: Vec<JsValue> = ids.into_iter().map(|id| JsValue::new(id as i32)).collect();
     Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn native_create_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let txt = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        Ok(match h.doc.create_text_node(&txt) {
+            Some(nid) => JsValue::new(nid as i32),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_head_id(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |h| {
+        Ok(match h.doc.find_first_tag("head") {
+            Some(nid) => JsValue::new(nid as i32),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_insert_before(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(pid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::new(false));
+    };
+    let Some(cid) = arg_node_id(args, 1, ctx)? else {
+        return Ok(JsValue::new(false));
+    };
+    let ref_id = arg_node_id(args, 2, ctx)?;
+    with_bridge(ctx, |h| {
+        let ok = h.doc.insert_before(pid, cid, ref_id);
+        if ok {
+            h.dom_dirty = true;
+        }
+        Ok(JsValue::new(ok))
+    })
+}
+
+fn native_clone_node(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    let deep = args.get_or_undefined(1).to_boolean();
+    with_bridge(ctx, |h| {
+        Ok(match h.doc.clone_node(nid, deep, 0) {
+            Some(new_id) => JsValue::new(new_id as i32),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_tag_name(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(js_string!("").into());
+    };
+    with_bridge(ctx, |h| {
+        Ok(js_string!(h.doc.tag_name(nid).unwrap_or_default()).into())
+    })
+}
+
+fn native_parent_el(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    with_bridge(ctx, |h| {
+        Ok(match h.doc.parent_element(nid) {
+            Some(pid) => JsValue::new(pid as i32),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_children_ids(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsArray::from_iter([], ctx).into());
+    };
+    let ids = with_bridge(ctx, |h| Ok(h.doc.element_children(nid)))?;
+    let vals: Vec<JsValue> = ids.into_iter().map(|id| JsValue::new(id as i32)).collect();
+    Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn native_sibling_el(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    let forward = args.get_or_undefined(1).to_boolean();
+    with_bridge(ctx, |h| {
+        Ok(match h.doc.sibling_element(nid, forward) {
+            Some(sid) => JsValue::new(sid as i32),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_remove_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let name = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        h.doc.remove_attribute(nid, &name);
+        h.dom_dirty = true;
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_cookie_get(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |h| {
+        let s = h.cookie_jar.document_cookie_string(&h.current_url);
+        Ok(js_string!(s).into())
+    })
+}
+
+fn native_cookie_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        h.cookie_jar.set_document_cookie(&h.current_url, &raw);
+        if h.cookie_writes.len() < 128 {
+            h.cookie_writes.push((None, raw));
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_viewport(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (w, h) = with_bridge(ctx, |h| Ok((h.viewport_w as f64, h.viewport_h as f64)))?;
+    Ok(JsArray::from_iter([JsValue::new(w), JsValue::new(h)], ctx).into())
+}
+
+fn native_perf_now(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let ms = with_bridge(ctx, |h| Ok(h.started_at.elapsed().as_secs_f64() * 1000.0))?;
+    Ok(JsValue::new(ms))
+}
+
+fn native_crypto_random(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let len = args.get_or_undefined(0).to_u32(ctx).unwrap_or(0) as usize;
+    if len > 65_536 {
+        return Err(JsNativeError::error()
+            .with_message("QuotaExceededError: crypto random length > 65536")
+            .into());
+    }
+    let mut buf = vec![0u8; len];
+    getrandom::fill(&mut buf).map_err(|e| {
+        JsNativeError::error().with_message(format!("OS RNG failure: {e}"))
+    })?;
+    let vals: Vec<JsValue> = buf.into_iter().map(|b| JsValue::new(b as i32)).collect();
+    Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn native_session_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let k = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        Ok(match h.session_storage.get(&k) {
+            Some(v) => js_string!(v.as_str()).into(),
+            None => JsValue::null(),
+        })
+    })
+}
+
+fn native_session_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let k = arg_str(args, 0, ctx)?;
+    let v = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        if k.len() + v.len() <= 4096
+            && (h.session_storage.contains_key(&k)
+                || h.session_storage.len() < MAX_STORAGE_ENTRIES)
+        {
+            h.session_storage.insert(k, v);
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_session_rm(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let k = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        h.session_storage.remove(&k);
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_session_clear(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |h| {
+        h.session_storage.clear();
+        Ok(JsValue::undefined())
+    })
 }
 
 fn native_create_el(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -922,9 +1224,40 @@ fn native_storage_clear(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> Js
 
 fn native_fetch_start(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let raw_url = arg_str(args, 0, ctx)?;
-    let post_body = {
+    let raw_method = {
         let v = args.get_or_undefined(1);
         if v.is_null_or_undefined() {
+            "GET".to_string()
+        } else {
+            v.to_string(ctx)?.to_std_string_escaped()
+        }
+    };
+    let method = match sanitize_fetch_method(&raw_method) {
+        Ok(m) => m,
+        Err(e) => return Ok(js_string!(e).into()),
+    };
+    let custom_headers: Vec<(String, String)> = {
+        let v = args.get_or_undefined(2);
+        if v.is_null_or_undefined() {
+            Vec::new()
+        } else {
+            let json_s = v.to_string(ctx)?.to_std_string_escaped();
+            match serde_json::from_str::<serde_json::Value>(&json_s) {
+                Ok(serde_json::Value::Array(items)) => items
+                    .into_iter()
+                    .take(64)
+                    .filter_map(|item| {
+                        let arr = item.as_array()?;
+                        Some((arr.first()?.as_str()?.to_string(), arr.get(1)?.as_str()?.to_string()))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+    };
+    let post_body = {
+        let v = args.get_or_undefined(3);
+        if v.is_null_or_undefined() || matches!(method.as_str(), "GET" | "HEAD") {
             None
         } else {
             Some(v.to_string(ctx)?.to_std_string_escaped())
@@ -1000,12 +1333,14 @@ fn native_fetch_start(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         CookieJar::new()
     };
     std::thread::spawn(move || {
-        let res = fetch_text_subresource_with_body(
+        let res = fetch_text_subresource_with_options(
             &base_url,
             &target_clone,
             &policy,
             &req_jar,
             "fetch",
+            &method,
+            &custom_headers,
             post_body.as_deref(),
         );
         let _ = tx.send(res);
@@ -1021,16 +1356,172 @@ fn native_take_fetch_result(
     let id = args.get_or_undefined(0).to_i32(ctx).unwrap_or(-1);
     let outcome = with_bridge(ctx, |h| Ok(h.completed_fetches.remove(&id)))?;
     match outcome {
-        Some(Ok((status, body))) => {
-            let pair = JsArray::from_iter(
-                [JsValue::new(status as i32), js_string!(body).into()],
+        Some(Ok((status, headers, body))) => {
+            let hdr_json = serde_json::to_string(&headers).unwrap_or_else(|_| "[]".to_string());
+            let triple = JsArray::from_iter(
+                [
+                    JsValue::new(status as i32),
+                    js_string!(body).into(),
+                    js_string!(hdr_json).into(),
+                ],
                 ctx,
             );
-            Ok(pair.into())
+            Ok(triple.into())
         }
         Some(Err(err)) => Ok(js_string!(err).into()),
         None => Ok(js_string!("Fetch result unavailable").into()),
     }
+}
+
+fn native_ws_connect(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw_url = arg_str(args, 0, ctx)?;
+    let (base_url, policy) = with_bridge(ctx, |h| Ok((h.current_url.clone(), h.policy.clone())))?;
+    let target = base_url.join(raw_url.trim()).map_err(|e| {
+        JsNativeError::syntax().with_message(format!("SyntaxError: Invalid WebSocket URL: {e}"))
+    })?;
+    if let Err(reason) = validate_ws_url(&base_url, &target, &policy) {
+        let msg = reason.to_string();
+        with_bridge(ctx, |h| {
+            if h.network_log.len() < 256 {
+                h.network_log.push(NetworkEntry {
+                    kind: "WS ",
+                    status: "BLOCKED".to_string(),
+                    blocked: true,
+                    url: target.as_str().to_string(),
+                });
+            }
+            if h.blocked_subresources.len() < 256 {
+                h.blocked_subresources.push((target.clone(), reason));
+            }
+            Ok(())
+        })?;
+        return Err(JsNativeError::error()
+            .with_message(format!("SecurityError: {msg}"))
+            .into());
+    }
+
+    with_bridge(ctx, |h| {
+        if h.websockets.len() >= MAX_WEBSOCKETS_PER_TAB {
+            return Err(JsNativeError::error()
+                .with_message("Too many active WebSocket connections in tab")
+                .into());
+        }
+        let id = h.next_ws_id;
+        h.next_ws_id = h.next_ws_id.wrapping_add(1).max(1);
+        let handle = spawn_ws_worker(id, base_url, target.clone());
+        if h.network_log.len() < 256 {
+            h.network_log.push(NetworkEntry {
+                kind: "WS ",
+                status: "CONNECT".to_string(),
+                blocked: false,
+                url: target.as_str().to_string(),
+            });
+        }
+        h.websockets.push(handle);
+        Ok(JsValue::new(id))
+    })
+}
+
+fn native_ws_send(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_i32(ctx).unwrap_or(-1);
+    let data = arg_str(args, 1, ctx)?;
+    if data.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(JsNativeError::range()
+            .with_message("WebSocket payload exceeds 1 MiB cap")
+            .into());
+    }
+    with_bridge(ctx, |h| {
+        if let Some(ws) = h.websockets.iter().find(|w| w.id == id) {
+            let _ = ws.cmd_tx.send(WsCommand::SendText(data));
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_ws_close(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_i32(ctx).unwrap_or(-1);
+    let code = args.get_or_undefined(1).to_i32(ctx).unwrap_or(1000).clamp(1000, 4999) as u16;
+    let reason = {
+        let v = args.get_or_undefined(2);
+        if v.is_null_or_undefined() {
+            String::new()
+        } else {
+            v.to_string(ctx)?.to_std_string_escaped()
+        }
+    };
+    with_bridge(ctx, |h| {
+        if let Some(ws) = h.websockets.iter().find(|w| w.id == id) {
+            let _ = ws.cmd_tx.send(WsCommand::Close(code, reason));
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_media_cmd(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let kind = arg_str(args, 1, ctx)?;
+    let num_arg = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0) as f32;
+    let str_arg = {
+        let v = args.get_or_undefined(3);
+        if v.is_null_or_undefined() {
+            String::new()
+        } else {
+            v.to_string(ctx)?.to_std_string_escaped()
+        }
+    };
+    with_bridge(ctx, |h| {
+        if h.pending_media_cmds.len() >= 128 {
+            return Ok(JsValue::undefined());
+        }
+        let cmd = match kind.as_str() {
+            "load" => {
+                h.doc.set_attribute(node_id, "src", &str_arg);
+                h.dom_dirty = true;
+                JsMediaCommand::Load { node_id, src: str_arg }
+            }
+            "play" => JsMediaCommand::Play { node_id },
+            "pause" => JsMediaCommand::Pause { node_id },
+            "seek" if num_arg.is_finite() => JsMediaCommand::Seek {
+                node_id,
+                time_secs: num_arg.max(0.0),
+            },
+            "muted" => JsMediaCommand::SetMuted {
+                node_id,
+                muted: num_arg != 0.0,
+            },
+            "volume" if num_arg.is_finite() => JsMediaCommand::SetVolume {
+                node_id,
+                volume: num_arg.clamp(0.0, 1.0),
+            },
+            _ => return Ok(JsValue::undefined()),
+        };
+        h.pending_media_cmds.push(cmd);
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_media_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    let (cur, dur, playing, muted) = with_bridge(ctx, |h| {
+        Ok(h.media_status
+            .get(&node_id)
+            .copied()
+            .unwrap_or((0.0, 0.0, false, false)))
+    })?;
+    Ok(JsArray::from_iter(
+        [
+            JsValue::new(cur as f64),
+            JsValue::new(dur as f64),
+            JsValue::new(!playing),
+            JsValue::new(muted),
+        ],
+        ctx,
+    )
+    .into())
 }
 
 struct ModuleBundleCtx<'a> {
@@ -1240,150 +1731,364 @@ fn native_wasm_call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
 
 fn build_bootstrap_js(current_url: &Url) -> String {
     let url_json = serde_json::to_string(current_url.as_str()).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r##"
-(function() {{
-  function fmtArgs(a) {{
-    return Array.prototype.map.call(a, function(x) {{
+    BOOTSTRAP_JS_TEMPLATE.replace("__NIHILITY_INIT_URL__", &url_json)
+}
+
+const BOOTSTRAP_JS_TEMPLATE: &str = r##"
+(function() {
+  function fmtArgs(a) {
+    return Array.prototype.map.call(a, function(x) {
       return (x && typeof x === 'object') ? JSON.stringify(x) : String(x);
-    }}).join(' ');
-  }}
-  globalThis.console = {{
-    log: function() {{ __nih_log(0, fmtArgs(arguments)); }},
-    warn: function() {{ __nih_log(1, fmtArgs(arguments)); }},
-    error: function() {{ __nih_log(2, fmtArgs(arguments)); }}
-  }};
-  var __listeners = {{}};
-  var __docListeners = {{}};
-  var __timerFns = {{}};
-  var __cache = {{}};
-  function wrapEl(id) {{
+    }).join(' ');
+  }
+  globalThis.console = {
+    log: function() { __nih_log(0, fmtArgs(arguments)); },
+    info: function() { __nih_log(0, fmtArgs(arguments)); },
+    debug: function() { __nih_log(0, fmtArgs(arguments)); },
+    warn: function() { __nih_log(1, fmtArgs(arguments)); },
+    error: function() { __nih_log(2, fmtArgs(arguments)); }
+  };
+
+  var __B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  globalThis.btoa = function(str) {
+    var s = String(str), out = '', i = 0;
+    while (i < s.length) {
+      var a = s.charCodeAt(i++) & 0xff;
+      var hasB = i < s.length, b = hasB ? (s.charCodeAt(i++) & 0xff) : 0;
+      var hasC = i < s.length, c = hasC ? (s.charCodeAt(i++) & 0xff) : 0;
+      var n = (a << 16) | (b << 8) | c;
+      out += __B64[(n >> 18) & 63] + __B64[(n >> 12) & 63] +
+             (hasB ? __B64[(n >> 6) & 63] : '=') + (hasC ? __B64[n & 63] : '=');
+    }
+    return out;
+  };
+  globalThis.atob = function(str) {
+    var s = String(str).replace(/[\s=]+$/g, ''), out = '', i = 0;
+    while (i < s.length) {
+      var c1 = __B64.indexOf(s[i++]), c2 = __B64.indexOf(s[i++]);
+      var c3 = i < s.length ? __B64.indexOf(s[i++]) : -1;
+      var c4 = i < s.length ? __B64.indexOf(s[i++]) : -1;
+      if (c1 < 0 || c2 < 0) break;
+      out += String.fromCharCode((c1 << 2) | (c2 >> 4));
+      if (c3 >= 0) out += String.fromCharCode(((c2 & 15) << 4) | (c3 >> 2));
+      if (c4 >= 0) out += String.fromCharCode(((c3 & 3) << 6) | c4);
+    }
+    return out;
+  };
+
+  globalThis.TextEncoder = function() {
+    this.encoding = 'utf-8';
+    this.encode = function(str) {
+      var s = String(str || ''), bytes = [];
+      for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code < 0x80) bytes.push(code);
+        else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+          var next = s.charCodeAt(++i);
+          var cp = 0x10000 + (((code - 0xd800) << 10) | (next - 0xdc00));
+          bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        } else {
+          bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        }
+      }
+      return new Uint8Array(bytes);
+    };
+  };
+  globalThis.TextDecoder = function() {
+    this.encoding = 'utf-8';
+    this.decode = function(buf) {
+      if (!buf) return '';
+      var arr = new Uint8Array(buf.buffer || buf);
+      var out = '';
+      for (var i = 0; i < arr.length;) {
+        var b0 = arr[i++];
+        if (b0 < 0x80) out += String.fromCharCode(b0);
+        else if ((b0 & 0xe0) === 0xc0 && i < arr.length) {
+          out += String.fromCharCode(((b0 & 0x1f) << 6) | (arr[i++] & 0x3f));
+        } else if ((b0 & 0xf0) === 0xe0 && i + 1 < arr.length) {
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((arr[i++] & 0x3f) << 6) | (arr[i++] & 0x3f));
+        } else if ((b0 & 0xf8) === 0xf0 && i + 2 < arr.length) {
+          var cp = ((b0 & 0x07) << 18) | ((arr[i++] & 0x3f) << 12) | ((arr[i++] & 0x3f) << 6) | (arr[i++] & 0x3f);
+          cp -= 0x10000;
+          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        } else {
+          out += '\ufffd';
+        }
+      }
+      return out;
+    };
+  };
+
+  globalThis.Event = function(type, init) {
+    this.type = String(type);
+    this.bubbles = Boolean(init && init.bubbles);
+    this.cancelable = Boolean(init && init.cancelable);
+    this.defaultPrevented = false;
+    this.cancelBubble = false;
+    this.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
+    this.stopPropagation = function() { this.cancelBubble = true; };
+  };
+  globalThis.CustomEvent = function(type, init) {
+    Event.call(this, type, init);
+    this.detail = init ? init.detail : null;
+  };
+
+  globalThis.Headers = function(init) {
+    var map = {};
+    this.append = function(k, v) {
+      var lk = String(k).toLowerCase();
+      map[lk] = map[lk] ? (map[lk] + ', ' + String(v)) : String(v);
+    };
+    this.set = function(k, v) { map[String(k).toLowerCase()] = String(v); };
+    this.get = function(k) { var v = map[String(k).toLowerCase()]; return v === undefined ? null : v; };
+    this.has = function(k) { return Object.prototype.hasOwnProperty.call(map, String(k).toLowerCase()); };
+    this.delete = function(k) { delete map[String(k).toLowerCase()]; };
+    this.entries = function() {
+      return Object.keys(map).map(function(k) { return [k, map[k]]; });
+    };
+    this.forEach = function(cb) {
+      Object.keys(map).forEach(function(k) { cb(map[k], k, this); }, this);
+    };
+    if (Array.isArray(init)) {
+      for (var i = 0; i < init.length; i++) if (init[i] && init[i].length >= 2) this.append(init[i][0], init[i][1]);
+    } else if (init && typeof init === 'object') {
+      Object.keys(init).forEach(function(k) { this.set(k, init[k]); }, this);
+    }
+  };
+
+  globalThis.FormData = function() {
+    var items = [];
+    this.append = function(k, v) { items.push([String(k), String(v)]); };
+    this.set = function(k, v) { this.delete(k); items.push([String(k), String(v)]); };
+    this.get = function(k) { for (var i = 0; i < items.length; i++) if (items[i][0] === k) return items[i][1]; return null; };
+    this.delete = function(k) { items = items.filter(function(p) { return p[0] !== k; }); };
+    this.entries = function() { return items.slice(); };
+    this.__encode = function() {
+      return items.map(function(p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
+    };
+  };
+
+  globalThis.AbortController = function() {
+    var ctrl = this;
+    this.signal = { aborted: false, reason: undefined, _cbs: [], addEventListener: function(ev, fn) { if (ev === 'abort' && typeof fn === 'function') this._cbs.push(fn); } };
+    this.abort = function(reason) {
+      if (ctrl.signal.aborted) return;
+      ctrl.signal.aborted = true;
+      ctrl.signal.reason = reason || new Error('AbortError');
+      for (var i = 0; i < ctrl.signal._cbs.length; i++) ctrl.signal._cbs[i]({ type: 'abort' });
+    };
+  };
+
+  var __listeners = {};
+  var __docListeners = {};
+  var __timerFns = {};
+  var __cache = {};
+  var __observers = [];
+  function __notifyMutations() {
+    for (var i = 0; i < __observers.length; i++) {
+      try { __observers[i]._cb([{ type: 'childList' }], __observers[i]); } catch (_e) {}
+    }
+  }
+  globalThis.MutationObserver = function(cb) {
+    this._cb = typeof cb === 'function' ? cb : function() {};
+    this.observe = function() { if (__observers.indexOf(this) < 0 && __observers.length < 32) __observers.push(this); };
+    this.disconnect = function() { __observers = __observers.filter(function(o) { return o !== this; }, this); };
+    this.takeRecords = function() { return []; };
+  };
+  globalThis.ResizeObserver = function() {
+    this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {};
+  };
+  globalThis.IntersectionObserver = function() {
+    this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {}; this.takeRecords = function() { return []; };
+  };
+
+  function wrapEl(id) {
     if (id === null || id === undefined) return null;
     if (__cache[id]) return __cache[id];
-    var el = {{ __nid: id }};
-    el.style = new Proxy({{}}, {{
-      set: function(_t, prop, val) {{ __nih_set_style(id, String(prop), String(val)); return true; }}
-    }});
-    Object.defineProperty(el, 'textContent', {{
-      get: function() {{ return __nih_get_text(id); }},
-      set: function(v) {{ __nih_set_text(id, String(v)); }}
-    }});
-    Object.defineProperty(el, 'innerText', {{
-      get: function() {{ return __nih_get_text(id); }},
-      set: function(v) {{ __nih_set_text(id, String(v)); }}
-    }});
-    Object.defineProperty(el, 'innerHTML', {{
-      set: function(v) {{ __nih_set_html(id, String(v)); }}
-    }});
-    el.getAttribute = function(k) {{ return __nih_get_attr(id, String(k)); }};
-    el.setAttribute = function(k, v) {{ __nih_set_attr(id, String(k), String(v)); }};
-    el.appendChild = function(ch) {{ if (ch && ch.__nid !== undefined) __nih_append_child(id, ch.__nid); return ch; }};
-    el.removeChild = function(ch) {{ if (ch && ch.__nid !== undefined) __nih_remove_child(id, ch.__nid); return ch; }};
-    el.remove = function() {{ __nih_remove_child(id, id); }};
-    el.classList = {{
-      add: function() {{ for (var i = 0; i < arguments.length; i++) __nih_class_list(id, 'add', String(arguments[i])); }},
-      remove: function() {{ for (var i = 0; i < arguments.length; i++) __nih_class_list(id, 'remove', String(arguments[i])); }},
-      toggle: function(c) {{ return __nih_class_list(id, 'toggle', String(c)); }},
-      contains: function(c) {{ return __nih_class_list(id, 'contains', String(c)); }}
-    }};
-    Object.defineProperty(el, 'value', {{
-      get: function() {{ var v = __nih_get_attr(id, 'value'); return v === null ? '' : v; }},
-      set: function(v) {{ __nih_set_attr(id, 'value', String(v)); }}
-    }});
-    Object.defineProperty(el, 'checked', {{
-      get: function() {{ return __nih_get_attr(id, 'checked') !== null; }},
-      set: function(v) {{ __nih_set_checked(id, Boolean(v)); }}
-    }});
-    el.dispatchEvent = function(evObj) {{
+    var el = { __nid: id };
+    el.style = new Proxy({}, {
+      set: function(_t, prop, val) { __nih_set_style(id, String(prop), String(val)); return true; }
+    });
+    Object.defineProperty(el, 'tagName', { get: function() { return __nih_tag_name(id); } });
+    Object.defineProperty(el, 'nodeName', { get: function() { return __nih_tag_name(id); } });
+    Object.defineProperty(el, 'id', {
+      get: function() { var v = __nih_get_attr(id, 'id'); return v === null ? '' : v; },
+      set: function(v) { __nih_set_attr(id, 'id', String(v)); }
+    });
+    Object.defineProperty(el, 'className', {
+      get: function() { var v = __nih_get_attr(id, 'class'); return v === null ? '' : v; },
+      set: function(v) { __nih_set_attr(id, 'class', String(v)); }
+    });
+    Object.defineProperty(el, 'parentElement', { get: function() { return wrapEl(__nih_parent_el(id)); } });
+    Object.defineProperty(el, 'parentNode', { get: function() { return wrapEl(__nih_parent_el(id)); } });
+    Object.defineProperty(el, 'children', { get: function() { return __nih_children_ids(id).map(wrapEl); } });
+    Object.defineProperty(el, 'firstElementChild', { get: function() { var c = __nih_children_ids(id); return c.length ? wrapEl(c[0]) : null; } });
+    Object.defineProperty(el, 'nextElementSibling', { get: function() { return wrapEl(__nih_sibling_el(id, true)); } });
+    Object.defineProperty(el, 'previousElementSibling', { get: function() { return wrapEl(__nih_sibling_el(id, false)); } });
+    el.dataset = new Proxy({}, {
+      get: function(_t, k) {
+        var attr = 'data-' + String(k).replace(/([A-Z])/g, function(m) { return '-' + m.toLowerCase(); });
+        var v = __nih_get_attr(id, attr);
+        return v === null ? undefined : v;
+      },
+      set: function(_t, k, v) {
+        var attr = 'data-' + String(k).replace(/([A-Z])/g, function(m) { return '-' + m.toLowerCase(); });
+        __nih_set_attr(id, attr, String(v));
+        return true;
+      }
+    });
+    Object.defineProperty(el, 'textContent', {
+      get: function() { return __nih_get_text(id); },
+      set: function(v) { __nih_set_text(id, String(v)); __notifyMutations(); }
+    });
+    Object.defineProperty(el, 'innerText', {
+      get: function() { return __nih_get_text(id); },
+      set: function(v) { __nih_set_text(id, String(v)); __notifyMutations(); }
+    });
+    Object.defineProperty(el, 'innerHTML', {
+      set: function(v) { __nih_set_html(id, String(v)); __notifyMutations(); }
+    });
+    el.getAttribute = function(k) { return __nih_get_attr(id, String(k)); };
+    el.setAttribute = function(k, v) { __nih_set_attr(id, String(k), String(v)); __notifyMutations(); };
+    el.removeAttribute = function(k) { __nih_remove_attr(id, String(k)); __notifyMutations(); };
+    el.hasAttribute = function(k) { return __nih_get_attr(id, String(k)) !== null; };
+    el.appendChild = function(ch) { if (ch && ch.__nid !== undefined) { __nih_append_child(id, ch.__nid); __notifyMutations(); } return ch; };
+    el.insertBefore = function(ch, r) { if (ch && ch.__nid !== undefined) { __nih_insert_before(id, ch.__nid, r && r.__nid !== undefined ? r.__nid : null); __notifyMutations(); } return ch; };
+    el.replaceChild = function(newC, oldC) { if (newC && oldC && newC.__nid !== undefined && oldC.__nid !== undefined) { __nih_insert_before(id, newC.__nid, oldC.__nid); __nih_remove_child(id, oldC.__nid); __notifyMutations(); } return oldC; };
+    el.removeChild = function(ch) { if (ch && ch.__nid !== undefined) { __nih_remove_child(id, ch.__nid); __notifyMutations(); } return ch; };
+    el.remove = function() { __nih_remove_child(id, id); __notifyMutations(); };
+    el.cloneNode = function(deep) { return wrapEl(__nih_clone_node(id, Boolean(deep))); };
+    el.matches = function(sel) { return __nih_query_all(String(sel)).indexOf(id) >= 0; };
+    el.closest = function(sel) {
+      var cur = el;
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+      return null;
+    };
+    el.classList = {
+      add: function() { for (var i = 0; i < arguments.length; i++) __nih_class_list(id, 'add', String(arguments[i])); },
+      remove: function() { for (var i = 0; i < arguments.length; i++) __nih_class_list(id, 'remove', String(arguments[i])); },
+      toggle: function(c) { return __nih_class_list(id, 'toggle', String(c)); },
+      contains: function(c) { return __nih_class_list(id, 'contains', String(c)); }
+    };
+    Object.defineProperty(el, 'value', {
+      get: function() { var v = __nih_get_attr(id, 'value'); return v === null ? '' : v; },
+      set: function(v) { __nih_set_attr(id, 'value', String(v)); }
+    });
+    Object.defineProperty(el, 'checked', {
+      get: function() { return __nih_get_attr(id, 'checked') !== null; },
+      set: function(v) { __nih_set_checked(id, Boolean(v)); }
+    });
+    Object.defineProperty(el, 'src', {
+      get: function() { var v = __nih_get_attr(id, 'src'); return v === null ? '' : v; },
+      set: function(v) {
+        var s = String(v);
+        var tag = __nih_tag_name(id);
+        if (tag === 'AUDIO' || tag === 'VIDEO') { __nih_media_cmd(id, 'load', 0, s); }
+        else { __nih_set_attr(id, 'src', s); }
+      }
+    });
+    el.play = function() { __nih_media_cmd(id, 'play', 0, null); return Promise.resolve(); };
+    el.pause = function() { __nih_media_cmd(id, 'pause', 0, null); };
+    Object.defineProperty(el, 'currentTime', {
+      get: function() { var info = __nih_media_info(id); return info ? info[0] : 0; },
+      set: function(t) { __nih_media_cmd(id, 'seek', Number(t) || 0, null); }
+    });
+    Object.defineProperty(el, 'duration', { get: function() { var info = __nih_media_info(id); return info ? info[1] : NaN; } });
+    Object.defineProperty(el, 'paused', { get: function() { var info = __nih_media_info(id); return info ? info[2] : true; } });
+    Object.defineProperty(el, 'muted', {
+      get: function() { var info = __nih_media_info(id); return info ? info[3] : false; },
+      set: function(m) { __nih_media_cmd(id, 'muted', m ? 1 : 0, null); }
+    });
+    Object.defineProperty(el, 'volume', { set: function(v) { var n = Number(v); __nih_media_cmd(id, 'volume', Number.isNaN(n) ? 1 : n, null); } });
+    el.canPlayType = function(mime) {
+      var m = String(mime || '').toLowerCase();
+      if (m.indexOf('av01') >= 0 || m.indexOf('opus') >= 0 || m.indexOf('webm') >= 0 || m.indexOf('mp4') >= 0 || m.indexOf('mpeg') >= 0 || m.indexOf('ogg') >= 0 || m.indexOf('wav') >= 0 || m.indexOf('flac') >= 0) return 'maybe';
+      return '';
+    };
+    el.focus = function() {};
+    el.blur = function() {};
+    el.scrollIntoView = function() {};
+    el.dispatchEvent = function(evObj) {
       var name = (evObj && evObj.type) ? String(evObj.type) : String(evObj || '');
       __nih_dispatch(id, name);
-      return true;
-    }};
-    el.addEventListener = function(ev, fn) {{
+      return !(evObj && evObj.defaultPrevented);
+    };
+    el.addEventListener = function(ev, fn) {
       if (typeof fn !== 'function') return;
-      if (!__listeners[id]) __listeners[id] = {{}};
+      if (!__listeners[id]) __listeners[id] = {};
       if (!__listeners[id][ev]) __listeners[id][ev] = [];
       __listeners[id][ev].push(fn);
-    }};
+    };
+    el.removeEventListener = function(ev, fn) {
+      if (__listeners[id] && __listeners[id][ev]) {
+        __listeners[id][ev] = __listeners[id][ev].filter(function(f) { return f !== fn; });
+      }
+    };
     __cache[id] = el;
     return el;
-  }}
-  globalThis.document = {{
-    getElementById: function(s) {{ return wrapEl(__nih_get_by_id(String(s))); }},
-    querySelector: function(s) {{ return wrapEl(__nih_query(String(s))); }},
-    querySelectorAll: function(s) {{ return __nih_query_all(String(s)).map(wrapEl); }},
-    createElement: function(t) {{ return wrapEl(__nih_create_el(String(t))); }},
-    get body() {{ return wrapEl(__nih_body_id()); }},
-    get documentElement() {{ return wrapEl(__nih_root_id()); }},
-    get title() {{ return __nih_get_title(); }},
-    set title(v) {{ __nih_set_title(String(v)); }},
-    addEventListener: function(ev, fn) {{
+  }
+
+  globalThis.Audio = function(src) {
+    var a = wrapEl(__nih_create_el('audio'));
+    if (a && src !== undefined && src !== null) a.src = String(src);
+    return a;
+  };
+
+  globalThis.document = {
+    getElementById: function(s) { return wrapEl(__nih_get_by_id(String(s))); },
+    querySelector: function(s) { return wrapEl(__nih_query(String(s))); },
+    querySelectorAll: function(s) { return __nih_query_all(String(s)).map(wrapEl); },
+    createElement: function(t) { return wrapEl(__nih_create_el(String(t))); },
+    createTextNode: function(t) { return wrapEl(__nih_create_text(String(t))); },
+    createDocumentFragment: function() { return wrapEl(__nih_create_el('div')); },
+    get body() { return wrapEl(__nih_body_id()); },
+    get head() { return wrapEl(__nih_head_id()); },
+    get documentElement() { return wrapEl(__nih_root_id()); },
+    get title() { return __nih_get_title(); },
+    set title(v) { __nih_set_title(String(v)); },
+    get cookie() { return __nih_cookie_get(); },
+    set cookie(v) { __nih_cookie_set(String(v)); },
+    addEventListener: function(ev, fn) {
       if (typeof fn !== 'function') return;
       if (!__docListeners[ev]) __docListeners[ev] = [];
       __docListeners[ev].push(fn);
-    }}
-  }};
+    },
+    removeEventListener: function(ev, fn) {
+      if (__docListeners[ev]) __docListeners[ev] = __docListeners[ev].filter(function(f) { return f !== fn; });
+    }
+  };
   globalThis.window = globalThis;
-  globalThis.location = {{ href: {url_json}, toString: function() {{ return this.href; }} }};
-  globalThis.history = {{
-    pushState: function(_s, _t, u) {{
-      if (u !== undefined && u !== null) globalThis.location.href = __nih_history_state(false, String(u));
-    }},
-    replaceState: function(_s, _t, u) {{
-      if (u !== undefined && u !== null) globalThis.location.href = __nih_history_state(true, String(u));
-    }}
-  }};
-  globalThis.getComputedStyle = function(el) {{
-    if (!el || el.__nid === undefined) return {{}};
-    var vals = __nih_get_computed_style(el.__nid);
-    if (!vals) return {{}};
-    return {{
-      display: vals[0],
-      position: vals[1],
-      color: vals[2],
-      backgroundColor: vals[3],
-      fontSize: vals[4],
-      width: vals[5],
-      height: vals[6],
-      getPropertyValue: function(p) {{
-        var lp = String(p).toLowerCase();
-        if (lp === 'display') return vals[0];
-        if (lp === 'position') return vals[1];
-        if (lp === 'color') return vals[2];
-        if (lp === 'background-color') return vals[3];
-        if (lp === 'font-size') return vals[4];
-        if (lp === 'width') return vals[5];
-        if (lp === 'height') return vals[6];
-        return '';
-      }}
-    }};
-  }};
-  function safeDecodeQ(s) {{
-    try {{ return decodeURIComponent(s.replace(/\+/g, ' ')); }} catch (_e) {{ return s; }}
-  }}
-  globalThis.URLSearchParams = function(init) {{
+  globalThis.addEventListener = globalThis.document.addEventListener;
+  globalThis.removeEventListener = globalThis.document.removeEventListener;
+  globalThis.scrollTo = function() {};
+
+  function safeDecodeQ(s) {
+    try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_e) { return s; }
+  }
+  globalThis.URLSearchParams = function(init) {
     var pairs = [];
     var s = String(init || '');
     if (s.charAt(0) === '?') s = s.slice(1);
-    if (s.length > 0) {{
+    if (s.length > 0) {
       var parts = s.split('&');
-      for (var i = 0; i < parts.length; i++) {{
+      for (var i = 0; i < parts.length; i++) {
         if (!parts[i]) continue;
         var eq = parts[i].indexOf('=');
         if (eq >= 0) pairs.push([safeDecodeQ(parts[i].slice(0, eq)), safeDecodeQ(parts[i].slice(eq + 1))]);
         else pairs.push([safeDecodeQ(parts[i]), '']);
-      }}
-    }}
-    this.get = function(k) {{ for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1]; return null; }};
-    this.has = function(k) {{ return this.get(k) !== null; }};
-    this.append = function(k, v) {{ pairs.push([String(k), String(v)]); }};
-    this.set = function(k, v) {{ this.delete(k); pairs.push([String(k), String(v)]); }};
-    this.delete = function(k) {{ pairs = pairs.filter(function(p) {{ return p[0] !== k; }}); }};
-    this.toString = function() {{
-      return pairs.map(function(p) {{ return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }}).join('&');
-    }};
-  }};
-  globalThis.URL = function(raw, base) {{
+      }
+    }
+    this.get = function(k) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1]; return null; };
+    this.has = function(k) { return this.get(k) !== null; };
+    this.append = function(k, v) { pairs.push([String(k), String(v)]); };
+    this.set = function(k, v) { this.delete(k); pairs.push([String(k), String(v)]); };
+    this.delete = function(k) { pairs = pairs.filter(function(p) { return p[0] !== k; }); };
+    this.toString = function() {
+      return pairs.map(function(p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
+    };
+  };
+  globalThis.URL = function(raw, base) {
     var parts = __nih_parse_url(String(raw), base === undefined ? null : String(base));
     this.href = parts[0];
     this.protocol = parts[1];
@@ -1395,95 +2100,292 @@ fn build_bootstrap_js(current_url: &Url) -> String {
     this.hash = parts[7];
     this.origin = parts[8];
     this.searchParams = new URLSearchParams(parts[6]);
-  }};
-  globalThis.localStorage = {{
-    getItem: function(k) {{ return __nih_storage_get(String(k)); }},
-    setItem: function(k, v) {{ __nih_storage_set(String(k), String(v)); }},
-    removeItem: function(k) {{ __nih_storage_rm(String(k)); }},
-    clear: function() {{ __nih_storage_clear(); }}
-  }};
-  globalThis.setTimeout = function(fn, ms) {{
+  };
+
+  var __locUrl = new URL(__NIHILITY_INIT_URL__);
+  globalThis.location = {
+    get href() { return __locUrl.href; },
+    set href(v) { __locUrl = new URL(__nih_history_state(false, String(v))); },
+    get origin() { return __locUrl.origin; },
+    get protocol() { return __locUrl.protocol; },
+    get host() { return __locUrl.host; },
+    get hostname() { return __locUrl.hostname; },
+    get port() { return __locUrl.port; },
+    get pathname() { return __locUrl.pathname; },
+    get search() { return __locUrl.search; },
+    get hash() { return __locUrl.hash; },
+    assign: function(u) { this.href = u; },
+    replace: function(u) { __locUrl = new URL(__nih_history_state(true, String(u))); },
+    reload: function() {},
+    toString: function() { return __locUrl.href; }
+  };
+  globalThis.history = {
+    state: null,
+    pushState: function(s, _t, u) {
+      this.state = s === undefined ? null : s;
+      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(false, String(u)));
+    },
+    replaceState: function(s, _t, u) {
+      this.state = s === undefined ? null : s;
+      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(true, String(u)));
+    },
+    back: function() {},
+    forward: function() {}
+  };
+
+  globalThis.navigator = {
+    userAgent: 'Nihility/0.10 (Private; Rust)',
+    appName: 'Nihility',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    platform: 'Desktop',
+    onLine: true,
+    cookieEnabled: true,
+    hardwareConcurrency: 4
+  };
+  globalThis.screen = {
+    get width() { return __nih_viewport()[0]; },
+    get height() { return __nih_viewport()[1]; },
+    get availWidth() { return __nih_viewport()[0]; },
+    get availHeight() { return __nih_viewport()[1]; },
+    colorDepth: 24,
+    pixelDepth: 24
+  };
+  globalThis.devicePixelRatio = 1;
+  globalThis.performance = {
+    now: function() { return __nih_perf_now(); }
+  };
+  globalThis.crypto = {
+    getRandomValues: function(typedArr) {
+      if (!typedArr || typedArr.byteLength === undefined) throw new TypeError('Expected TypedArray');
+      var bytes = __nih_crypto_random(typedArr.byteLength);
+      var view = new Uint8Array(typedArr.buffer, typedArr.byteOffset, typedArr.byteLength);
+      for (var i = 0; i < bytes.length; i++) view[i] = bytes[i];
+      return typedArr;
+    },
+    randomUUID: function() {
+      var b = __nih_crypto_random(16);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      var hex = '';
+      for (var i = 0; i < 16; i++) {
+        hex += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+        if (i === 3 || i === 5 || i === 7 || i === 9) hex += '-';
+      }
+      return hex;
+    }
+  };
+  globalThis.matchMedia = function(query) {
+    var q = String(query || '').toLowerCase();
+    var vw = __nih_viewport()[0];
+    var matches = false;
+    var mMax = q.match(/max-width\s*:\s*(\d+)px/);
+    var mMin = q.match(/min-width\s*:\s*(\d+)px/);
+    if (mMax) matches = vw <= Number(mMax[1]);
+    else if (mMin) matches = vw >= Number(mMin[1]);
+    else if (q.indexOf('prefers-color-scheme') >= 0 && q.indexOf('dark') >= 0) matches = true;
+    return { matches: matches, media: String(query), addEventListener: function() {}, removeEventListener: function() {}, addListener: function() {}, removeListener: function() {} };
+  };
+
+  globalThis.getComputedStyle = function(el) {
+    if (!el || el.__nid === undefined) return {};
+    var vals = __nih_get_computed_style(el.__nid);
+    if (!vals) return {};
+    return {
+      display: vals[0],
+      position: vals[1],
+      color: vals[2],
+      backgroundColor: vals[3],
+      fontSize: vals[4],
+      width: vals[5],
+      height: vals[6],
+      getPropertyValue: function(p) {
+        var lp = String(p).toLowerCase();
+        if (lp === 'display') return vals[0];
+        if (lp === 'position') return vals[1];
+        if (lp === 'color') return vals[2];
+        if (lp === 'background-color') return vals[3];
+        if (lp === 'font-size') return vals[4];
+        if (lp === 'width') return vals[5];
+        if (lp === 'height') return vals[6];
+        return '';
+      }
+    };
+  };
+
+  globalThis.localStorage = {
+    getItem: function(k) { return __nih_storage_get(String(k)); },
+    setItem: function(k, v) { __nih_storage_set(String(k), String(v)); },
+    removeItem: function(k) { __nih_storage_rm(String(k)); },
+    clear: function() { __nih_storage_clear(); }
+  };
+  globalThis.sessionStorage = {
+    getItem: function(k) { return __nih_session_get(String(k)); },
+    setItem: function(k, v) { __nih_session_set(String(k), String(v)); },
+    removeItem: function(k) { __nih_session_rm(String(k)); },
+    clear: function() { __nih_session_clear(); }
+  };
+
+  globalThis.setTimeout = function(fn, ms) {
     if (typeof fn !== 'function') return -1;
     var id = __nih_set_timer(Number(ms) || 16, false);
     if (id >= 0) __timerFns[id] = fn;
     return id;
-  }};
-  globalThis.clearTimeout = function(id) {{ delete __timerFns[id]; __nih_clear_timer(Number(id)); }};
-  globalThis.setInterval = function(fn, ms) {{
+  };
+  globalThis.clearTimeout = function(id) { delete __timerFns[id]; __nih_clear_timer(Number(id)); };
+  globalThis.setInterval = function(fn, ms) {
     if (typeof fn !== 'function') return -1;
     var id = __nih_set_timer(Number(ms) || 16, true);
     if (id >= 0) __timerFns[id] = fn;
     return id;
-  }};
+  };
   globalThis.clearInterval = globalThis.clearTimeout;
-  var __pendingFetches = {{}};
-  globalThis.__nih_notify_fetch = function(id, ok) {{
+  globalThis.requestAnimationFrame = function(fn) {
+    return setTimeout(function() { fn(__nih_perf_now()); }, 16);
+  };
+  globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+
+  var __pendingFetches = {};
+  globalThis.__nih_notify_fetch = function(id, ok) {
     var slot = __pendingFetches[id];
     if (!slot) return;
     delete __pendingFetches[id];
+    if (slot.signal && slot.signal.aborted) {
+      slot.reject(slot.signal.reason || new Error('AbortError'));
+      return;
+    }
     var res = __nih_take_fetch_result(id);
-    if (!ok || typeof res === 'string') {{
+    if (!ok || typeof res === 'string') {
       slot.reject(new Error(typeof res === 'string' ? res : 'Fetch failed'));
       return;
-    }}
-    var status = res[0], body = res[1];
-    slot.resolve({{
+    }
+    var status = res[0], body = res[1], hdrArr = [];
+    try { hdrArr = JSON.parse(res[2] || '[]'); } catch (_e) {}
+    slot.resolve({
       ok: status >= 200 && status < 300,
       status: status,
-      text: function() {{ return Promise.resolve(body); }},
-      json: function() {{ return Promise.resolve(JSON.parse(body)); }}
-    }});
-  }};
-  globalThis.fetch = function(url, opts) {{
+      headers: new Headers(hdrArr),
+      text: function() { return Promise.resolve(body); },
+      json: function() { return Promise.resolve().then(function() { return JSON.parse(body); }); }
+    });
+  };
+  globalThis.fetch = function(url, opts) {
+    if (opts && opts.signal && opts.signal.aborted) {
+      return Promise.reject(opts.signal.reason || new Error('AbortError'));
+    }
+    var method = (opts && opts.method) ? String(opts.method).toUpperCase() : 'GET';
+    var hdrPairs = [];
+    if (opts && opts.headers) {
+      if (typeof opts.headers.entries === 'function') hdrPairs = opts.headers.entries();
+      else if (Array.isArray(opts.headers)) hdrPairs = opts.headers.filter(function(p) { return Array.isArray(p) && p.length >= 2; }).map(function(p) { return [String(p[0]), String(p[1])]; });
+      else if (typeof opts.headers === 'object') Object.keys(opts.headers).forEach(function(k) { hdrPairs.push([k, String(opts.headers[k])]); });
+    }
     var bodyArg = null;
-    if (opts && opts.method && String(opts.method).toUpperCase() === 'POST' && opts.body !== undefined) {{
-      bodyArg = String(opts.body);
-    }}
-    var idOrErr = __nih_fetch_start(String(url), bodyArg);
-    if (typeof idOrErr === 'string') {{
+    if (opts && opts.body !== undefined && opts.body !== null) {
+      if (typeof opts.body.__encode === 'function') bodyArg = opts.body.__encode();
+      else bodyArg = String(opts.body);
+    }
+    var idOrErr = __nih_fetch_start(String(url), method, JSON.stringify(hdrPairs), bodyArg);
+    if (typeof idOrErr === 'string') {
       return Promise.reject(new Error(idOrErr));
-    }}
-    return new Promise(function(resolve, reject) {{
-      __pendingFetches[idOrErr] = {{ resolve: resolve, reject: reject }};
-    }});
-  }};
-  globalThis.WebAssembly = {{
-    instantiate: function(buf) {{
-      try {{
+    }
+    return new Promise(function(resolve, reject) {
+      __pendingFetches[idOrErr] = { resolve: resolve, reject: reject, signal: opts && opts.signal };
+    });
+  };
+
+  var __wsMap = {};
+  globalThis.__nih_ws_event = function(id, kind, data, code) {
+    var ws = __wsMap[id];
+    if (!ws) return;
+    if (kind === 'open') {
+      ws.readyState = 1;
+      ws._emit('open', { type: 'open' });
+    } else if (kind === 'message') {
+      ws._emit('message', { type: 'message', data: data });
+    } else if (kind === 'error') {
+      ws._emit('error', { type: 'error', message: data });
+    } else if (kind === 'close') {
+      ws.readyState = 3;
+      delete __wsMap[id];
+      ws._emit('close', { type: 'close', code: code, reason: data, wasClean: code === 1000 });
+    }
+  };
+  function WebSocketCtor(rawUrl) {
+    var self = this;
+    var u = new URL(String(rawUrl), __locUrl.href);
+    this.url = u.href;
+    this.readyState = 0;
+    this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+    var listeners = {};
+    this.addEventListener = function(ev, fn) {
+      if (typeof fn !== 'function') return;
+      if (!listeners[ev]) listeners[ev] = [];
+      listeners[ev].push(fn);
+    };
+    this.removeEventListener = function(ev, fn) {
+      if (listeners[ev]) listeners[ev] = listeners[ev].filter(function(f) { return f !== fn; });
+    };
+    this._emit = function(ev, obj) {
+      var propFn = self['on' + ev];
+      if (typeof propFn === 'function') propFn.call(self, obj);
+      var arr = listeners[ev];
+      if (arr) for (var i = 0; i < arr.length; i++) arr[i].call(self, obj);
+    };
+    var id = __nih_ws_connect(u.href);
+    this.__wsId = id;
+    __wsMap[id] = this;
+    this.send = function(data) {
+      if (self.readyState !== 1) throw new Error('WebSocket is not open');
+      __nih_ws_send(self.__wsId, String(data));
+    };
+    this.close = function(code, reason) {
+      if (self.readyState >= 2) return;
+      self.readyState = 2;
+      __nih_ws_close(self.__wsId, code === undefined ? 1000 : Number(code), reason === undefined ? '' : String(reason));
+    };
+  }
+  WebSocketCtor.CONNECTING = 0;
+  WebSocketCtor.OPEN = 1;
+  WebSocketCtor.CLOSING = 2;
+  WebSocketCtor.CLOSED = 3;
+  globalThis.WebSocket = WebSocketCtor;
+
+  globalThis.WebAssembly = {
+    instantiate: function(buf) {
+      try {
         var arr = (buf instanceof ArrayBuffer) ? Array.from(new Uint8Array(buf)) : Array.from(buf);
         var res = __nih_wasm_instantiate(arr);
         var instId = res[0], names = res[1];
-        var exports = {{}};
-        for (var i = 0; i < names.length; i++) {{
-          (function(fnName) {{
-            exports[fnName] = function() {{
+        var exports = {};
+        for (var i = 0; i < names.length; i++) {
+          (function(fnName) {
+            exports[fnName] = function() {
               return __nih_wasm_call(instId, fnName, Array.prototype.slice.call(arguments));
-            }};
-          }})(names[i]);
-        }}
-        return Promise.resolve({{ instance: {{ exports: exports }}, module: {{}} }});
-      }} catch (e) {{
+            };
+          })(names[i]);
+        }
+        return Promise.resolve({ instance: { exports: exports }, module: {} });
+      } catch (e) {
         return Promise.reject(e);
-      }}
-    }}
-  }};
-  globalThis.__nih_dispatch = function(nid, ev) {{
+      }
+    }
+  };
+  globalThis.__nih_dispatch = function(nid, ev) {
     var list = __listeners[nid] && __listeners[nid][ev];
-    if (list) for (var i = 0; i < list.length; i++) list[i]({{ type: ev, target: wrapEl(nid) }});
-  }};
-  globalThis.__nih_dispatch_doc = function(ev) {{
+    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev, target: wrapEl(nid), preventDefault: function() {}, stopPropagation: function() {} });
+  };
+  globalThis.__nih_dispatch_doc = function(ev) {
     var list = __docListeners[ev];
-    if (list) for (var i = 0; i < list.length; i++) list[i]({{ type: ev }});
-  }};
-  globalThis.__nih_fire_timer = function(id, oneShot) {{
+    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev });
+  };
+  globalThis.__nih_fire_timer = function(id, oneShot) {
     var fn = __timerFns[id];
     if (oneShot) delete __timerFns[id];
     if (fn) fn();
-  }};
-}})();
+  };
+})();
 "##
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -1629,5 +2531,32 @@ mod tests {
         assert_eq!(out, "42");
         rt.eval_module_script("export const answer = 99; console.log('mod=' + answer);");
         assert!(rt.host().borrow().console_logs.iter().any(|l| l.message == "mod=99"));
+    }
+
+    #[test]
+    fn supports_bom_crypto_headers_session_cookie_and_ws_gate() {
+        let mut rt = mk_runtime("<html><head></head><body><div id=\"root\"><p class=\"item\">A</p></div></body></html>");
+        rt.eval_script(
+            r#"
+            sessionStorage.setItem('k', 'v');
+            document.cookie = 'ui=compact; Path=/; HttpOnly';
+            var h = new Headers({ 'Content-Type': 'application/json' });
+            var id = crypto.randomUUID();
+            var raw = new Uint8Array(4);
+            crypto.getRandomValues(raw);
+            var enc = new TextDecoder().decode(new TextEncoder().encode('hi-µ'));
+            var b = btoa('rust');
+            var a = new Audio('https://cdn.example/song.opus');
+            a.play();
+            try { new WebSocket('ws://gateway.discord.gg/'); } catch (e) { console.warn('ws_blocked'); }
+            console.log('bom=' + (sessionStorage.getItem('k') === 'v') + ',' + h.get('content-type') + ',' + (id.length === 36) + ',' + (enc === 'hi-µ') + ',' + (atob(b) === 'rust') + ',' + document.cookie);
+            "#,
+        );
+        let host = rt.host().borrow();
+        assert!(host.console_logs.iter().any(|l| l.message == "ws_blocked"));
+        assert!(host.console_logs.iter().any(|l| {
+            l.message == "bom=true,application/json,true,true,true,ui=compact"
+        }));
+        assert!(host.pending_media_cmds.len() >= 2);
     }
 }

@@ -20,6 +20,7 @@ pub struct Cookie {
     pub path: String,
     pub host_only: bool,
     pub secure: bool,
+    pub http_only: bool,
     pub same_site: SameSite,
 }
 
@@ -44,6 +45,15 @@ impl CookieJar {
 
     /// Parse and store a `Set-Cookie` header scoped to `request_url`.
     pub fn store_set_cookie(&mut self, request_url: &Url, header_val: &str) {
+        self.store_cookie_inner(request_url, header_val, true);
+    }
+
+    /// Store a cookie from JS `document.cookie` (ignoring `HttpOnly` attribute for security).
+    pub fn set_document_cookie(&mut self, page_url: &Url, header_val: &str) {
+        self.store_cookie_inner(page_url, header_val, false);
+    }
+
+    fn store_cookie_inner(&mut self, request_url: &Url, header_val: &str, allow_http_only: bool) {
         let is_https = request_url.scheme() == "https";
         let is_loopback = is_loopback_host(request_url.host_str());
         if !is_https && !is_loopback {
@@ -74,6 +84,7 @@ impl CookieJar {
         let mut host_only = true;
         let mut path = default_cookie_path(request_url.path());
         let mut secure = is_https;
+        let mut http_only = false;
         let mut same_site = SameSite::Lax;
         let mut expired = false;
 
@@ -117,7 +128,7 @@ impl CookieJar {
             } else {
                 match trimmed.to_ascii_lowercase().as_str() {
                     "secure" => secure = true,
-                    "httponly" => {}
+                    "httponly" if allow_http_only => http_only = true,
                     _ => {}
                 }
             }
@@ -125,6 +136,15 @@ impl CookieJar {
 
         // SameSite=None requires Secure unless localhost testing
         if same_site == SameSite::None && !secure && !is_loopback {
+            return;
+        }
+
+        if !allow_http_only
+            && self
+                .cookies
+                .iter()
+                .any(|c| c.http_only && c.name == name && c.domain == domain && c.path == path)
+        {
             return;
         }
 
@@ -153,6 +173,7 @@ impl CookieJar {
             path,
             host_only,
             secure,
+            http_only,
             same_site,
         });
     }
@@ -211,6 +232,42 @@ impl CookieJar {
         } else {
             Some(pairs.join("; "))
         }
+    }
+
+    /// Build `document.cookie` string for scripts on `page_url` (excludes `HttpOnly` cookies).
+    pub fn document_cookie_string(&self, page_url: &Url) -> String {
+        let is_https = page_url.scheme() == "https";
+        let is_loopback = is_loopback_host(page_url.host_str());
+        if !is_https && !is_loopback {
+            return String::new();
+        }
+        let Some(host) = page_url
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
+            return String::new();
+        };
+        let req_path = if page_url.path().is_empty() {
+            "/"
+        } else {
+            page_url.path()
+        };
+
+        self.cookies
+            .iter()
+            .filter(|c| {
+                !c.http_only
+                    && (!c.secure || is_https || is_loopback)
+                    && (if c.host_only {
+                        host == c.domain
+                    } else {
+                        domain_matches(&host, &c.domain)
+                    })
+                    && path_matches(req_path, &c.path)
+            })
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
@@ -292,5 +349,20 @@ mod tests {
         // Session wipe clears all cookies
         jar.clear();
         assert_eq!(jar.len(), 0);
+    }
+
+    #[test]
+    fn document_cookie_hides_http_only_and_prevents_http_only_minting() {
+        let mut jar = CookieJar::new();
+        let url = Url::parse("https://github.com/login").unwrap();
+        jar.store_set_cookie(&url, "secret=1; HttpOnly; Secure");
+        jar.set_document_cookie(&url, "secret=hijacked; Path=/account");
+        jar.set_document_cookie(&url, "secret=deleted; Path=/account; Max-Age=0");
+        jar.set_document_cookie(&url, "theme=dark; Path=/; HttpOnly");
+        assert_eq!(jar.document_cookie_string(&url), "theme=dark");
+        let hdr = jar.cookie_header_for(&url, true, true).unwrap();
+        assert!(hdr.contains("secret=1"));
+        assert!(!hdr.contains("hijacked"));
+        assert!(hdr.contains("theme=dark"));
     }
 }

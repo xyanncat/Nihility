@@ -1262,6 +1262,7 @@ struct MediaPlayerEntry {
     decoded: Option<DecodedMedia>,
     playing: bool,
     muted: bool,
+    volume: f32,
     loop_playback: bool,
     position_secs: f32,
     duration_secs: f32,
@@ -1345,6 +1346,7 @@ impl TabMediaState {
                     decoded,
                     playing: false,
                     muted,
+                    volume: 1.0,
                     loop_playback,
                     position_secs: 0.0,
                     duration_secs,
@@ -1374,20 +1376,21 @@ impl TabMediaState {
     }
 
     pub fn toggle_play(&mut self, node_id: NodeId) {
-        let can_start = self
-            .players
-            .get(&node_id)
-            .is_some_and(|p| p.decoded.is_some() && !p.playing);
-        if can_start {
+        let should_play = self.players.get(&node_id).is_some_and(|p| !p.playing);
+        self.set_playing(node_id, should_play);
+    }
+
+    pub fn set_playing(&mut self, node_id: NodeId, play: bool) {
+        if play && self.players.get(&node_id).is_some_and(|p| p.decoded.is_some()) {
             self.ensure_audio_device();
         }
         let Some(p) = self.players.get_mut(&node_id) else {
             return;
         };
-        if p.decoded.is_none() {
+        if p.decoded.is_none() || p.playing == play {
             return;
         }
-        if p.playing {
+        if !play {
             p.playing = false;
             if let Some(sink) = &p.sink {
                 sink.pause();
@@ -1403,14 +1406,114 @@ impl TabMediaState {
         }
     }
 
-    pub fn toggle_mute(&mut self, node_id: NodeId) {
+    pub fn set_decoded(
+        &mut self,
+        node_id: NodeId,
+        kind: MediaKind,
+        decoded: DecodedMedia,
+        auto_start: bool,
+        muted: bool,
+        volume: f32,
+        seek_secs: Option<f32>,
+    ) {
+        if auto_start {
+            self.ensure_audio_device();
+        }
+        let duration_secs = decoded.duration_secs;
+        let label = decoded.label.clone();
+        if let Some(old) = self.players.remove(&node_id) {
+            if let Some(sink) = old.sink {
+                sink.stop();
+            }
+        }
+        let initial_pos = seek_secs
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| if duration_secs > 0.0 { s.min(duration_secs) } else { s })
+            .unwrap_or(0.0);
+        let mut entry = MediaPlayerEntry {
+            kind,
+            decoded: Some(decoded),
+            playing: auto_start,
+            muted,
+            volume: volume.clamp(0.0, 1.0),
+            loop_playback: false,
+            position_secs: initial_pos,
+            duration_secs,
+            last_tick: Instant::now(),
+            status_label: label,
+            sink: None,
+        };
+        if auto_start {
+            Self::sync_audio_sink(&mut entry, self.audio_device.as_ref());
+        }
+        self.players.insert(node_id, entry);
+    }
+
+    pub fn set_error(&mut self, node_id: NodeId, kind: MediaKind, err_msg: &str) {
+        if let Some(old) = self.players.remove(&node_id) {
+            if let Some(sink) = old.sink {
+                sink.stop();
+            }
+        }
+        self.players.insert(
+            node_id,
+            MediaPlayerEntry {
+                kind,
+                decoded: None,
+                playing: false,
+                muted: false,
+                volume: 1.0,
+                loop_playback: false,
+                position_secs: 0.0,
+                duration_secs: 0.0,
+                last_tick: Instant::now(),
+                status_label: format!("Blocked/Err: {err_msg}"),
+                sink: None,
+            },
+        );
+    }
+
+    pub fn set_muted(&mut self, node_id: NodeId, muted: bool) {
         let Some(p) = self.players.get_mut(&node_id) else {
             return;
         };
-        p.muted = !p.muted;
+        p.muted = muted;
         if let Some(sink) = &p.sink {
-            sink.set_volume(if p.muted { 0.0 } else { 1.0 });
+            sink.set_volume(if p.muted { 0.0 } else { p.volume });
         }
+    }
+
+    pub fn set_volume(&mut self, node_id: NodeId, volume: f32) {
+        let Some(p) = self.players.get_mut(&node_id) else {
+            return;
+        };
+        p.volume = volume.clamp(0.0, 1.0);
+        if let Some(sink) = &p.sink {
+            sink.set_volume(if p.muted { 0.0 } else { p.volume });
+        }
+    }
+
+    pub fn seek_secs(&mut self, node_id: NodeId, secs: f32) {
+        let dur = self
+            .players
+            .get(&node_id)
+            .map(|p| p.duration_secs)
+            .unwrap_or(0.0);
+        if dur > 0.0 && secs.is_finite() {
+            self.seek_ratio(node_id, (secs / dur).clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn status_map(&self) -> HashMap<NodeId, (f32, f32, bool, bool)> {
+        self.players
+            .iter()
+            .map(|(&nid, p)| (nid, (p.position_secs, p.duration_secs, p.playing, p.muted)))
+            .collect()
+    }
+
+    pub fn toggle_mute(&mut self, node_id: NodeId) {
+        let next = self.players.get(&node_id).is_some_and(|p| !p.muted);
+        self.set_muted(node_id, next);
     }
 
     pub fn seek_ratio(&mut self, node_id: NodeId, ratio: f32) {
@@ -1494,7 +1597,7 @@ impl TabMediaState {
 
     fn sync_audio_sink(p: &mut MediaPlayerEntry, device: Option<&AudioDevice>) {
         if let Some(sink) = &p.sink {
-            sink.set_volume(if p.muted { 0.0 } else { 1.0 });
+            sink.set_volume(if p.muted { 0.0 } else { p.volume });
             sink.play();
             return;
         }
@@ -1505,7 +1608,7 @@ impl TabMediaState {
         let Ok(sink) = Sink::try_new(&dev.handle) else {
             return;
         };
-        sink.set_volume(if p.muted { 0.0 } else { 1.0 });
+        sink.set_volume(if p.muted { 0.0 } else { p.volume });
         let frame_offset = (p.position_secs.max(0.0) * audio.sample_rate as f32) as usize;
         let sample_offset = frame_offset
             .saturating_mul(audio.channels as usize)

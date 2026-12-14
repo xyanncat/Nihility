@@ -6,6 +6,7 @@ use crate::shield::{
     is_loopback_host, is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState,
 };
 use std::io::Read;
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::time::Duration;
 use url::Url;
@@ -18,6 +19,7 @@ pub struct ResourceResponse {
     pub final_url: Url,
     pub status: u16,
     pub body: String,
+    pub headers: Vec<(String, String)>,
     pub set_cookies: Vec<(Url, String)>,
     pub download: Option<PendingDownload>,
     pub access_control_allow_origin: Option<String>,
@@ -30,10 +32,134 @@ pub struct BinaryResource {
     pub status: u16,
     pub content_type: Option<String>,
     pub content_disposition: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub bytes: Vec<u8>,
     pub set_cookies: Vec<(Url, String)>,
     pub access_control_allow_origin: Option<String>,
     pub had_cross_origin_redirect: bool,
+}
+
+pub fn sanitize_fetch_method(raw: &str) -> Result<String, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "" => Ok("GET".to_string()),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => Ok(upper),
+        other => Err(format!("Unsupported HTTP method: {other}")),
+    }
+}
+
+pub fn is_allowed_fetch_header(name: &str, value: &str) -> bool {
+    let n = name.trim();
+    let is_tchar = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                    | b'`' | b'|' | b'~'
+            )
+    };
+    if n.is_empty()
+        || n.len() > 128
+        || value.len() > 8192
+        || !n.bytes().all(is_tchar)
+        || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = n.to_ascii_lowercase();
+    if lower.starts_with("sec-")
+        || lower.starts_with("proxy-")
+        || lower.starts_with("access-control-request-")
+    {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "host"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "set-cookie2"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "user-agent"
+            | "via"
+    )
+}
+
+fn is_cors_safelisted_header(name_lower: &str, val: &str) -> bool {
+    match name_lower {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => {
+            let mime = val.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            matches!(
+                mime.as_str(),
+                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn needs_cors_preflight(method: &str, headers: &[(String, String)]) -> bool {
+    if !matches!(method, "GET" | "HEAD" | "POST") {
+        return true;
+    }
+    headers
+        .iter()
+        .any(|(k, v)| !is_cors_safelisted_header(&k.to_ascii_lowercase(), v))
+}
+
+fn sanitize_custom_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let trimmed_k = k.trim();
+            is_allowed_fetch_header(trimmed_k, v).then(|| (trimmed_k.to_string(), v.clone()))
+        })
+        .collect()
+}
+
+fn verify_http_dns_target(url: &Url, allow_private: bool) -> Result<(), BlockReason> {
+    if allow_private {
+        return Ok(());
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err(BlockReason::InvalidUrl);
+    };
+    let host = raw_host.trim_matches(['[', ']']);
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_private_or_loopback_host(Some(&addr.ip().to_string())) {
+                return Err(BlockReason::UnsafeOriginTransition(format!(
+                    "DNS resolved to private/loopback address {}",
+                    addr.ip()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn header_list_contains(list_val: Option<&str>, target_lower: &str) -> bool {
+    let Some(raw) = list_val else {
+        return false;
+    };
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .any(|tok| tok == "*" || tok == target_lower)
 }
 
 /// Verify CORS policy for script-initiated fetches: strict same-origin tuple match or single exact ACAO header.
@@ -176,6 +302,7 @@ pub fn fetch_document_with_options(
                 final_url: url.clone(),
                 status: 200,
                 body,
+                headers: Vec::new(),
                 set_cookies: Vec::new(),
                 download: None,
                 access_control_allow_origin: None,
@@ -221,6 +348,35 @@ pub fn fetch_text_subresource_with_body(
     kind_label: &str,
     post_body: Option<&str>,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    let method = if post_body.is_some() { "POST" } else { "GET" };
+    fetch_text_subresource_with_options(
+        base_url,
+        target_url,
+        policy,
+        jar_snapshot,
+        kind_label,
+        method,
+        &[],
+        post_body,
+    )
+}
+
+/// Fetch a bounded text subresource with custom HTTP method and sanitized headers.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_text_subresource_with_options(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    jar_snapshot: &CookieJar,
+    kind_label: &str,
+    method: &str,
+    custom_headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    let method = sanitize_fetch_method(method)?;
+    if body.is_some_and(|b| b.len() > MAX_DOCUMENT_BYTES) {
+        return Err("Request body exceeds 2 MiB safety limit".to_string());
+    }
     let base_is_web = matches!(base_url.scheme(), "http" | "https");
     if base_is_web && target_url.scheme() == "file" {
         return Ok(Err((
@@ -257,6 +413,7 @@ pub fn fetch_text_subresource_with_body(
                 final_url: target_url.clone(),
                 status: 200,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                headers: Vec::new(),
                 set_cookies: Vec::new(),
                 download: None,
                 access_control_allow_origin: None,
@@ -264,13 +421,86 @@ pub fn fetch_text_subresource_with_body(
             }))
         }
         "http" | "https" => {
+            let clean_headers = sanitize_custom_headers(custom_headers);
             let same_site = base_url.origin() == target_url.origin();
-            fetch_http_checked(
+            if !same_site && needs_cors_preflight(&method, &clean_headers) {
+                let mut preflight_hdrs = vec![
+                    ("Origin".to_string(), base_url.origin().ascii_serialization()),
+                    ("Access-Control-Request-Method".to_string(), method.clone()),
+                ];
+                let req_hdr_names: Vec<String> = clean_headers
+                    .iter()
+                    .filter(|(k, v)| !is_cors_safelisted_header(&k.to_ascii_lowercase(), v))
+                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .collect();
+                if !req_hdr_names.is_empty() {
+                    preflight_hdrs.push((
+                        "Access-Control-Request-Headers".to_string(),
+                        req_hdr_names.join(", "),
+                    ));
+                }
+                let empty_jar = CookieJar::new();
+                match fetch_http_bytes_with_range(
+                    target_url,
+                    &checker,
+                    "*/*",
+                    64 * 1024,
+                    &empty_jar,
+                    false,
+                    "OPTIONS",
+                    &preflight_hdrs,
+                    None,
+                    false,
+                    false,
+                    None,
+                )? {
+                    Ok(pre) => {
+                        let acam = pre
+                            .resource
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k == "access-control-allow-methods")
+                            .map(|(_, v)| v.as_str());
+                        let acah = pre
+                            .resource
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k == "access-control-allow-headers")
+                            .map(|(_, v)| v.as_str());
+                        let acao_ok = check_cors(
+                            &base_url.origin(),
+                            &pre.resource.final_url,
+                            pre.resource.access_control_allow_origin.as_deref(),
+                        );
+                        let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
+                            || header_list_contains(acam, &method.to_ascii_lowercase());
+                        let hdrs_ok = req_hdr_names
+                            .iter()
+                            .all(|h| header_list_contains(acah, h));
+                        if !(200..=299).contains(&pre.resource.status)
+                            || !acao_ok
+                            || !method_ok
+                            || !hdrs_ok
+                        {
+                            return Ok(Err((
+                                target_url.clone(),
+                                BlockReason::UnsafeOriginTransition(
+                                    "CORS preflight rejected cross-origin request".to_string(),
+                                ),
+                            )));
+                        }
+                    }
+                    Err(blocked) => return Ok(Err(blocked)),
+                }
+            }
+            fetch_http_checked_with_options(
                 target_url,
                 &checker,
                 jar_snapshot,
                 same_site,
-                post_body,
+                &method,
+                &clean_headers,
+                body,
                 false,
                 false,
             )
@@ -444,6 +674,7 @@ pub fn fetch_media_range_progressive(
             status: 200,
             content_type,
             content_disposition: None,
+            headers: Vec::new(),
             bytes,
             set_cookies: Vec::new(),
             access_control_allow_origin: None,
@@ -467,6 +698,7 @@ pub fn fetch_media_range_progressive(
                 status: 200,
                 content_type: None,
                 content_disposition: None,
+                headers: Vec::new(),
                 bytes,
                 set_cookies: Vec::new(),
                 access_control_allow_origin: None,
@@ -503,6 +735,8 @@ pub fn fetch_media_range_progressive(
                     read_cap,
                     &empty_jar,
                     true,
+                    "GET",
+                    &[],
                     None,
                     false,
                     false,
@@ -554,6 +788,7 @@ pub fn fetch_media_range_progressive(
                         status: 206,
                         content_type: chunk.resource.content_type.clone(),
                         content_disposition: chunk.resource.content_disposition.clone(),
+                        headers: chunk.resource.headers.clone(),
                         bytes: Vec::new(),
                         set_cookies: chunk.resource.set_cookies.clone(),
                         access_control_allow_origin: chunk
@@ -589,6 +824,7 @@ pub fn fetch_media_range_progressive(
                 status: 206,
                 content_type: None,
                 content_disposition: None,
+                headers: Vec::new(),
                 bytes: Vec::new(),
                 set_cookies: Vec::new(),
                 access_control_allow_origin: None,
@@ -618,6 +854,7 @@ pub fn fetch_binary_subresource(
             status: 200,
             content_type,
             content_disposition: None,
+            headers: Vec::new(),
             bytes,
             set_cookies: Vec::new(),
             access_control_allow_origin: None,
@@ -641,6 +878,7 @@ pub fn fetch_binary_subresource(
                 status: 200,
                 content_type: None,
                 content_disposition: None,
+                headers: Vec::new(),
                 bytes,
                 set_cookies: Vec::new(),
                 access_control_allow_origin: None,
@@ -678,18 +916,48 @@ fn fetch_http_checked(
     allow_download: bool,
     is_top_level: bool,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
-    match fetch_http_bytes_checked(
+    let method = if post_form_body.is_some() { "POST" } else { "GET" };
+    fetch_http_checked_with_options(
         initial_url,
         checker,
-        "text/html,text/css,application/xhtml+xml,*/*;q=0.8",
-        MAX_DOCUMENT_BYTES,
         jar_snapshot,
         is_same_site,
+        method,
+        &[],
         post_form_body,
         allow_download,
         is_top_level,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_http_checked_with_options(
+    initial_url: &Url,
+    checker: &ShieldState,
+    jar_snapshot: &CookieJar,
+    is_same_site: bool,
+    method: &str,
+    custom_headers: &[(String, String)],
+    post_body: Option<&str>,
+    allow_download: bool,
+    is_top_level: bool,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    match fetch_http_bytes_with_options(
+        initial_url,
+        checker,
+        "text/html,text/css,application/json,application/xhtml+xml,*/*;q=0.8",
+        MAX_DOCUMENT_BYTES,
+        jar_snapshot,
+        is_same_site,
+        method,
+        custom_headers,
+        post_body,
+        allow_download,
+        is_top_level,
+        None,
     )? {
-        Ok(bin) => {
+        Ok(chunk) => {
+            let bin = chunk.resource;
             if allow_download
                 && should_offer_download(
                     bin.content_type.as_deref(),
@@ -705,6 +973,7 @@ fn fetch_http_checked(
                     final_url: bin.final_url.clone(),
                     status: bin.status,
                     body: String::new(),
+                    headers: bin.headers,
                     set_cookies: bin.set_cookies,
                     download: Some(PendingDownload {
                         filename,
@@ -719,6 +988,7 @@ fn fetch_http_checked(
                 final_url: bin.final_url,
                 status: bin.status,
                 body: String::from_utf8_lossy(&bin.bytes).into_owned(),
+                headers: bin.headers,
                 set_cookies: bin.set_cookies,
                 download: None,
                 access_control_allow_origin: bin.access_control_allow_origin,
@@ -741,6 +1011,7 @@ fn fetch_http_bytes_checked(
     allow_download: bool,
     is_top_level: bool,
 ) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
+    let method = if initial_post_body.is_some() { "POST" } else { "GET" };
     match fetch_http_bytes_with_range(
         initial_url,
         checker,
@@ -748,6 +1019,8 @@ fn fetch_http_bytes_checked(
         max_bytes,
         jar_snapshot,
         initial_same_site,
+        method,
+        &[],
         initial_post_body,
         allow_download,
         is_top_level,
@@ -759,6 +1032,37 @@ fn fetch_http_bytes_checked(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fetch_http_bytes_with_options(
+    initial_url: &Url,
+    checker: &ShieldState,
+    accept_header: &str,
+    max_bytes: usize,
+    jar_snapshot: &CookieJar,
+    initial_same_site: bool,
+    method: &str,
+    custom_headers: &[(String, String)],
+    initial_post_body: Option<&str>,
+    allow_download: bool,
+    is_top_level: bool,
+    range_header: Option<&str>,
+) -> Result<Result<HttpFetchedChunk, (Url, BlockReason)>, String> {
+    fetch_http_bytes_with_range(
+        initial_url,
+        checker,
+        accept_header,
+        max_bytes,
+        jar_snapshot,
+        initial_same_site,
+        method,
+        custom_headers,
+        initial_post_body,
+        allow_download,
+        is_top_level,
+        range_header,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_http_bytes_with_range(
     initial_url: &Url,
     checker: &ShieldState,
@@ -766,6 +1070,8 @@ fn fetch_http_bytes_with_range(
     max_bytes: usize,
     jar_snapshot: &CookieJar,
     initial_same_site: bool,
+    initial_method: &str,
+    custom_headers: &[(String, String)],
     initial_post_body: Option<&str>,
     allow_download: bool,
     is_top_level: bool,
@@ -775,40 +1081,74 @@ fn fetch_http_bytes_with_range(
     let mut current_url = initial_url.clone();
     let mut local_jar = jar_snapshot.clone();
     let mut collected_cookies = Vec::new();
+    let mut method = sanitize_fetch_method(initial_method)?;
     let mut post_body = initial_post_body.map(str::to_string);
     let allow_loopback = is_loopback_host(initial_url.host_str());
     let origin_is_private = is_private_or_loopback_host(initial_url.host_str());
     let mut had_cross_origin_redirect = false;
+    let is_cors_preflight = method == "OPTIONS"
+        && custom_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-method"));
+    let mut active_headers: Vec<(String, String)> = if is_cors_preflight {
+        custom_headers.to_vec()
+    } else {
+        sanitize_custom_headers(custom_headers)
+    };
 
     for hop in 0..=MAX_REDIRECTS {
+        if let Err(reason) = verify_http_dns_target(&current_url, origin_is_private) {
+            return Ok(Err((current_url, reason)));
+        }
+        let has_custom_ct = active_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
         let same_site = initial_same_site && current_url.origin() == initial_url.origin();
-        let is_top_level_get = is_top_level && post_body.is_none();
+        let is_top_level_get = is_top_level && method == "GET";
         let cookie_hdr = local_jar.cookie_header_for(&current_url, same_site, is_top_level_get);
 
-        let mut resp = if let Some(body) = &post_body {
-            let mut req = agent
-                .post(current_url.as_str())
-                .header("User-Agent", "Nihility/0.9 (Private; Rust)")
-                .header("Accept", accept_header)
-                .header("Content-Type", "application/x-www-form-urlencoded");
-            if let Some(c) = &cookie_hdr {
-                req = req.header("Cookie", c);
-            }
-            req.send(body.as_str())
-                .map_err(|e| format!("Network error posting to {current_url}: {e}"))?
-        } else {
-            let mut req = agent
-                .get(current_url.as_str())
-                .header("User-Agent", "Nihility/0.9 (Private; Rust)")
+        let mut resp = match method.as_str() {
+            "POST" | "PUT" | "PATCH" => {
+                let mut req = match method.as_str() {
+                    "PUT" => agent.put(current_url.as_str()),
+                    "PATCH" => agent.patch(current_url.as_str()),
+                    _ => agent.post(current_url.as_str()),
+                }
+                .header("User-Agent", "Nihility/0.10 (Private; Rust)")
                 .header("Accept", accept_header);
-            if let Some(range) = range_header {
-                req = req.header("Range", range);
+                if !has_custom_ct {
+                    req = req.header("Content-Type", "application/x-www-form-urlencoded");
+                }
+                for (k, v) in &active_headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                if let Some(c) = &cookie_hdr {
+                    req = req.header("Cookie", c);
+                }
+                req.send(post_body.as_deref().unwrap_or(""))
+                    .map_err(|e| format!("Network error sending {method} to {current_url}: {e}"))?
             }
-            if let Some(c) = &cookie_hdr {
-                req = req.header("Cookie", c);
+            _ => {
+                let mut req = match method.as_str() {
+                    "HEAD" => agent.head(current_url.as_str()),
+                    "DELETE" => agent.delete(current_url.as_str()),
+                    "OPTIONS" => agent.options(current_url.as_str()),
+                    _ => agent.get(current_url.as_str()),
+                }
+                .header("User-Agent", "Nihility/0.10 (Private; Rust)")
+                .header("Accept", accept_header);
+                for (k, v) in &active_headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                if let Some(range) = range_header {
+                    req = req.header("Range", range);
+                }
+                if let Some(c) = &cookie_hdr {
+                    req = req.header("Cookie", c);
+                }
+                req.call()
+                    .map_err(|e| format!("Network error fetching {current_url}: {e}"))?
             }
-            req.call()
-                .map_err(|e| format!("Network error fetching {current_url}: {e}"))?
         };
 
         for val in resp.headers().get_all("set-cookie") {
@@ -835,6 +1175,10 @@ fn fetch_http_bytes_with_range(
                 .map_err(|e| format!("Invalid redirect URL: {e}"))?;
             if next_url.origin() != current_url.origin() || next_url.origin() != initial_url.origin() {
                 had_cross_origin_redirect = true;
+                active_headers.retain(|(k, v)| {
+                    !k.eq_ignore_ascii_case("authorization")
+                        && is_cors_safelisted_header(&k.to_ascii_lowercase(), v)
+                });
             }
             if let Err(reason) = checker.check_url_with_loopback(&next_url, allow_loopback) {
                 return Ok(Err((next_url, reason)));
@@ -857,6 +1201,7 @@ fn fetch_http_bytes_with_range(
                 )));
             }
             if matches!(status, 301..=303) {
+                method = "GET".to_string();
                 post_body = None;
             }
             current_url = next_url;
@@ -903,14 +1248,30 @@ fn fetch_http_bytes_with_range(
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = resp
-            .body_mut()
-            .with_config()
-            .limit(effective_limit as u64)
-            .read_to_vec()
-            .map_err(|e| {
-                format!("Failed to read response body (max {effective_limit} bytes): {e}")
-            })?;
+        let mut safe_headers = Vec::new();
+        for (k, v) in resp.headers() {
+            if safe_headers.len() >= 128 {
+                break;
+            }
+            let lower_k = k.as_str().to_ascii_lowercase();
+            if matches!(lower_k.as_str(), "set-cookie" | "set-cookie2") {
+                continue;
+            }
+            if let Ok(val_str) = v.to_str() {
+                safe_headers.push((lower_k, val_str.to_string()));
+            }
+        }
+        let bytes = if method == "HEAD" {
+            Vec::new()
+        } else {
+            resp.body_mut()
+                .with_config()
+                .limit(effective_limit as u64)
+                .read_to_vec()
+                .map_err(|e| {
+                    format!("Failed to read response body (max {effective_limit} bytes): {e}")
+                })?
+        };
 
         return Ok(Ok(HttpFetchedChunk {
             resource: BinaryResource {
@@ -918,6 +1279,7 @@ fn fetch_http_bytes_with_range(
                 status,
                 content_type,
                 content_disposition,
+                headers: safe_headers,
                 bytes,
                 set_cookies: collected_cookies,
                 access_control_allow_origin,
@@ -941,6 +1303,7 @@ fn fetch_about(url: &Url) -> ResourceResponse {
         final_url: url.clone(),
         status: 200,
         body,
+        headers: Vec::new(),
         set_cookies: Vec::new(),
         download: None,
         access_control_allow_origin: None,
@@ -1018,7 +1381,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.9 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.10 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
@@ -1160,5 +1523,16 @@ mod tests {
         assert!(parse_content_range_strict("bytes 0-5000/10000", 0, 4096).is_err());
         assert!(parse_content_range_strict("bytes 0-99/50", 0, 4096).is_err());
         assert!(parse_content_range_strict("bytes 0-99/999999999999", 0, 4096).is_err());
+    }
+
+    #[test]
+    fn fetch_header_and_method_sanitizer_blocks_smuggling() {
+        assert_eq!(sanitize_fetch_method(" patch ").unwrap(), "PATCH");
+        assert!(sanitize_fetch_method("TRACE").is_err());
+        assert!(is_allowed_fetch_header("Content-Type", "application/json"));
+        assert!(is_allowed_fetch_header("Authorization", "Bearer abc"));
+        assert!(!is_allowed_fetch_header("Cookie", "sid=1"));
+        assert!(!is_allowed_fetch_header("Sec-Fetch-Site", "same-origin"));
+        assert!(!is_allowed_fetch_header("X-Test", "ok\r\nEvil: 1"));
     }
 }

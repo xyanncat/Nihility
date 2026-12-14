@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.9.x` | Yes |
-| `< 0.9.0` | Upgrade to latest `0.9.x` |
+| `0.10.x` | Yes |
+| `< 0.10.0` | Upgrade to latest `0.10.x` |
 
 ## Reporting a Vulnerability
 
@@ -21,7 +21,7 @@ Report vulnerabilities privately through GitHub Security Advisories on [`xyannca
 Nihility enforces the following defaults to minimize attack surface and keep sessions private:
 
 - **Zero Disk Logs & Zero Telemetry**: Browsing history, blocked-domain counters, `localStorage`, RAM cookies, imported bookmarks, and imported logins stay strictly in RAM and clear on exit (or immediately via `nihility://clear-session`), with secret zeroization on drop.
-- **Sandboxed Script, Network & Media Caps**: JS (`boa_engine`) and WebAssembly (`wasmi`) run per-tab with loop iteration, stack depth, and fuel caps; async JS `fetch()` enforces pre-dial Shield/SSRF checks, strict single-header CORS matching, and empty cross-origin cookie jars; HTTP `Range` media streams strictly validate `Content-Range` offsets/lengths (`4 MiB` chunks, `<= 8` chunks, `32 MiB` RAM cap), pure-Rust ISO-BMFF `MP4` box parsing checks integer overflows & bounds, and decoded images/frames/audio enforce resolution and memory caps (`autoplay` off by default).
+- **Sandboxed Script, Network & Media Caps**: JS (`boa_engine`) and WebAssembly (`wasmi`) run per-tab with loop iteration, stack depth, and fuel caps; async JS `fetch()` validates HTTP methods/safe headers (blocking `Cookie`/`Host`/`Sec-*`/CRLF smuggling), enforces pre-dial Shield/SSRF checks, strict single-header CORS matching, and empty cross-origin cookie jars; shielded `WebSocket` (`ws.rs`) requires `wss://` outside loopback, validates resolved IPs against private/loopback ranges before connecting (DNS-rebinding defense), and caps tabs to 4 sockets / `1 MiB` frames; HTTP `Range` media streams strictly validate `Content-Range` offsets/lengths (`4 MiB` chunks, `<= 8` chunks, `32 MiB` RAM cap), pure-Rust ISO-BMFF `MP4` box parsing checks integer overflows & bounds, and decoded images/frames/audio enforce resolution and memory caps (`autoplay` off by default).
 - **HTTPS-Only & IPv6-Mapped SSRF Defense**: Plaintext `http://` requests are blocked by default (loopback `localhost`, `127.0.0.1`, `[::1]` excepted; IPv4-mapped IPv6 `::ffff:127.0.0.0/8` / RFC1918 unwrapped before loopback/private checks, public origins cannot redirect into private/loopback hosts or non-HTTP schemes, and `history.pushState`/`replaceState` enforces strict same-origin bounds).
 - **Pre-Dial & Post-Redirect Shield**: Document URLs, up to 5 manual redirect hops, CSS `<link>`, `<img>`, `<video>`/`<audio>`, `<iframe>`, and `fetch()` targets are checked against built-in ad/tracker and malware/cryptojacking domain lists (with trailing-dot normalization) before dialing.
 - **Origin Scheme Isolation & Sandboxed Iframes**: Viewport links on `http://` and `https://` pages (including `<iframe>` depth-1 sublayouts) cannot navigate to `nihility://`, `import-logins:`, `import-bookmarks:`, `about:`, or `file://`, and remote pages cannot load `file://` subresources.

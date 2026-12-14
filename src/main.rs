@@ -14,6 +14,7 @@ mod script;
 mod shield;
 mod style;
 mod ui;
+mod ws;
 
 use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
 use crate::cookies::CookieJar;

@@ -22,7 +22,7 @@ Nihility is built from the ground up in pure Rust to stay **minimal, transparent
 
 - **Zero Disk Logs & Zero Telemetry** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, imported bookmarks, and logins stay strictly in RAM and vanish on exit or `nihility://clear-session`.
 - **Built-In Privacy Shield** — Pre-dial and post-redirect blocking of ads, trackers, malware/cryptojacking, plaintext `http://`, and unsafe cross-origin leaks (`fetch()`, `<img>`, `<script>`, `<video>`/`<audio>`).
-- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`, `--*` vars, `@media`, clipped `<iframe>`), animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits & async `fetch()`), and progressive `Range` AV1/Opus/MP4 media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
+- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`, `--*` vars, `@media`, clipped `<iframe>`), animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits, multi-method `fetch()`, `WebSocket`, BOM/`crypto`/`Observables`), and progressive `Range` AV1/Opus/MP4/`Audio()` media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
 - **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
 - **Chrome & Brave Import** — One-click RAM import for Chromium `Bookmarks` JSON and RFC-4180 exported `Passwords.csv` vaults.
 
@@ -51,10 +51,10 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| [`src/net.rs`](src/net.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq`), progressive `Range` chunk streaming, strict single-header CORS, redirect SSRF/IPv6 checks |
+| [`src/net.rs`](src/net.rs) & [`src/ws.rs`](src/ws.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq`) with HTTP methods/header sanitizer, progressive `Range` streaming, CORS, and shielded `WebSocket` (`wss://`) |
 | [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement, origin isolation |
 | [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe discovery |
-| [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`), ES `<script type="module">`, `wasmi`, async `fetch()`, `URL`/`history`, DOM/style bindings |
+| [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`), ES `<script type="module">`, `wasmi`, async `fetch()`, `WebSocket`, `Audio()`, `crypto`/`URL`/`history`, `sessionStorage`/`document.cookie`, DOM/observers |
 | [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1, `opus-decoder` Opus, `matroska-demuxer`, ISO-BMFF `MP4` demuxer, `symphonia`, `rodio`, opt-in `--features h264` |
 | [`src/style.rs`](src/style.rs) | UA stylesheet, `--*`/`var()` custom properties, `@media` queries, selector specificity, Flexbox/Grid/position/table cascade |
 | [`src/layout.rs`](src/layout.rs) | `taffy` Flexbox/Grid, `relative`/`absolute`/`fixed` positioning, `z-index`, `<table>` layout, clipped sandboxed `<iframe>`, hitboxes |
@@ -143,13 +143,13 @@ Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipy
 ## Releases & Packaging
 
 - **GitHub Releases:** Prebuilt Linux (`nihility-linux-x86_64`) and Windows (`nihility-windows-x86_64.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.9.0`, `MIT` license).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.10.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`0.9.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`0.10.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 

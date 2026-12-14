@@ -198,11 +198,16 @@ pub fn is_private_or_loopback_host(host: Option<&str>) -> bool {
 }
 
 fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
         || v4.is_unspecified()
         || v4.is_broadcast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 224
 }
 
 fn matches_domain_list(host: &str, list: &[&str]) -> bool {
