@@ -2,10 +2,13 @@ use crate::dom::{Document, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::layout::{Rect, TextMeasurer};
 use crate::paint::{Canvas, FontEngine, TextStyle};
 use crate::shield::ShieldState;
-use crate::style::Color;
+use crate::style::{Color, Display, PositionKind, StyleTree};
 
 pub const DEVTOOLS_DEFAULT_HEIGHT: f32 = 250.0;
 const HEADER_HEIGHT: f32 = 30.0;
+const REPL_BAR_HEIGHT: f32 = 26.0;
+const NET_FILTER_BAR_HEIGHT: f32 = 26.0;
+pub const ELEM_BANNER_HEIGHT: f32 = 46.0;
 
 const PANEL_BG: Color = Color::rgb(13, 15, 22);
 const HEADER_BG: Color = Color::rgb(19, 22, 32);
@@ -47,11 +50,71 @@ pub struct NetworkEntry {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkFilter {
+    All,
+    Doc,
+    Js,
+    Css,
+    Img,
+    Media,
+    Blocked,
+}
+
+impl NetworkFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Doc,
+        Self::Js,
+        Self::Css,
+        Self::Img,
+        Self::Media,
+        Self::Blocked,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Doc => "DOC",
+            Self::Js => "JS",
+            Self::Css => "CSS",
+            Self::Img => "IMG",
+            Self::Media => "MEDIA",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+
+    pub fn matches(self, entry: &NetworkEntry) -> bool {
+        let kind_trim = entry.kind.trim();
+        match self {
+            Self::All => true,
+            Self::Doc => {
+                kind_trim == "DOC"
+                    || kind_trim == "POST"
+                    || kind_trim == "IFRAME"
+                    || kind_trim == "DL"
+            }
+            Self::Js => kind_trim == "JS",
+            Self::Css => kind_trim == "CSS",
+            Self::Img => kind_trim == "IMG",
+            Self::Media => kind_trim == "MEDIA",
+            Self::Blocked => entry.blocked,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DevToolsState {
     pub open: bool,
     pub active_tab: DevToolsTab,
     pub scroll_y: f32,
+    pub picker_active: bool,
+    pub picked_node: Option<NodeId>,
+    pub hovered_pick_rect: Option<Rect>,
+    pub network_filter: NetworkFilter,
+    pub repl_input: String,
+    pub repl_focused: bool,
+    pub last_repl_output: String,
 }
 
 impl Default for DevToolsState {
@@ -60,6 +123,13 @@ impl Default for DevToolsState {
             open: false,
             active_tab: DevToolsTab::Elements,
             scroll_y: 0.0,
+            picker_active: false,
+            picked_node: None,
+            hovered_pick_rect: None,
+            network_filter: NetworkFilter::All,
+            repl_input: String::new(),
+            repl_focused: false,
+            last_repl_output: String::new(),
         }
     }
 }
@@ -68,6 +138,11 @@ impl DevToolsState {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.scroll_y = 0.0;
+        if !self.open {
+            self.picker_active = false;
+            self.hovered_pick_rect = None;
+            self.repl_focused = false;
+        }
     }
 
     pub fn scroll_by(&mut self, dy: f32, max_content_h: f32, body_h: f32) {
@@ -79,47 +154,55 @@ impl DevToolsState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DevToolsAction {
     SwitchTab(DevToolsTab),
+    TogglePicker,
     Clear,
     Close,
-    Body,
+    BodyClick(f32, f32),
 }
 
 pub struct DevToolsLayout {
     pub panel: Rect,
+    pub pick_btn: Rect,
     pub tab_elements: Rect,
     pub tab_network: Rect,
     pub tab_console: Rect,
     pub clear_btn: Rect,
     pub close_btn: Rect,
     pub body: Rect,
+    pub net_filters: [(NetworkFilter, Rect); 7],
+    pub repl_box: Rect,
 }
 
 impl DevToolsLayout {
     pub fn compute(width: f32, height: f32, top_chrome_h: f32) -> Self {
+        let avail_h = (height - top_chrome_h).max(60.0);
         let panel_h = DEVTOOLS_DEFAULT_HEIGHT
             .min((height - top_chrome_h - 100.0).max(120.0))
-            .max(0.0);
+            .min(avail_h)
+            .max(40.0);
         let y0 = (height - panel_h).max(top_chrome_h);
+        let safe_w = width.max(240.0);
         let panel = Rect {
             x: 0.0,
             y: y0,
-            width: width.max(240.0),
+            width: safe_w,
             height: panel_h,
         };
-        let tab_elements = Rect { x: 8.0, y: y0 + 3.0, width: 84.0, height: 24.0 };
-        let tab_network = Rect { x: 96.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
-        let tab_console = Rect { x: 182.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
+        let pick_btn = Rect { x: 8.0, y: y0 + 3.0, width: 52.0, height: 24.0 };
+        let tab_elements = Rect { x: 64.0, y: y0 + 3.0, width: 80.0, height: 24.0 };
+        let tab_network = Rect { x: 148.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
+        let tab_console = Rect { x: 234.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
         let close_btn = Rect {
-            x: (width - 34.0).max(270.0),
+            x: (safe_w - 34.0).max(8.0),
             y: y0 + 3.0,
             width: 26.0,
             height: 24.0,
         };
         let clear_btn = Rect {
-            x: (close_btn.x - 60.0).max(266.0),
+            x: (close_btn.x - 60.0).max(8.0),
             y: y0 + 3.0,
             width: 54.0,
             height: 24.0,
@@ -130,19 +213,46 @@ impl DevToolsLayout {
             width: panel.width,
             height: (panel_h - HEADER_HEIGHT).max(1.0),
         };
+        let mut fx = 8.0;
+        let net_filters = NetworkFilter::ALL.map(|f| {
+            let w = match f {
+                NetworkFilter::Blocked => 66.0,
+                NetworkFilter::Media => 54.0,
+                _ => 42.0,
+            };
+            let rect = Rect {
+                x: fx,
+                y: body.y + 3.0,
+                width: w,
+                height: 20.0,
+            };
+            fx += w + 6.0;
+            (f, rect)
+        });
+        let repl_box = Rect {
+            x: 6.0,
+            y: body.y + (body.height - REPL_BAR_HEIGHT - 4.0).max(20.0),
+            width: (panel.width - 12.0).max(120.0),
+            height: REPL_BAR_HEIGHT,
+        };
         Self {
             panel,
+            pick_btn,
             tab_elements,
             tab_network,
             tab_console,
             clear_btn,
             close_btn,
             body,
+            net_filters,
+            repl_box,
         }
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> DevToolsAction {
-        if self.tab_elements.contains(px, py) {
+        if self.pick_btn.contains(px, py) {
+            DevToolsAction::TogglePicker
+        } else if self.tab_elements.contains(px, py) {
             DevToolsAction::SwitchTab(DevToolsTab::Elements)
         } else if self.tab_network.contains(px, py) {
             DevToolsAction::SwitchTab(DevToolsTab::Network)
@@ -153,22 +263,29 @@ impl DevToolsLayout {
         } else if self.close_btn.contains(px, py) {
             DevToolsAction::Close
         } else {
-            DevToolsAction::Body
+            DevToolsAction::BodyClick(px, py)
         }
     }
 }
 
-pub fn build_dom_inspector_lines(doc: &Document, max_lines: usize) -> Vec<(usize, String)> {
+pub fn build_dom_inspector_nodes(doc: &Document, max_lines: usize) -> Vec<(NodeId, usize, String)> {
     let mut out = Vec::new();
     collect_dom_lines(doc, doc.root(), 0, &mut out, max_lines);
     out
+}
+
+pub fn build_dom_inspector_lines(doc: &Document, max_lines: usize) -> Vec<(usize, String)> {
+    build_dom_inspector_nodes(doc, max_lines)
+        .into_iter()
+        .map(|(_, d, s)| (d, s))
+        .collect()
 }
 
 fn collect_dom_lines(
     doc: &Document,
     node_id: NodeId,
     depth: usize,
-    out: &mut Vec<(usize, String)>,
+    out: &mut Vec<(NodeId, usize, String)>,
     max_lines: usize,
 ) {
     if depth > MAX_DOM_DEPTH || out.len() >= max_lines {
@@ -199,7 +316,7 @@ fn collect_dom_lines(
             desc.push_str(&txt);
             desc.push('"');
         }
-        out.push((depth.min(12), desc));
+        out.push((node_id, depth.min(12), desc));
     }
     for &child in &node.children {
         if out.len() >= max_lines {
@@ -216,12 +333,12 @@ pub fn devtools_content_height(
     console_len: usize,
 ) -> f32 {
     let row_h = 20.0;
-    let count = match tab {
-        DevToolsTab::Elements => build_dom_inspector_lines(doc, 240).len(),
-        DevToolsTab::Network => network_len.max(1),
-        DevToolsTab::Console => console_len.max(1),
+    let (count, extra) = match tab {
+        DevToolsTab::Elements => (build_dom_inspector_lines(doc, 240).len(), ELEM_BANNER_HEIGHT),
+        DevToolsTab::Network => (network_len.max(1), NET_FILTER_BAR_HEIGHT),
+        DevToolsTab::Console => (console_len.max(1), REPL_BAR_HEIGHT + 8.0),
     };
-    (count as f32) * row_h + 16.0
+    (count as f32) * row_h + 16.0 + extra
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,6 +348,7 @@ pub fn paint_devtools_drawer(
     layout: &DevToolsLayout,
     state: &DevToolsState,
     doc: &Document,
+    styles: &StyleTree,
     network_log: &[NetworkEntry],
     console_logs: &[ConsoleEntry],
     shield: &ShieldState,
@@ -269,6 +387,14 @@ pub fn paint_devtools_drawer(
     draw_tab_btn(
         canvas,
         fonts,
+        layout.pick_btn,
+        if state.picker_active { "Pick*" } else { "Pick" },
+        state.picker_active,
+        cursor_pos,
+    );
+    draw_tab_btn(
+        canvas,
+        fonts,
         layout.tab_elements,
         "Elements",
         state.active_tab == DevToolsTab::Elements,
@@ -291,12 +417,12 @@ pub fn paint_devtools_drawer(
         cursor_pos,
     );
 
-    if layout.panel.width > 480.0 {
+    if layout.panel.width > 540.0 {
         let summary = format!("Shield blocked: {}", shield.total_blocked());
         canvas.draw_text(
             fonts,
             &summary,
-            274.0,
+            326.0,
             layout.panel.y + 8.0,
             TextStyle {
                 font_size: 12.0,
@@ -312,15 +438,105 @@ pub fn paint_devtools_drawer(
 
     canvas.set_clip(layout.body);
     let row_h = 20.0;
-    let start_y = layout.body.y + 8.0 - state.scroll_y;
 
     match state.active_tab {
         DevToolsTab::Elements => {
-            let lines = build_dom_inspector_lines(doc, 240);
-            for (idx, (depth, text)) in lines.into_iter().enumerate() {
+            let mut elem_top = layout.body.y + 8.0;
+            if let Some(nid) = state.picked_node {
+                if nid < doc.nodes.len() && nid < styles.styles.len() {
+                    let banner = Rect {
+                        x: 6.0,
+                        y: layout.body.y + 4.0,
+                        width: (layout.panel.width - 12.0).max(120.0),
+                        height: 36.0,
+                    };
+                    canvas.fill_rounded_rect(banner, 4.0, BTN_BG);
+                    canvas.stroke_rect_outline(banner, 1.0, TAB_ACTIVE);
+                    let st = styles.get(nid);
+                    let disp = match st.display {
+                        Display::Block => "block",
+                        Display::Flex => "flex",
+                        Display::Grid => "grid",
+                        Display::Table => "table",
+                        Display::TableRow => "table-row",
+                        Display::TableCell => "table-cell",
+                        Display::Inline => "inline",
+                        Display::ListItem => "list-item",
+                        Display::None => "none",
+                    };
+                    let pos = match st.position {
+                        PositionKind::Static => "static",
+                        PositionKind::Relative => "relative",
+                        PositionKind::Absolute => "absolute",
+                        PositionKind::Fixed => "fixed",
+                    };
+                    let tag_name = match &doc.nodes[nid].data {
+                        NodeData::Element(e) => e.tag.as_str(),
+                        _ => "node",
+                    };
+                    let line1 = format!(
+                        "<{tag_name}> display:{disp} position:{pos} font:{:.0}px z:{}",
+                        st.font_size, st.z_index
+                    );
+                    let line2 = format!(
+                        "fg:rgb({},{},{}) bg:rgba({},{},{},{}) pad:{:.0}/{:.0}/{:.0}/{:.0} mar:{:.0}/{:.0}/{:.0}/{:.0}",
+                        st.color.r, st.color.g, st.color.b,
+                        st.background_color.r, st.background_color.g, st.background_color.b, st.background_color.a,
+                        st.padding.top, st.padding.right, st.padding.bottom, st.padding.left,
+                        st.margin.top, st.margin.right, st.margin.bottom, st.margin.left,
+                    );
+                    canvas.draw_text(
+                        fonts,
+                        &truncate_str(&line1, 110),
+                        12.0,
+                        banner.y + 4.0,
+                        TextStyle {
+                            font_size: 11.5,
+                            color: TAB_ACTIVE,
+                            bold: true,
+                            mono: true,
+                        },
+                    );
+                    canvas.draw_text(
+                        fonts,
+                        &truncate_str(&line2, 120),
+                        12.0,
+                        banner.y + 19.0,
+                        TextStyle {
+                            font_size: 11.0,
+                            color: TEXT_MAIN,
+                            bold: false,
+                            mono: true,
+                        },
+                    );
+                    elem_top = banner.y + banner.height + 6.0;
+                }
+            }
+
+            let list_clip = Rect {
+                x: layout.body.x,
+                y: elem_top,
+                width: layout.body.width,
+                height: (layout.body.y + layout.body.height - elem_top).max(1.0),
+            };
+            canvas.set_clip(list_clip);
+            let start_y = elem_top - state.scroll_y;
+            let lines = build_dom_inspector_nodes(doc, 240);
+            for (idx, (nid, depth, text)) in lines.into_iter().enumerate() {
                 let y = start_y + idx as f32 * row_h;
-                if y + row_h < layout.body.y || y > layout.body.y + layout.body.height {
+                if y + row_h < list_clip.y || y > list_clip.y + list_clip.height {
                     continue;
+                }
+                if state.picked_node == Some(nid) {
+                    canvas.fill_rect(
+                        Rect {
+                            x: 4.0,
+                            y: y - 1.0,
+                            width: (layout.panel.width - 8.0).max(80.0),
+                            height: row_h,
+                        },
+                        Color::rgba(139, 92, 246, 48),
+                    );
                 }
                 canvas.draw_text(
                     fonts,
@@ -330,19 +546,41 @@ pub fn paint_devtools_drawer(
                     TextStyle {
                         font_size: 12.0,
                         color: TEXT_MAIN,
-                        bold: false,
+                        bold: state.picked_node == Some(nid),
                         mono: true,
                     },
                 );
             }
         }
         DevToolsTab::Network => {
-            if network_log.is_empty() {
-                draw_empty_row(canvas, fonts, start_y, "No subresource or page requests recorded.");
+            for (filter, rect) in layout.net_filters {
+                let active = state.network_filter == filter;
+                draw_tab_btn(canvas, fonts, rect, filter.label(), active, cursor_pos);
+            }
+            let list_y = layout.body.y + NET_FILTER_BAR_HEIGHT;
+            let list_clip = Rect {
+                x: layout.body.x,
+                y: list_y,
+                width: layout.body.width,
+                height: (layout.body.y + layout.body.height - list_y).max(1.0),
+            };
+            canvas.set_clip(list_clip);
+            let start_y = list_y + 4.0 - state.scroll_y;
+            let filtered: Vec<&NetworkEntry> = network_log
+                .iter()
+                .filter(|e| state.network_filter.matches(e))
+                .collect();
+            if filtered.is_empty() {
+                draw_empty_row(
+                    canvas,
+                    fonts,
+                    start_y,
+                    "No matching subresource or page requests recorded.",
+                );
             } else {
-                for (idx, entry) in network_log.iter().enumerate() {
+                for (idx, entry) in filtered.into_iter().enumerate() {
                     let y = start_y + idx as f32 * row_h;
-                    if y + row_h < layout.body.y || y > layout.body.y + layout.body.height {
+                    if y + row_h < list_clip.y || y > list_clip.y + list_clip.height {
                         continue;
                     }
                     let col = if entry.blocked { TEXT_ERR } else { TEXT_OK };
@@ -376,12 +614,25 @@ pub fn paint_devtools_drawer(
             }
         }
         DevToolsTab::Console => {
+            let log_clip = Rect {
+                x: layout.body.x,
+                y: layout.body.y,
+                width: layout.body.width,
+                height: (layout.repl_box.y - layout.body.y - 4.0).max(1.0),
+            };
+            canvas.set_clip(log_clip);
+            let start_y = layout.body.y + 8.0 - state.scroll_y;
             if console_logs.is_empty() {
-                draw_empty_row(canvas, fonts, start_y, "Console clean (JS/WASM runtime scheduled in v0.4).");
+                draw_empty_row(
+                    canvas,
+                    fonts,
+                    start_y,
+                    "Console clean. Type JS expression below and press Enter.",
+                );
             } else {
                 for (idx, entry) in console_logs.iter().enumerate() {
                     let y = start_y + idx as f32 * row_h;
-                    if y + row_h < layout.body.y || y > layout.body.y + layout.body.height {
+                    if y + row_h < log_clip.y || y > log_clip.y + log_clip.height {
                         continue;
                     }
                     let (prefix, col) = match entry.level {
@@ -404,6 +655,37 @@ pub fn paint_devtools_drawer(
                     );
                 }
             }
+
+            canvas.set_clip(layout.body);
+            canvas.fill_rounded_rect(layout.repl_box, 4.0, HEADER_BG);
+            canvas.stroke_rect_outline(
+                layout.repl_box,
+                1.0,
+                if state.repl_focused { TAB_ACTIVE } else { BORDER_COL },
+            );
+            let prompt = if state.repl_input.is_empty() && !state.repl_focused {
+                "> Evaluate JS in active tab (Enter to run, Ctrl+C copies last output)".to_string()
+            } else if state.repl_focused {
+                format!("> {}_", state.repl_input)
+            } else {
+                format!("> {}", state.repl_input)
+            };
+            canvas.draw_text(
+                fonts,
+                &truncate_str(&prompt, 128),
+                layout.repl_box.x + 8.0,
+                layout.repl_box.y + 6.0,
+                TextStyle {
+                    font_size: 12.0,
+                    color: if state.repl_input.is_empty() && !state.repl_focused {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_MAIN
+                    },
+                    bold: false,
+                    mono: true,
+                },
+            );
         }
     }
 
@@ -523,5 +805,21 @@ mod tests {
         assert!(dt.open);
         dt.scroll_by(9999.0, 200.0, 150.0);
         assert_eq!(dt.scroll_y, 50.0);
+
+        let blocked_entry = NetworkEntry {
+            kind: "JS",
+            status: "BLOCKED".to_string(),
+            blocked: true,
+            url: "https://doubleclick.net/pixel.js".to_string(),
+        };
+        assert!(NetworkFilter::Blocked.matches(&blocked_entry));
+        assert!(NetworkFilter::Js.matches(&blocked_entry));
+        assert!(!NetworkFilter::Css.matches(&blocked_entry));
+
+        let layout = DevToolsLayout::compute(900.0, 760.0, 72.0);
+        assert_eq!(
+            layout.hit_test(layout.pick_btn.x + 4.0, layout.pick_btn.y + 4.0),
+            DevToolsAction::TogglePicker
+        );
     }
 }

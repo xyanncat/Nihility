@@ -16,6 +16,8 @@ pub const MAX_DOM_NODES: usize = 16_384;
 pub enum ScriptSource {
     Inline(String),
     External(Url),
+    ModuleInline(String),
+    ModuleExternal(Url),
 }
 
 #[derive(Debug, Clone)]
@@ -200,9 +202,15 @@ impl Document {
 
     /// Collect readable inline text inside `node_id` up to `max_chars` (for DevTools inspector).
     pub fn node_text_preview(&self, node_id: NodeId, max_chars: usize) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
         let mut out = String::new();
-        for &child in &self.nodes[node_id].children {
-            if let NodeData::Text(t) = &self.nodes[child].data {
+        for &child in &node.children {
+            let Some(ch_node) = self.nodes.get(child) else {
+                continue;
+            };
+            if let NodeData::Text(t) = &ch_node.data {
                 let collapsed: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !collapsed.is_empty() {
                     if !out.is_empty() {
@@ -247,25 +255,30 @@ impl Document {
                 return;
             }
             if el.tag == "script" {
-                let is_js = el
+                let type_attr = el
                     .attr("type")
-                    .map(|t| {
-                        let l = t.trim().to_ascii_lowercase();
-                        l.is_empty()
-                            || l == "text/javascript"
-                            || l == "application/javascript"
-                            || l == "module"
-                    })
-                    .unwrap_or(true);
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_module = type_attr == "module";
+                let is_js =
+                    type_attr.is_empty() || type_attr == "text/javascript" || type_attr == "application/javascript" || is_module;
                 if is_js {
                     if let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
                         if let Ok(resolved) = base_url.join(src) {
-                            out.push(ScriptSource::External(resolved));
+                            if is_module {
+                                out.push(ScriptSource::ModuleExternal(resolved));
+                            } else {
+                                out.push(ScriptSource::External(resolved));
+                            }
                         }
                     } else {
                         let inline = self.collect_text(&node.children, 0);
                         if !inline.trim().is_empty() {
-                            out.push(ScriptSource::Inline(inline));
+                            if is_module {
+                                out.push(ScriptSource::ModuleInline(inline));
+                            } else {
+                                out.push(ScriptSource::Inline(inline));
+                            }
                         }
                     }
                 }
@@ -302,15 +315,7 @@ impl Document {
     }
 
     pub fn find_first_tag(&self, tag: &str) -> Option<NodeId> {
-        let target = tag.to_ascii_lowercase();
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if let NodeData::Element(el) = &node.data {
-                if el.tag == target {
-                    return Some(idx);
-                }
-            }
-        }
-        None
+        self.query_selector(&tag.to_ascii_lowercase())
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<NodeId> {
@@ -318,40 +323,92 @@ impl Document {
         if needle.is_empty() {
             return None;
         }
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if let NodeData::Element(el) = &node.data {
-                if el.id.as_deref() == Some(needle) {
-                    return Some(idx);
-                }
-            }
-        }
-        None
+        let mut out = Vec::new();
+        self.walk_selector_matches(self.root(), &format!("#{needle}"), 0, 1, &mut out);
+        out.into_iter().next()
     }
 
     pub fn query_selector(&self, selector: &str) -> Option<NodeId> {
-        let s = selector.trim();
-        if s.is_empty() {
-            return None;
+        self.query_selector_all(selector).into_iter().next()
+    }
+
+    pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
+        const MAX_QUERY_RESULTS: usize = 512;
+        let parts: Vec<&str> = selector
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Vec::new();
         }
-        if let Some(id) = s.strip_prefix('#') {
-            return self.find_by_id(id);
+        let mut results = Vec::new();
+        self.walk_selector_list(self.root(), &parts, 0, MAX_QUERY_RESULTS, &mut results);
+        results
+    }
+
+    fn walk_selector_matches(
+        &self,
+        node_id: NodeId,
+        sel: &str,
+        depth: usize,
+        limit: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        self.walk_selector_list(node_id, &[sel], depth, limit, out);
+    }
+
+    fn walk_selector_list(
+        &self,
+        node_id: NodeId,
+        selectors: &[&str],
+        depth: usize,
+        limit: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        if depth > MAX_DOM_DEPTH || out.len() >= limit {
+            return;
         }
-        if let Some(cls) = s.strip_prefix('.') {
-            return self.nodes.iter().position(|n| match &n.data {
-                NodeData::Element(el) => el.classes.iter().any(|c| c == cls),
-                _ => false,
-            });
-        }
-        if let Some((tag_part, cls_part)) = s.split_once('.') {
-            let tag_low = tag_part.to_ascii_lowercase();
-            return self.nodes.iter().position(|n| match &n.data {
-                NodeData::Element(el) => {
-                    el.tag == tag_low && el.classes.iter().any(|c| c == cls_part)
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if let NodeData::Element(el) = &node.data {
+            if el.tag == "template" {
+                return;
+            }
+            if selectors.iter().any(|s| Self::element_matches_simple(el, s)) && !out.contains(&node_id) {
+                out.push(node_id);
+                if out.len() >= limit {
+                    return;
                 }
-                _ => false,
-            });
+            }
         }
-        self.find_first_tag(s)
+        for &ch in &node.children {
+            self.walk_selector_list(ch, selectors, depth + 1, limit, out);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    fn element_matches_simple(el: &ElementData, sel: &str) -> bool {
+        if let Some(id) = sel.strip_prefix('#') {
+            el.id.as_deref() == Some(id)
+        } else if let Some(cls_chain) = sel.strip_prefix('.') {
+            !cls_chain.is_empty()
+                && cls_chain
+                    .split('.')
+                    .all(|c| !c.is_empty() && el.classes.iter().any(|ec| ec == c))
+        } else if let Some((tag_part, id_part)) = sel.split_once('#') {
+            el.tag == tag_part.to_ascii_lowercase() && el.id.as_deref() == Some(id_part)
+        } else if let Some((tag_part, cls_part)) = sel.split_once('.') {
+            el.tag == tag_part.to_ascii_lowercase()
+                && cls_part
+                    .split('.')
+                    .all(|c| !c.is_empty() && el.classes.iter().any(|ec| ec == c))
+        } else {
+            el.tag == sel.to_ascii_lowercase()
+        }
     }
 
     pub fn create_element(&mut self, tag: &str) -> Option<NodeId> {
@@ -402,6 +459,68 @@ impl Document {
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.push(child);
         true
+    }
+
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if parent >= self.nodes.len()
+            || child >= self.nodes.len()
+            || self.nodes[child].parent != Some(parent)
+        {
+            return false;
+        }
+        self.nodes[parent].children.retain(|&c| c != child);
+        self.nodes[child].parent = None;
+        true
+    }
+
+    pub fn class_list_op(&mut self, node_id: NodeId, op: &str, class_name: &str) -> bool {
+        if class_name.is_empty() || class_name.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return false;
+        };
+        let NodeData::Element(el) = &mut node.data else {
+            return false;
+        };
+        let mut changed = false;
+        let result = match op {
+            "contains" => return el.classes.iter().any(|c| c == class_name),
+            "add" => {
+                if !el.classes.iter().any(|c| c == class_name) {
+                    el.classes.push(class_name.to_string());
+                    changed = true;
+                }
+                true
+            }
+            "remove" => {
+                let before = el.classes.len();
+                el.classes.retain(|c| c != class_name);
+                changed = el.classes.len() != before;
+                changed
+            }
+            "toggle" => {
+                if let Some(pos) = el.classes.iter().position(|c| c == class_name) {
+                    el.classes.remove(pos);
+                    changed = true;
+                    false
+                } else {
+                    el.classes.push(class_name.to_string());
+                    changed = true;
+                    true
+                }
+            }
+            _ => return false,
+        };
+        if changed {
+            let joined = el.classes.join(" ");
+            if let Some((_, val)) = el.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("class")) {
+                *val = joined;
+            } else {
+                el.attrs.push(("class".to_string(), joined));
+            }
+        }
+        result
     }
 
     pub fn get_text_content(&self, node_id: NodeId) -> String {

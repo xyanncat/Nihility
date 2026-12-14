@@ -56,7 +56,7 @@ pub enum FetchOutcome {
         title: String,
         doc: Document,
         external_css: Vec<String>,
-        scripts: Vec<String>,
+        scripts: Vec<(String, bool)>,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
         animated_images: HashMap<String, AnimatedSprite>,
@@ -530,6 +530,25 @@ impl BrowserState {
             }
             FormControlKind::Checkbox => {
                 self.active_mut().forms.toggle_checkbox(node_id);
+                let checked = self
+                    .active()
+                    .forms
+                    .controls
+                    .get(&node_id)
+                    .map(|c| c.checked)
+                    .unwrap_or(false);
+                if let Some(node) = self.active_mut().doc.nodes.get_mut(node_id) {
+                    if let crate::dom::NodeData::Element(el) = &mut node.data {
+                        if checked {
+                            if !el.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("checked")) {
+                                el.attrs.push(("checked".to_string(), "true".to_string()));
+                            }
+                        } else {
+                            el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("checked"));
+                        }
+                    }
+                }
+                self.sync_form_node_to_script(node_id, None, Some(checked), "change", fonts, viewport_w, viewport_h);
                 self.relayout(fonts, viewport_w, viewport_h);
             }
             FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
@@ -546,6 +565,17 @@ impl BrowserState {
 
     pub fn apply_autofill(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         if self.active_mut().forms.apply_autofill() {
+            let pairs: Vec<(NodeId, String)> = self
+                .active()
+                .forms
+                .controls
+                .iter()
+                .filter(|(_, c)| !c.text.is_empty())
+                .map(|(&nid, c)| (nid, c.text.clone()))
+                .collect();
+            for (nid, val) in pairs {
+                self.active_mut().doc.set_attribute(nid, "value", &val);
+            }
             self.relayout(fonts, viewport_w, viewport_h);
         }
     }
@@ -1297,6 +1327,130 @@ impl BrowserState {
         self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
     }
 
+    pub fn sync_focused_form_input_to_script(
+        &mut self,
+        node_id: NodeId,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let (val, chk, kind) = match self.active().forms.controls.get(&node_id) {
+            Some(c) => (Some(c.text.clone()), c.checked, c.kind),
+            None => (None, false, FormControlKind::Text),
+        };
+        if kind == FormControlKind::Checkbox {
+            if let Some(node) = self.active_mut().doc.nodes.get_mut(node_id) {
+                if let crate::dom::NodeData::Element(el) = &mut node.data {
+                    if chk {
+                        if !el.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("checked")) {
+                            el.attrs.push(("checked".to_string(), "true".to_string()));
+                        }
+                    } else {
+                        el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("checked"));
+                    }
+                }
+            }
+            self.sync_form_node_to_script(
+                node_id,
+                None,
+                Some(chk),
+                "change",
+                fonts,
+                viewport_w,
+                viewport_h,
+            );
+            return;
+        }
+        if let Some(ref txt) = val {
+            self.active_mut().doc.set_attribute(node_id, "value", txt);
+        }
+        self.sync_form_node_to_script(node_id, val, None, "input", fonts, viewport_w, viewport_h);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_form_node_to_script(
+        &mut self,
+        node_id: NodeId,
+        value_opt: Option<String>,
+        checked_opt: Option<bool>,
+        event_name: &str,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let tab_idx = self.active_tab;
+        let (dirty, has_logs) = if let Some(rt) = &mut self.tabs[tab_idx].script {
+            {
+                let mut h = rt.host().borrow_mut();
+                if let Some(ref val) = value_opt {
+                    h.doc.set_attribute(node_id, "value", val);
+                }
+                if let Some(chk) = checked_opt {
+                    if let Some(node) = h.doc.nodes.get_mut(node_id) {
+                        if let crate::dom::NodeData::Element(el) = &mut node.data {
+                            if chk {
+                                if !el.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("checked")) {
+                                    el.attrs.push(("checked".to_string(), "true".to_string()));
+                                }
+                            } else {
+                                el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("checked"));
+                            }
+                        }
+                    }
+                }
+            }
+            let d = rt.dispatch_node_event(node_id, event_name);
+            let hl = {
+                let h = rt.host().borrow();
+                !h.console_logs.is_empty()
+                    || !h.network_log.is_empty()
+                    || !h.pending_history_urls.is_empty()
+            };
+            (d, hl)
+        } else {
+            (false, false)
+        };
+        if dirty || has_logs {
+            self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
+        }
+    }
+
+    pub fn eval_console_repl(
+        &mut self,
+        code: &str,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> String {
+        let tab_idx = self.active_tab;
+        if self.tabs[tab_idx].script.is_none() {
+            let tab = &self.tabs[tab_idx];
+            let origin_key = tab.current_url.origin().ascii_serialization();
+            let origin_storage = self
+                .local_storage
+                .get(&origin_key)
+                .cloned()
+                .unwrap_or_default();
+            let mut rt = TabScriptRuntime::new(
+                tab.doc.clone(),
+                tab.current_url.clone(),
+                self.shield.policy.clone(),
+                self.cookie_jar.clone(),
+                origin_storage,
+            );
+            rt.set_style_context(tab.external_css.clone(), viewport_w, viewport_h);
+            self.tabs[tab_idx].script = Some(rt);
+        }
+        let (reply, dirty) = {
+            let rt = self.tabs[tab_idx].script.as_mut().expect("repl runtime");
+            let reply = rt.eval_repl(code);
+            let dirty = rt.take_dirty();
+            (reply, dirty)
+        };
+        self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
+        reply
+    }
+
     pub fn next_script_deadline(&self) -> Option<Instant> {
         self.active()
             .script
@@ -1310,8 +1464,12 @@ impl BrowserState {
             return false;
         };
         let dirty = rt.tick_timers(now);
-        let has_logs = !rt.host().borrow().console_logs.is_empty()
-            || !rt.host().borrow().network_log.is_empty();
+        let has_logs = {
+            let h = rt.host().borrow();
+            !h.console_logs.is_empty()
+                || !h.network_log.is_empty()
+                || !h.pending_history_urls.is_empty()
+        };
         if dirty || has_logs {
             self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
             return dirty;
@@ -1327,7 +1485,7 @@ impl BrowserState {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let (doc_opt, cookies, storage_key, storage_map, logs, nets, blocks) = {
+        let (doc_opt, cookies, storage_key, storage_map, logs, nets, blocks, hist_list) = {
             let Some(rt) = &mut self.tabs[tab_idx].script else {
                 return;
             };
@@ -1339,7 +1497,8 @@ impl BrowserState {
             let cookies = h.cookie_jar.clone();
             let origin_key = h.current_url.origin().ascii_serialization();
             let storage_map = h.origin_storage.clone();
-            (doc_opt, cookies, origin_key, storage_map, logs, nets, blocks)
+            let hist_list = std::mem::take(&mut h.pending_history_urls);
+            (doc_opt, cookies, origin_key, storage_map, logs, nets, blocks, hist_list)
         };
         for (u, reason) in blocks {
             self.shield.record_block(&u, &reason);
@@ -1349,6 +1508,18 @@ impl BrowserState {
         let tab = &mut self.tabs[tab_idx];
         tab.console_logs.extend(logs);
         tab.network_log.extend(nets);
+        for (replace, new_url) in hist_list {
+            tab.current_url = new_url.clone();
+            if replace {
+                if let Some(idx) = tab.history_index {
+                    if idx < tab.history.len() {
+                        tab.history[idx] = new_url;
+                    }
+                }
+            } else {
+                tab.push_history_url(new_url);
+            }
+        }
         if let Some(new_doc) = doc_opt {
             if let Some(t) = new_doc.title() {
                 tab.page_title = t;
@@ -1432,10 +1603,10 @@ impl BrowserState {
                     dark_scheme: false,
                 };
                 let mut active_script = None;
-                let (final_doc, final_styles, final_title, extra_logs, extra_net) =
+                let (final_doc, final_styles, final_title, extra_logs, extra_net, init_hist) =
                     if scripts.is_empty() {
                         let vp_styles = compute_styles_for_viewport(&doc, &external_css, viewport);
-                        (doc, vp_styles, title, Vec::new(), Vec::new())
+                        (doc, vp_styles, title, Vec::new(), Vec::new(), Vec::new())
                     } else {
                         let mut rt = TabScriptRuntime::new(
                             doc,
@@ -1444,8 +1615,13 @@ impl BrowserState {
                             self.cookie_jar.clone(),
                             origin_storage,
                         );
-                        for src in &scripts {
-                            rt.eval_script(src);
+                        rt.set_style_context(external_css.clone(), viewport_w, 800.0);
+                        for (src, is_module) in &scripts {
+                            if *is_module {
+                                rt.eval_module_script(src);
+                            } else {
+                                rt.eval_script(src);
+                            }
                         }
                         rt.dispatch_dom_content_loaded();
                         let mut h = rt.host().borrow_mut();
@@ -1456,6 +1632,7 @@ impl BrowserState {
                         let extra_logs = std::mem::take(&mut h.console_logs);
                         let extra_net = std::mem::take(&mut h.network_log);
                         let extra_blocks = std::mem::take(&mut h.blocked_subresources);
+                        let init_hist = std::mem::take(&mut h.pending_history_urls);
                         self.cookie_jar = h.cookie_jar.clone();
                         self.local_storage.insert(origin_key, h.origin_storage.clone());
                         drop(h);
@@ -1463,7 +1640,7 @@ impl BrowserState {
                             self.shield.record_block(&bu, &br);
                         }
                         active_script = Some(rt);
-                        (updated_doc, updated_styles, updated_title, extra_logs, extra_net)
+                        (updated_doc, updated_styles, updated_title, extra_logs, extra_net, init_hist)
                     };
 
                 let tab = &mut self.tabs[tab_idx];
@@ -1490,6 +1667,18 @@ impl BrowserState {
                 tab.status_text = format!("HTTP {status}");
                 if push_history {
                     tab.push_history_url(final_url);
+                }
+                for (replace, hist_url) in init_hist {
+                    tab.current_url = hist_url.clone();
+                    if replace {
+                        if let Some(idx) = tab.history_index {
+                            if idx < tab.history.len() {
+                                tab.history[idx] = hist_url;
+                            }
+                        }
+                    } else {
+                        tab.push_history_url(hist_url);
+                    }
                 }
             }
             Ok(FetchOutcome::DownloadOffer {
@@ -1723,8 +1912,10 @@ pub fn load_page_with_options(
             let mut scripts = Vec::new();
             for source in doc.discover_scripts(&resp.final_url) {
                 match source {
-                    ScriptSource::Inline(code) => scripts.push(code),
-                    ScriptSource::External(script_url) => {
+                    ScriptSource::Inline(code) => scripts.push((code, false)),
+                    ScriptSource::ModuleInline(code) => scripts.push((code, true)),
+                    ScriptSource::External(script_url) | ScriptSource::ModuleExternal(script_url) => {
+                        let is_module = matches!(source, ScriptSource::ModuleExternal(_));
                         match fetch_text_subresource(
                             &resp.final_url,
                             &script_url,
@@ -1740,7 +1931,7 @@ pub fn load_page_with_options(
                                     url: script_url.as_str().to_string(),
                                 });
                                 set_cookies.extend(res.set_cookies);
-                                scripts.push(res.body);
+                                scripts.push((res.body, is_module));
                             }
                             Ok(Err((blocked_url, reason))) => {
                                 network_log.push(NetworkEntry {

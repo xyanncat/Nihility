@@ -20,6 +20,8 @@ pub struct ResourceResponse {
     pub body: String,
     pub set_cookies: Vec<(Url, String)>,
     pub download: Option<PendingDownload>,
+    pub access_control_allow_origin: Option<String>,
+    pub had_cross_origin_redirect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,23 @@ pub struct BinaryResource {
     pub content_disposition: Option<String>,
     pub bytes: Vec<u8>,
     pub set_cookies: Vec<(Url, String)>,
+    pub access_control_allow_origin: Option<String>,
+    pub had_cross_origin_redirect: bool,
+}
+
+/// Verify CORS policy for script-initiated fetches: strict same-origin tuple match or single exact ACAO header.
+pub fn check_cors(page_origin: &url::Origin, target_url: &Url, acao: Option<&str>) -> bool {
+    if !page_origin.is_tuple() || !target_url.origin().is_tuple() {
+        return false;
+    }
+    if &target_url.origin() == page_origin {
+        return true;
+    }
+    let Some(hdr) = acao else {
+        return false;
+    };
+    let p = hdr.trim();
+    p == "*" || p == page_origin.ascii_serialization()
 }
 
 /// Encode key/value pairs using `application/x-www-form-urlencoded`.
@@ -87,6 +106,7 @@ fn build_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(0)
+        .http_status_as_error(false)
         .build();
     config.into()
 }
@@ -158,6 +178,8 @@ pub fn fetch_document_with_options(
                 body,
                 set_cookies: Vec::new(),
                 download: None,
+                access_control_allow_origin: None,
+                had_cross_origin_redirect: false,
             }))
         }
         "http" | "https" => {
@@ -186,6 +208,18 @@ pub fn fetch_text_subresource(
     policy: &ShieldPolicy,
     jar_snapshot: &CookieJar,
     kind_label: &str,
+) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
+    fetch_text_subresource_with_body(base_url, target_url, policy, jar_snapshot, kind_label, None)
+}
+
+/// Fetch or POST a bounded text subresource enforcing Shield + origin rules.
+pub fn fetch_text_subresource_with_body(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    jar_snapshot: &CookieJar,
+    kind_label: &str,
+    post_body: Option<&str>,
 ) -> Result<Result<ResourceResponse, (Url, BlockReason)>, String> {
     let base_is_web = matches!(base_url.scheme(), "http" | "https");
     if base_is_web && target_url.scheme() == "file" {
@@ -225,11 +259,21 @@ pub fn fetch_text_subresource(
                 body: String::from_utf8_lossy(&bytes).into_owned(),
                 set_cookies: Vec::new(),
                 download: None,
+                access_control_allow_origin: None,
+                had_cross_origin_redirect: false,
             }))
         }
         "http" | "https" => {
             let same_site = base_url.origin() == target_url.origin();
-            fetch_http_checked(target_url, &checker, jar_snapshot, same_site, None, false, false)
+            fetch_http_checked(
+                target_url,
+                &checker,
+                jar_snapshot,
+                same_site,
+                post_body,
+                false,
+                false,
+            )
         }
         other => Ok(Err((
             target_url.clone(),
@@ -278,6 +322,8 @@ pub fn fetch_binary_subresource(
             content_disposition: None,
             bytes,
             set_cookies: Vec::new(),
+            access_control_allow_origin: None,
+            had_cross_origin_redirect: false,
         }));
     }
 
@@ -323,6 +369,8 @@ pub fn fetch_binary_subresource(
                 content_disposition: None,
                 bytes,
                 set_cookies: Vec::new(),
+                access_control_allow_origin: None,
+                had_cross_origin_redirect: false,
             }))
         }
         "http" | "https" => {
@@ -389,6 +437,8 @@ fn fetch_http_checked(
                         mime,
                         bytes: bin.bytes,
                     }),
+                    access_control_allow_origin: bin.access_control_allow_origin,
+                    had_cross_origin_redirect: bin.had_cross_origin_redirect,
                 }));
             }
             Ok(Ok(ResourceResponse {
@@ -397,6 +447,8 @@ fn fetch_http_checked(
                 body: String::from_utf8_lossy(&bin.bytes).into_owned(),
                 set_cookies: bin.set_cookies,
                 download: None,
+                access_control_allow_origin: bin.access_control_allow_origin,
+                had_cross_origin_redirect: bin.had_cross_origin_redirect,
             }))
         }
         Err(blocked) => Ok(Err(blocked)),
@@ -422,6 +474,7 @@ fn fetch_http_bytes_checked(
     let mut post_body = initial_post_body.map(str::to_string);
     let allow_loopback = is_loopback_host(initial_url.host_str());
     let origin_is_private = is_private_or_loopback_host(initial_url.host_str());
+    let mut had_cross_origin_redirect = false;
 
     for hop in 0..=MAX_REDIRECTS {
         let same_site = initial_same_site && current_url.origin() == initial_url.origin();
@@ -431,7 +484,7 @@ fn fetch_http_bytes_checked(
         let mut resp = if let Some(body) = &post_body {
             let mut req = agent
                 .post(current_url.as_str())
-                .header("User-Agent", "Nihility/0.6 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.8 (Private; Rust)")
                 .header("Accept", accept_header)
                 .header("Content-Type", "application/x-www-form-urlencoded");
             if let Some(c) = &cookie_hdr {
@@ -442,7 +495,7 @@ fn fetch_http_bytes_checked(
         } else {
             let mut req = agent
                 .get(current_url.as_str())
-                .header("User-Agent", "Nihility/0.6 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.8 (Private; Rust)")
                 .header("Accept", accept_header);
             if let Some(c) = &cookie_hdr {
                 req = req.header("Cookie", c);
@@ -459,7 +512,7 @@ fn fetch_http_bytes_checked(
         }
 
         let status = resp.status().as_u16();
-        if resp.status().is_redirection() {
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
                 return Err(format!("Too many redirects fetching {initial_url}"));
             }
@@ -473,6 +526,9 @@ fn fetch_http_bytes_checked(
             let next_url = current_url
                 .join(location.trim())
                 .map_err(|e| format!("Invalid redirect URL: {e}"))?;
+            if next_url.origin() != current_url.origin() || next_url.origin() != initial_url.origin() {
+                had_cross_origin_redirect = true;
+            }
             if let Err(reason) = checker.check_url_with_loopback(&next_url, allow_loopback) {
                 return Ok(Err((next_url, reason)));
             }
@@ -510,6 +566,17 @@ fn fetch_http_bytes_checked(
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let access_control_allow_origin = {
+            let mut vals = resp.headers().get_all("access-control-allow-origin").into_iter();
+            match (vals.next(), vals.next()) {
+                (Some(first), None) => match first.to_str() {
+                    Ok(s) => Some(s.trim().to_string()),
+                    Err(_) => Some("\x00INVALID_ACAO".to_string()),
+                },
+                (Some(_), Some(_)) => Some("\x00INVALID_MULTI_ACAO".to_string()),
+                (None, _) => None,
+            }
+        };
 
         let effective_limit = if allow_download
             && should_offer_download(content_type.as_deref(), content_disposition.as_deref())
@@ -535,6 +602,8 @@ fn fetch_http_bytes_checked(
             content_disposition,
             bytes,
             set_cookies: collected_cookies,
+            access_control_allow_origin,
+            had_cross_origin_redirect,
         }));
     }
 
@@ -553,6 +622,8 @@ fn fetch_about(url: &Url) -> ResourceResponse {
         body,
         set_cookies: Vec::new(),
         download: None,
+        access_control_allow_origin: None,
+        had_cross_origin_redirect: false,
     }
 }
 
@@ -626,7 +697,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.7 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.8 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
@@ -731,5 +802,23 @@ mod tests {
         assert!(blocked
             .iter()
             .all(|b| matches!(b.1, BlockReason::UnsafeOriginTransition(_))));
+    }
+
+    #[test]
+    fn enforces_cors_policy_for_cross_origin_requests() {
+        let origin = Url::parse("https://app.example/page").unwrap().origin();
+        let same = Url::parse("https://app.example/api").unwrap();
+        let other = Url::parse("https://api.other.test/data").unwrap();
+        assert!(check_cors(&origin, &same, None));
+        assert!(!check_cors(&origin, &other, None));
+        assert!(!check_cors(&origin, &other, Some("https://wrong.origin")));
+        assert!(!check_cors(&origin, &other, Some("https://app.example, https://other.test")));
+        assert!(!check_cors(
+            &Url::parse("file:///a.html").unwrap().origin(),
+            &Url::parse("file:///b.html").unwrap(),
+            None
+        ));
+        assert!(check_cors(&origin, &other, Some("https://app.example")));
+        assert!(check_cors(&origin, &other, Some("*")));
     }
 }

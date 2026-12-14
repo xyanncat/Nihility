@@ -58,7 +58,7 @@ impl FormState {
         self.autofill = None;
     }
 
-    /// Populate controls from `doc`, preserving existing edits across layout passes.
+    /// Populate controls from `doc`, syncing latest DOM values/checked state across layout passes.
     pub fn sync_from_dom(&mut self, doc: &Document) {
         let mut next = HashMap::new();
         for (id, node) in doc.nodes.iter().enumerate() {
@@ -68,14 +68,14 @@ impl FormState {
             let Some(kind) = classify_control(el) else {
                 continue;
             };
-            if let Some(existing) = self.controls.get(&id) {
-                if existing.kind == kind {
-                    next.insert(id, existing.clone());
-                    continue;
-                }
-            }
             let text = match el.tag.as_str() {
-                "textarea" => collect_node_plain_text(doc, id),
+                "textarea" => {
+                    if let Some(v_attr) = el.attr("value") {
+                        v_attr.to_string()
+                    } else {
+                        collect_node_plain_text(doc, id)
+                    }
+                }
                 _ => el.attr("value").unwrap_or("").to_string(),
             };
             let label = match el.tag.as_str() {
@@ -91,11 +91,20 @@ impl FormState {
             };
             let checked = el.attr("checked").is_some();
             let placeholder = el.attr("placeholder").unwrap_or("").to_string();
+            let merged_text = if let Some(existing) = self.controls.get(&id) {
+                if existing.kind == kind && text.is_empty() && self.focused == Some(id) {
+                    existing.text.clone()
+                } else {
+                    text
+                }
+            } else {
+                text
+            };
             next.insert(
                 id,
                 FormControlValue {
                     kind,
-                    text,
+                    text: merged_text,
                     checked,
                     placeholder,
                     label,

@@ -544,6 +544,18 @@ pub fn render_browser_frame(
             canvas.stroke_rect_outline(r, 1.5, col);
         }
     }
+    if devtools.picker_active {
+        if let Some(pick_r) = devtools.hovered_pick_rect {
+            let r = Rect {
+                x: tb.viewport.x + pick_r.x,
+                y: tb.viewport.y + pick_r.y,
+                width: pick_r.width,
+                height: pick_r.height,
+            };
+            canvas.fill_rect(r, Color::rgba(56, 189, 248, 42));
+            canvas.stroke_rect_outline(r, 2.0, Color::rgb(56, 189, 248));
+        }
+    }
     canvas.reset_clip();
 
     // 2. Slim custom scrollbar
@@ -701,6 +713,7 @@ pub fn render_browser_frame(
                 dt_layout,
                 devtools,
                 &tab.doc,
+                &tab.styles,
                 &tab.network_log,
                 &tab.console_logs,
                 &browser.shield,

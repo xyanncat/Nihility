@@ -18,7 +18,7 @@ mod ui;
 use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
 use crate::cookies::CookieJar;
 use crate::devtools::{
-    devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
+    build_dom_inspector_nodes, devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
 };
 use crate::forms::FormControlKind;
 use crate::layout::layout_document_with_frames;
@@ -141,16 +141,54 @@ impl NihilityApp {
             | UiAction::DevToolsToggle
             | UiAction::Shield
             | UiAction::DevToolsPanel(
-                DevToolsAction::SwitchTab(_) | DevToolsAction::Clear | DevToolsAction::Close,
+                DevToolsAction::SwitchTab(_)
+                | DevToolsAction::TogglePicker
+                | DevToolsAction::Clear
+                | DevToolsAction::Close,
             ) => {
                 self.browser.active_mut().hovered_link = None;
+                self.devtools.hovered_pick_rect = None;
                 win.set_cursor(Cursor::Icon(CursorIcon::Pointer));
             }
-            UiAction::Toolbar | UiAction::DevToolsPanel(DevToolsAction::Body) => {
+            UiAction::Toolbar | UiAction::DevToolsPanel(DevToolsAction::BodyClick(_, _)) => {
                 self.browser.active_mut().hovered_link = None;
+                self.devtools.hovered_pick_rect = None;
                 win.set_cursor(Cursor::Icon(CursorIcon::Default));
             }
             UiAction::Viewport => {
+                if self.devtools.picker_active {
+                    let doc_x = mx - tb.viewport.x;
+                    let vp_y = my - tb.viewport.y;
+                    let scroll_y = self.browser.active().scroll_y;
+                    let picked_rect = self
+                        .browser
+                        .active()
+                        .layout
+                        .boxes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| {
+                            b.node_id != 0 && {
+                                let y = if b.fixed { vp_y } else { vp_y + scroll_y };
+                                b.clip.map(|c| c.contains(doc_x, y)).unwrap_or(true)
+                                    && b.rect.contains(doc_x, y)
+                            }
+                        })
+                        .max_by_key(|(idx, b)| ((b.z_index, b.layer_tier), *idx))
+                        .map(|(_, b)| crate::layout::Rect {
+                            x: b.rect.x,
+                            y: if b.fixed { b.rect.y } else { b.rect.y - scroll_y },
+                            width: b.rect.width,
+                            height: b.rect.height,
+                        });
+                    if picked_rect != self.devtools.hovered_pick_rect {
+                        self.devtools.hovered_pick_rect = picked_rect;
+                        win.request_redraw();
+                    }
+                    win.set_cursor(Cursor::Icon(CursorIcon::Crosshair));
+                    return;
+                }
+                self.devtools.hovered_pick_rect = None;
                 let has_dl = self.browser.active().pending_download.is_some();
                 if has_dl
                     && (tb.download_save_rect().contains(mx, my)
@@ -417,9 +455,17 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     }
                     UiAction::DevToolsPanel(dt_action) => {
                         self.ui.url_focused = false;
+                        self.browser.active_mut().forms.focused = None;
                         match dt_action {
+                            DevToolsAction::TogglePicker => {
+                                self.devtools.picker_active = !self.devtools.picker_active;
+                                self.devtools.hovered_pick_rect = None;
+                            }
                             DevToolsAction::SwitchTab(tab) => {
                                 self.devtools.active_tab = tab;
+                                self.devtools.picker_active = false;
+                                self.devtools.hovered_pick_rect = None;
+                                self.devtools.repl_focused = tab == DevToolsTab::Console;
                                 self.devtools.scroll_y = 0.0;
                             }
                             DevToolsAction::Clear => {
@@ -427,7 +473,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                 match self.devtools.active_tab {
                                     DevToolsTab::Console => tab.console_logs.clear(),
                                     DevToolsTab::Network => tab.network_log.clear(),
-                                    DevToolsTab::Elements => {}
+                                    DevToolsTab::Elements => self.devtools.picked_node = None,
                                 }
                                 self.devtools.scroll_y = 0.0;
                             }
@@ -435,7 +481,51 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                 self.toggle_devtools();
                                 return;
                             }
-                            DevToolsAction::Body => {}
+                            DevToolsAction::BodyClick(px, py) => {
+                                self.devtools.repl_focused = false;
+                                if let Some(dt_layout) = &tb.devtools {
+                                    match self.devtools.active_tab {
+                                        DevToolsTab::Network => {
+                                            for (filter, rect) in dt_layout.net_filters {
+                                                if rect.contains(px, py) {
+                                                    self.devtools.network_filter = filter;
+                                                    self.devtools.scroll_y = 0.0;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        DevToolsTab::Console => {
+                                            if dt_layout.repl_box.contains(px, py) {
+                                                self.devtools.repl_focused = true;
+                                            }
+                                        }
+                                        DevToolsTab::Elements => {
+                                            let banner_off = if self
+                                                .devtools
+                                                .picked_node
+                                                .is_some_and(|n| {
+                                                    n < self.browser.active().doc.nodes.len()
+                                                }) {
+                                                46.0
+                                            } else {
+                                                8.0
+                                            };
+                                            if py >= dt_layout.body.y + banner_off {
+                                                let rel_y = (py - (dt_layout.body.y + banner_off))
+                                                    + self.devtools.scroll_y;
+                                                let row_idx = (rel_y / 20.0) as usize;
+                                                let nodes = build_dom_inspector_nodes(
+                                                    &self.browser.active().doc,
+                                                    240,
+                                                );
+                                                if let Some((nid, _, _)) = nodes.get(row_idx) {
+                                                    self.devtools.picked_node = Some(*nid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if let Some(win) = &self.window {
                             win.request_redraw();
@@ -444,6 +534,39 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     UiAction::Viewport => {
                         self.ui.url_focused = false;
                         self.ui.url_selected_all = false;
+                        self.devtools.repl_focused = false;
+                        if self.devtools.picker_active {
+                            let doc_x = mx - tb.viewport.x;
+                            let vp_y = my - tb.viewport.y;
+                            let scroll_y = self.browser.active().scroll_y;
+                            if let Some(nid) = self
+                                .browser
+                                .active()
+                                .layout
+                                .boxes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| {
+                                    b.node_id != 0 && {
+                                        let y = if b.fixed { vp_y } else { vp_y + scroll_y };
+                                        b.clip.map(|c| c.contains(doc_x, y)).unwrap_or(true)
+                                            && b.rect.contains(doc_x, y)
+                                    }
+                                })
+                                .max_by_key(|(idx, b)| ((b.z_index, b.layer_tier), *idx))
+                                .map(|(_, b)| b.node_id)
+                            {
+                                self.devtools.picked_node = Some(nid);
+                            }
+                            self.devtools.picker_active = false;
+                            self.devtools.hovered_pick_rect = None;
+                            self.devtools.active_tab = DevToolsTab::Elements;
+                            self.devtools.scroll_y = 0.0;
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                            return;
+                        }
                         let has_dl = self.browser.active().pending_download.is_some();
                         if has_dl && tb.download_bar_rect().contains(mx, my) {
                             if tb.download_save_rect().contains(mx, my) {
@@ -544,10 +667,15 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 if let Some(dt_layout) = &tb.devtools {
                     if dt_layout.panel.contains(mx, my) {
                         let tab = self.browser.active();
+                        let net_count = tab
+                            .network_log
+                            .iter()
+                            .filter(|e| self.devtools.network_filter.matches(e))
+                            .count();
                         let max_h = devtools_content_height(
                             self.devtools.active_tab,
                             &tab.doc,
-                            tab.network_log.len(),
+                            net_count,
                             tab.console_logs.len(),
                         );
                         self.devtools.scroll_by(dy, max_h, dt_layout.body.height);
@@ -648,6 +776,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f"))
                 {
                     self.ui.url_focused = false;
+                    self.devtools.repl_focused = false;
                     if self.browser.active().forms.focused.is_some() {
                         let (vw, vh) = self.viewport_dims();
                         self.browser.active_mut().forms.focused = None;
@@ -679,6 +808,21 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 }
                 if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
                 {
+                    if self.devtools.open
+                        && self.devtools.active_tab == DevToolsTab::Console
+                        && self.devtools.repl_focused
+                        && self.devtools.repl_input.is_empty()
+                        && !self.devtools.last_repl_output.is_empty()
+                    {
+                        if self.ui.copy_text(&self.devtools.last_repl_output) {
+                            self.browser.active_mut().status_text =
+                                "Copied REPL output".to_string();
+                        }
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
                     if let Some(fid) = self.browser.active().forms.focused {
                         if let Some(ft) = self.browser.active().forms.focused_copy_text() {
                             if self.ui.copy_text(&ft) {
@@ -725,14 +869,18 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         return;
                     }
-                    if let Some(ft) = self.browser.active().forms.focused_copy_text() {
-                        let _ = self.ui.copy_text(&ft);
-                        if self.browser.active_mut().forms.clear_focused() {
-                            let (vw, vh) = self.viewport_dims();
-                            self.browser.relayout(&self.fonts, vw, vh);
-                        }
-                        if let Some(win) = &self.window {
-                            win.request_redraw();
+                    if let Some(fid) = self.browser.active().forms.focused {
+                        if let Some(ft) = self.browser.active().forms.focused_copy_text() {
+                            let _ = self.ui.copy_text(&ft);
+                            if self.browser.active_mut().forms.clear_focused() {
+                                let (vw, vh) = self.viewport_dims();
+                                self.browser
+                                    .sync_focused_form_input_to_script(fid, &self.fonts, vw, vh);
+                                self.browser.relayout(&self.fonts, vw, vh);
+                            }
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
                         }
                         return;
                     }
@@ -740,6 +888,21 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 }
                 if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
                 {
+                    if self.devtools.open
+                        && self.devtools.active_tab == DevToolsTab::Console
+                        && self.devtools.repl_focused
+                    {
+                        if let Some(pasted) = self.ui.paste_text(false) {
+                            let next_len = self.devtools.repl_input.len() + pasted.len();
+                            if next_len <= 1024 {
+                                self.devtools.repl_input.push_str(&pasted);
+                            }
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        return;
+                    }
                     if self.ui.url_focused {
                         if let Some(pasted) = self.ui.paste_text(false) {
                             self.ui.push_text(&pasted);
@@ -760,6 +923,8 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         if let Some(pasted) = self.ui.paste_text(allow_nl) {
                             if self.browser.active_mut().forms.push_text_to_focused(&pasted) {
                                 let (vw, vh) = self.viewport_dims();
+                                self.browser
+                                    .sync_focused_form_input_to_script(fid, &self.fonts, vw, vh);
                                 self.browser.relayout(&self.fonts, vw, vh);
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
@@ -781,6 +946,53 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             }
                         }
                         return;
+                    }
+                    return;
+                }
+                if self.devtools.open
+                    && self.devtools.active_tab == DevToolsTab::Console
+                    && self.devtools.repl_focused
+                    && !self.ui.url_focused
+                    && self.browser.active().forms.focused.is_none()
+                {
+                    let (vw, vh) = self.viewport_dims();
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            let code = std::mem::take(&mut self.devtools.repl_input);
+                            if !code.trim().is_empty() {
+                                self.devtools.last_repl_output =
+                                    self.browser.eval_console_repl(&code, &self.fonts, vw, vh);
+                            }
+                            self.sync_window_and_redraw();
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            self.devtools.repl_focused = false;
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.devtools.repl_input.pop();
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        _ => {
+                            if !ctrl && !alt {
+                                if let Some(txt) = &event.text {
+                                    let printable: String =
+                                        txt.chars().filter(|c| !c.is_control()).collect();
+                                    if !printable.is_empty()
+                                        && self.devtools.repl_input.len() + printable.len() <= 1024
+                                    {
+                                        self.devtools.repl_input.push_str(&printable);
+                                        if let Some(win) = &self.window {
+                                            win.request_redraw();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     return;
                 }
@@ -904,6 +1116,12 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     match &event.logical_key {
                         Key::Named(NamedKey::Space) if is_checkbox => {
                             self.browser.active_mut().forms.toggle_checkbox(focused_id);
+                            self.browser.sync_focused_form_input_to_script(
+                                focused_id,
+                                &self.fonts,
+                                vw,
+                                vh,
+                            );
                             self.browser.relayout(&self.fonts, vw, vh);
                             if let Some(win) = &self.window {
                                 win.request_redraw();
@@ -924,6 +1142,8 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         Key::Named(NamedKey::Backspace) => {
                             if self.browser.active_mut().forms.backspace_focused() {
+                                self.browser
+                                    .sync_focused_form_input_to_script(focused_id, &self.fonts, vw, vh);
                                 self.browser.relayout(&self.fonts, vw, vh);
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
@@ -940,6 +1160,12 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                     if !printable.is_empty()
                                         && self.browser.active_mut().forms.push_text_to_focused(&printable)
                                     {
+                                        self.browser.sync_focused_form_input_to_script(
+                                            focused_id,
+                                            &self.fonts,
+                                            vw,
+                                            vh,
+                                        );
                                         self.browser.relayout(&self.fonts, vw, vh);
                                         if let Some(win) = &self.window {
                                             win.request_redraw();
@@ -1093,8 +1319,13 @@ fn run_headless_check(target: &str) -> Result<(), String> {
                     CookieJar::new(),
                     std::collections::HashMap::new(),
                 );
-                for src in &scripts {
-                    rt.eval_script(src);
+                rt.set_style_context(external_css.clone(), 1120.0, 760.0);
+                for (src, is_module) in &scripts {
+                    if *is_module {
+                        rt.eval_module_script(src);
+                    } else {
+                        rt.eval_script(src);
+                    }
                 }
                 rt.dispatch_dom_content_loaded();
                 let mut h = rt.host().borrow_mut();
