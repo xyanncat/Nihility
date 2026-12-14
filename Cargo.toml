@@ -44,3 +44,10 @@ ureq = { version = "3", features = ["gzip"] }
 [features]
 default = []
 h264 = ["dep:openh264"]
+
+# Shrink debug-mode stack frames in Boa VM and html5ever so nested JS DOM/innerHTML parsing fits 2 MiB test/Windows stacks.
+[profile.dev.package.boa_engine]
+opt-level = 2
+
+[profile.dev.package.html5ever]
+opt-level = 2
