@@ -2148,6 +2148,7 @@ const BOOTSTRAP_JS_ENCODING: &str = r##"
     }
     return out;
   }
+  globalThis.__b64FromBytes = __b64FromBytes;
   globalThis.btoa = function(str) {
     var s = String(str), bytes = [];
     for (var i = 0; i < s.length; i++) {
@@ -3068,7 +3069,7 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
     if (!el || el.__ceUpgraded) return;
     el.__ceUpgraded = true;
     __decorateEl(el);
-    try { ctor.call(el); } catch (_e) {}
+    try { ctor.call(el); } catch (e) { console.error('ce error:' + e); }
     if (typeof el.connectedCallback === 'function') {
       try { el.connectedCallback(); } catch (_e) {}
     }
@@ -3672,8 +3673,16 @@ mod tests {
         assert!(h.pending_clipboard_write.is_none());
         assert!(h.console_logs.iter().any(|l| l.message == "pre=true"));
         assert!(h.console_logs.iter().any(|l| l.message == "clip_denied"));
-        assert!(h.console_logs.iter().any(|l| l.message == "7a=true,true,true,true,true,true,true"));
-        assert!(h.console_logs.iter().any(|l| l.message == "msg=https://github.com:ok"));
+        assert!(
+            h.console_logs.iter().any(|l| l.message == "7a=true,true,true,true,true,true,true"),
+            "unexpected logs in 7a test: {:?}",
+            h.console_logs
+        );
+        assert!(
+            h.console_logs.iter().any(|l| l.message == "msg=https://github.com:ok"),
+            "missing message event log: {:?}",
+            h.console_logs
+        );
     }
 
     #[test]
@@ -3712,10 +3721,13 @@ mod tests {
             "#,
         );
         let h = rt.host().borrow();
-        assert!(h
-            .console_logs
-            .iter()
-            .any(|l| l.message == "7c=true,ended,true"));
+        assert!(
+            h.console_logs
+                .iter()
+                .any(|l| l.message == "7c=true,ended,true"),
+            "unexpected logs in 7c test: {:?}",
+            h.console_logs
+        );
         assert!(h
             .pending_media_cmds
             .iter()

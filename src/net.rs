@@ -1383,7 +1383,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.11 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v1.0 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 

@@ -2796,8 +2796,12 @@ mod tests {
             800.0,
             600.0,
         );
-        let logs = &browser.tabs[0].script.as_ref().unwrap().host().borrow().console_logs;
-        assert!(logs.iter().any(|l| l.message == "oauth=https://github.com:good123"));
+        let logs = &browser.tabs[0].console_logs;
+        assert!(
+            logs.iter().any(|l| l.message == "oauth=https://github.com:good123"),
+            "unexpected oauth logs: {:?}",
+            logs
+        );
         assert!(!logs.iter().any(|l| l.message.contains("bad")));
     }
 }
