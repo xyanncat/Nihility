@@ -143,6 +143,20 @@ pub enum FontFamilyKind {
     Monospace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub color: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearGradient {
+    pub top: Color,
+    pub bottom: Color,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
@@ -155,11 +169,15 @@ pub struct ComputedStyle {
     pub box_sizing: BoxSizingKind,
     pub color: Color,
     pub background_color: Color,
+    pub background_gradient: Option<LinearGradient>,
     pub border_color: Color,
     pub border_width: Edges,
     pub border_radius: f32,
+    pub box_shadow: Option<BoxShadow>,
     pub opacity: f32,
     pub overflow_hidden: bool,
+    pub overflow_scroll: bool,
+    pub transform_offset: (f32, f32),
     pub margin: Edges,
     pub margin_auto_left: bool,
     pub margin_auto_right: bool,
@@ -202,11 +220,15 @@ impl Default for ComputedStyle {
             box_sizing: BoxSizingKind::ContentBox,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
+            background_gradient: None,
             border_color: Color::TRANSPARENT,
             border_width: Edges::default(),
             border_radius: 0.0,
+            box_shadow: None,
             opacity: 1.0,
             overflow_hidden: false,
+            overflow_scroll: false,
+            transform_offset: (0.0, 0.0),
             margin: Edges::default(),
             margin_auto_left: false,
             margin_auto_right: false,
@@ -243,6 +265,8 @@ struct SimpleSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
+    pseudo_disabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +284,10 @@ impl Selector {
             if part.id.is_some() {
                 ids += 1;
             }
-            classes += part.classes.len() as u32;
+            classes += part.classes.len() as u32 + part.attrs.len() as u32;
+            if part.pseudo_disabled {
+                classes += 1;
+            }
             if part.tag.is_some() {
                 tags += 1;
             }
@@ -472,6 +499,19 @@ fn matches_simple(el: &ElementData, sel: &SimpleSelector) -> bool {
             return false;
         }
     }
+    for (attr_k, expected) in &sel.attrs {
+        let Some(actual) = el.attr(attr_k) else {
+            return false;
+        };
+        if let Some(want) = expected {
+            if actual != want {
+                return false;
+            }
+        }
+    }
+    if sel.pseudo_disabled && el.attr("disabled").is_none() {
+        return false;
+    }
     true
 }
 
@@ -619,6 +659,8 @@ fn parse_selector(input: &str) -> Option<Selector> {
                 tag: None,
                 id: None,
                 classes: Vec::new(),
+                attrs: Vec::new(),
+                pseudo_disabled: false,
             });
             continue;
         }
@@ -638,11 +680,29 @@ fn parse_simple_selector(token: &str) -> Option<SimpleSelector> {
             tag: Some("html".to_string()),
             id: None,
             classes: Vec::new(),
+            attrs: Vec::new(),
+            pseudo_disabled: false,
         });
     }
+    let pseudo_disabled = token.to_ascii_lowercase().contains(":disabled");
     // Strip pseudo-classes like `a:hover` or `li:first-child` cleanly without failing whole selector.
-    let base = token.split(':').next().unwrap_or("").trim();
-    if base.is_empty() || base.contains('[') {
+    let mut head = token.split(':').next().unwrap_or("").trim();
+    let mut attrs = Vec::new();
+    if let Some(open_idx) = head.find('[') {
+        let close_rel = head[open_idx..].find(']')?;
+        let inside = head[open_idx + 1..open_idx + close_rel].trim();
+        if let Some((k, v)) = inside.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !key.is_empty() {
+                attrs.push((key, Some(val)));
+            }
+        } else if !inside.is_empty() {
+            attrs.push((inside.to_ascii_lowercase(), None));
+        }
+        head = head[..open_idx].trim();
+    }
+    if head.is_empty() && attrs.is_empty() && !pseudo_disabled {
         return None;
     }
 
@@ -652,7 +712,7 @@ fn parse_simple_selector(token: &str) -> Option<SimpleSelector> {
 
     let mut mode = 't';
     let mut buf = String::new();
-    for ch in base.chars() {
+    for ch in head.chars() {
         if ch == '#' || ch == '.' {
             flush_selector_part(mode, &buf, &mut tag, &mut id, &mut classes);
             buf.clear();
@@ -663,10 +723,17 @@ fn parse_simple_selector(token: &str) -> Option<SimpleSelector> {
     }
     flush_selector_part(mode, &buf, &mut tag, &mut id, &mut classes);
 
-    if tag.is_none() && id.is_none() && classes.is_empty() {
+    if tag.is_none() && id.is_none() && classes.is_empty() && attrs.is_empty() && !pseudo_disabled
+    {
         None
     } else {
-        Some(SimpleSelector { tag, id, classes })
+        Some(SimpleSelector {
+            tag,
+            id,
+            classes,
+            attrs,
+            pseudo_disabled,
+        })
     }
 }
 
@@ -978,9 +1045,27 @@ fn apply_declaration_value(
                 style.color = c;
             }
         }
-        "background" | "background-color" => {
-            if let Some(c) = parse_color(v) {
-                style.background_color = c;
+        "background" | "background-color" | "background-image" => {
+            if let Some(grad) = parse_linear_gradient(v) {
+                style.background_gradient = Some(grad);
+                style.background_color = grad.top;
+            } else if name != "background-image" {
+                if let Some(c) = parse_color(v) {
+                    style.background_color = c;
+                    style.background_gradient = None;
+                }
+            }
+        }
+        "box-shadow" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.box_shadow = None;
+            } else if let Some(sh) = parse_box_shadow(v, style.font_size) {
+                style.box_shadow = Some(sh);
+            }
+        }
+        "transform" => {
+            if let Some(off) = parse_transform_translate(v, style.font_size) {
+                style.transform_offset = off;
             }
         }
         "border-color" => {
@@ -1023,7 +1108,8 @@ fn apply_declaration_value(
         }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower = v.to_ascii_lowercase();
-            style.overflow_hidden = matches!(lower.as_str(), "hidden" | "clip" | "scroll" | "auto");
+            style.overflow_scroll = matches!(lower.as_str(), "scroll" | "auto");
+            style.overflow_hidden = matches!(lower.as_str(), "hidden" | "clip") || style.overflow_scroll;
         }
         "border-top" | "border-bottom" => {
             for part in v.split_whitespace() {
@@ -1510,6 +1596,180 @@ pub fn parse_color(raw: &str) -> Option<Color> {
     })
 }
 
+fn parse_signed_px(token: &str, font_size: f32) -> Option<f32> {
+    parse_px(token, font_size).or_else(|| {
+        parse_signed_length(token, font_size).and_then(|l| match l {
+            Length::Px(x) => Some(x),
+            _ => None,
+        })
+    })
+}
+
+fn split_css_func_args(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= inner.len() {
+        let tail = inner[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+fn parse_linear_gradient(raw: &str) -> Option<LinearGradient> {
+    let idx = raw.to_ascii_lowercase().find("linear-gradient(")?;
+    let rest = &raw[idx + "linear-gradient(".len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let parts = split_css_func_args(&rest[..end?]);
+    let mut colors = Vec::new();
+    for p in parts {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut p_depth = 0usize;
+        for ch in p.chars() {
+            if ch == '(' {
+                p_depth += 1;
+                cur.push(ch);
+            } else if ch == ')' {
+                p_depth = p_depth.saturating_sub(1);
+                cur.push(ch);
+            } else if ch.is_whitespace() && p_depth == 0 {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push(cur);
+        }
+        if let Some(c) = tokens.first().and_then(|t| parse_color(t)) {
+            colors.push(c);
+        }
+    }
+    if colors.len() >= 2 {
+        Some(LinearGradient {
+            top: colors[0],
+            bottom: *colors.last()?,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_box_shadow(raw: &str, font_size: f32) -> Option<BoxShadow> {
+    let args = split_css_func_args(raw);
+    let first = args.first()?.trim();
+    let mut nums = Vec::new();
+    let mut color = None;
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in first.chars() {
+        if ch == '(' {
+            depth += 1;
+            cur.push(ch);
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            cur.push(ch);
+        } else if ch.is_whitespace() && depth == 0 {
+            if !cur.is_empty() {
+                if let Some(c) = parse_color(&cur) {
+                    color = Some(c);
+                } else if let Some(px) = parse_signed_px(&cur, font_size) {
+                    nums.push(px);
+                }
+                cur.clear();
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        if let Some(c) = parse_color(&cur) {
+            color = Some(c);
+        } else if let Some(px) = parse_signed_px(&cur, font_size) {
+            nums.push(px);
+        }
+    }
+    if nums.len() >= 2 {
+        Some(BoxShadow {
+            offset_x: nums[0].clamp(-64.0, 64.0),
+            offset_y: nums[1].clamp(-64.0, 64.0),
+            blur: nums.get(2).copied().unwrap_or(0.0).clamp(0.0, 48.0),
+            color: color.unwrap_or(Color::rgba(0, 0, 0, 96)),
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_transform_translate(raw: &str, font_size: f32) -> Option<(f32, f32)> {
+    let lower = raw.to_ascii_lowercase();
+    let mut tx = 0.0_f32;
+    let mut ty = 0.0_f32;
+    let mut matched = false;
+    if let Some(i) = lower.find("translate(") {
+        let rest = &lower[i + 10..];
+        if let Some(end) = rest.find(')') {
+            let mut it = rest[..end].split(',');
+            if let Some(x) = it.next().and_then(|s| parse_signed_px(s.trim(), font_size)) {
+                tx = x.clamp(-2000.0, 2000.0);
+                matched = true;
+            }
+            if let Some(y) = it.next().and_then(|s| parse_signed_px(s.trim(), font_size)) {
+                ty = y.clamp(-2000.0, 2000.0);
+            }
+        }
+    }
+    if let Some(i) = lower.find("translatex(") {
+        let rest = &lower[i + 11..];
+        if let Some(end) = rest.find(')') {
+            if let Some(x) = parse_signed_px(rest[..end].trim(), font_size) {
+                tx = x.clamp(-2000.0, 2000.0);
+                matched = true;
+            }
+        }
+    }
+    if let Some(i) = lower.find("translatey(") {
+        let rest = &lower[i + 11..];
+        if let Some(end) = rest.find(')') {
+            if let Some(y) = parse_signed_px(rest[..end].trim(), font_size) {
+                ty = y.clamp(-2000.0, 2000.0);
+                matched = true;
+            }
+        }
+    }
+    matched.then_some((tx, ty))
+}
+
 fn parse_hex_color(hex: &str) -> Option<Color> {
     let b = hex.as_bytes();
     match b.len() {
@@ -1726,5 +1986,31 @@ mod tests {
         assert_eq!(st.border_radius, 12.0);
         assert_eq!(st.opacity, 0.5);
         assert!(st.overflow_hidden);
+        assert!(!st.overflow_scroll);
+    }
+
+    #[test]
+    fn parses_box_shadow_gradient_attr_selector_and_overflow_scroll() {
+        let html = r#"<html><head><style>
+            [data-pane="chat"] { box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.5); background: linear-gradient(180deg, #112233, #445566); overflow: auto; transform: translate(6px, 4px); }
+            button:disabled { opacity: 0.4; }
+        </style></head><body><div id="p" data-pane="chat">msg</div><button id="b" disabled>x</button></body></html>"#;
+        let doc = crate::dom::parse_html(html);
+        let p_id = doc.find_by_id("p").unwrap();
+        let b_id = doc.find_by_id("b").unwrap();
+        let styles = compute_styles(&doc, &[]);
+        let ps = styles.get(p_id);
+        assert!(ps.overflow_scroll);
+        assert!(ps.overflow_hidden);
+        assert!(ps.box_shadow.is_some());
+        assert_eq!(
+            ps.background_gradient,
+            Some(LinearGradient {
+                top: Color::rgb(0x11, 0x22, 0x33),
+                bottom: Color::rgb(0x44, 0x55, 0x66)
+            })
+        );
+        assert_eq!(ps.transform_offset, (6.0, 4.0));
+        assert!((styles.get(b_id).opacity - 0.4).abs() < 0.01);
     }
 }

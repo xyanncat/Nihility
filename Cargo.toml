@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "0.11.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -30,6 +30,7 @@ softbuffer = "0.4"
 symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 taffy = "0.10"
 url = "2"
+vp9dec = "0.1"
 wasmi = "2.0"
 winit = "0.30"
 

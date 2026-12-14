@@ -7,7 +7,7 @@ use crate::style::{Color, Display, PositionKind, StyleTree};
 pub const DEVTOOLS_DEFAULT_HEIGHT: f32 = 250.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const REPL_BAR_HEIGHT: f32 = 26.0;
-const NET_FILTER_BAR_HEIGHT: f32 = 26.0;
+pub const NET_FILTER_BAR_HEIGHT: f32 = 26.0;
 pub const ELEM_BANNER_HEIGHT: f32 = 46.0;
 
 const PANEL_BG: Color = Color::rgb(13, 15, 22);
@@ -27,6 +27,37 @@ pub enum DevToolsTab {
     Elements,
     Network,
     Console,
+    Perf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageTimings {
+    pub fetch_ms: u32,
+    pub parse_ms: u32,
+    pub style_ms: u32,
+    pub layout_ms: u32,
+    pub js_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptSourceInfo {
+    pub label: String,
+    pub bytes: usize,
+    pub is_module: bool,
+}
+
+pub fn format_network_entry_as_curl(entry: &NetworkEntry) -> String {
+    let clean_url: String = entry
+        .url
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect();
+    let escaped = clean_url.replace('\'', "'\\''");
+    if entry.kind.trim() == "POST" {
+        format!("curl -sS -X POST '{escaped}'")
+    } else {
+        format!("curl -sS '{escaped}'")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +200,7 @@ pub struct DevToolsLayout {
     pub tab_elements: Rect,
     pub tab_network: Rect,
     pub tab_console: Rect,
+    pub tab_perf: Rect,
     pub clear_btn: Rect,
     pub close_btn: Rect,
     pub body: Rect,
@@ -195,6 +227,7 @@ impl DevToolsLayout {
         let tab_elements = Rect { x: 64.0, y: y0 + 3.0, width: 80.0, height: 24.0 };
         let tab_network = Rect { x: 148.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
         let tab_console = Rect { x: 234.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
+        let tab_perf = Rect { x: 320.0, y: y0 + 3.0, width: 64.0, height: 24.0 };
         let close_btn = Rect {
             x: (safe_w - 34.0).max(8.0),
             y: y0 + 3.0,
@@ -241,6 +274,7 @@ impl DevToolsLayout {
             tab_elements,
             tab_network,
             tab_console,
+            tab_perf,
             clear_btn,
             close_btn,
             body,
@@ -258,6 +292,8 @@ impl DevToolsLayout {
             DevToolsAction::SwitchTab(DevToolsTab::Network)
         } else if self.tab_console.contains(px, py) {
             DevToolsAction::SwitchTab(DevToolsTab::Console)
+        } else if self.tab_perf.contains(px, py) {
+            DevToolsAction::SwitchTab(DevToolsTab::Perf)
         } else if self.clear_btn.contains(px, py) {
             DevToolsAction::Clear
         } else if self.close_btn.contains(px, py) {
@@ -331,12 +367,14 @@ pub fn devtools_content_height(
     doc: &Document,
     network_len: usize,
     console_len: usize,
+    sources_len: usize,
 ) -> f32 {
     let row_h = 20.0;
     let (count, extra) = match tab {
         DevToolsTab::Elements => (build_dom_inspector_lines(doc, 240).len(), ELEM_BANNER_HEIGHT),
         DevToolsTab::Network => (network_len.max(1), NET_FILTER_BAR_HEIGHT),
         DevToolsTab::Console => (console_len.max(1), REPL_BAR_HEIGHT + 8.0),
+        DevToolsTab::Perf => ((sources_len + 7).max(7), 0.0),
     };
     (count as f32) * row_h + 16.0 + extra
 }
@@ -351,6 +389,8 @@ pub fn paint_devtools_drawer(
     styles: &StyleTree,
     network_log: &[NetworkEntry],
     console_logs: &[ConsoleEntry],
+    timings: &PageTimings,
+    script_sources: &[ScriptSourceInfo],
     shield: &ShieldState,
     cursor_pos: (f32, f32),
 ) {
@@ -416,13 +456,21 @@ pub fn paint_devtools_drawer(
         state.active_tab == DevToolsTab::Console,
         cursor_pos,
     );
+    draw_tab_btn(
+        canvas,
+        fonts,
+        layout.tab_perf,
+        "Perf",
+        state.active_tab == DevToolsTab::Perf,
+        cursor_pos,
+    );
 
-    if layout.panel.width > 540.0 {
+    if layout.panel.width > 610.0 {
         let summary = format!("Shield blocked: {}", shield.total_blocked());
         canvas.draw_text(
             fonts,
             &summary,
-            326.0,
+            394.0,
             layout.panel.y + 8.0,
             TextStyle {
                 font_size: 12.0,
@@ -584,7 +632,7 @@ pub fn paint_devtools_drawer(
                         continue;
                     }
                     let col = if entry.blocked { TEXT_ERR } else { TEXT_OK };
-                    let tag = format!("[{:>3} | {:<10}]", entry.kind, truncate_str(&entry.status, 18));
+                    let tag = format!("[{:>3} | {:<10}] [cURL]", entry.kind, truncate_str(&entry.status, 18));
                     canvas.draw_text(
                         fonts,
                         &tag,
@@ -686,6 +734,85 @@ pub fn paint_devtools_drawer(
                     mono: true,
                 },
             );
+        }
+        DevToolsTab::Perf => {
+            canvas.set_clip(layout.body);
+            let start_y = layout.body.y + 8.0 - state.scroll_y;
+            let metrics = [
+                ("Fetch", timings.fetch_ms, Color::rgb(96, 165, 250)),
+                ("Parse", timings.parse_ms, Color::rgb(52, 211, 153)),
+                ("Style", timings.style_ms, Color::rgb(167, 139, 250)),
+                ("Layout", timings.layout_ms, Color::rgb(251, 191, 36)),
+                ("JS Eval", timings.js_ms, Color::rgb(244, 114, 182)),
+            ];
+            let max_ms = metrics.iter().map(|(_, m, _)| *m).max().unwrap_or(1).max(1) as f32;
+            for (idx, (name, ms, bar_col)) in metrics.into_iter().enumerate() {
+                let y = start_y + idx as f32 * row_h;
+                if y + row_h < layout.body.y || y > layout.body.y + layout.body.height {
+                    continue;
+                }
+                let lbl = format!("{name:<8} {:>5} ms", ms);
+                canvas.draw_text(
+                    fonts,
+                    &lbl,
+                    12.0,
+                    y,
+                    TextStyle {
+                        font_size: 12.0,
+                        color: TEXT_MAIN,
+                        bold: true,
+                        mono: true,
+                    },
+                );
+                let bar_w = ((ms as f32 / max_ms) * 180.0).max(2.0);
+                canvas.fill_rounded_rect(
+                    Rect {
+                        x: 156.0,
+                        y: y + 4.0,
+                        width: bar_w,
+                        height: 10.0,
+                    },
+                    3.0,
+                    bar_col,
+                );
+            }
+            let hdr_y = start_y + 5.0 * row_h + 6.0;
+            canvas.draw_text(
+                fonts,
+                &format!("Script Sources ({}):", script_sources.len()),
+                12.0,
+                hdr_y,
+                TextStyle {
+                    font_size: 12.0,
+                    color: TEXT_MUTED,
+                    bold: true,
+                    mono: false,
+                },
+            );
+            for (idx, src) in script_sources.iter().enumerate() {
+                let y = hdr_y + (idx as f32 + 1.0) * row_h;
+                if y + row_h < layout.body.y || y > layout.body.y + layout.body.height {
+                    continue;
+                }
+                let kind_tag = if src.is_module { "ESM" } else { "JS " };
+                let row_txt = format!(
+                    "[{kind_tag} | {:>7} B] {}",
+                    src.bytes,
+                    truncate_str(&src.label, 96)
+                );
+                canvas.draw_text(
+                    fonts,
+                    &row_txt,
+                    16.0,
+                    y,
+                    TextStyle {
+                        font_size: 12.0,
+                        color: TEXT_MAIN,
+                        bold: false,
+                        mono: true,
+                    },
+                );
+            }
         }
     }
 
@@ -821,5 +948,17 @@ mod tests {
             layout.hit_test(layout.pick_btn.x + 4.0, layout.pick_btn.y + 4.0),
             DevToolsAction::TogglePicker
         );
+        assert_eq!(
+            layout.hit_test(layout.tab_perf.x + 4.0, layout.tab_perf.y + 4.0),
+            DevToolsAction::SwitchTab(DevToolsTab::Perf)
+        );
+        let curl = format_network_entry_as_curl(&NetworkEntry {
+            kind: "POST",
+            status: "200".to_string(),
+            blocked: false,
+            url: "https://example.com/a?x='1'\n".to_string(),
+        });
+        assert_eq!(curl, "curl -sS -X POST 'https://example.com/a?x='\\''1'\\'''");
+        assert!(devtools_content_height(DevToolsTab::Perf, &doc, 0, 0, 2) >= 150.0);
     }
 }

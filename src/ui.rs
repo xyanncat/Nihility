@@ -7,6 +7,7 @@ use crate::paint::{paint_document, Canvas, FontEngine, RgbaSprite, TextStyle};
 use crate::style::Color;
 
 pub const MAX_PASTE_BYTES: usize = 16 * 1024;
+pub const MAX_COPY_BYTES: usize = 64 * 1024;
 pub const MAX_FIND_BYTES: usize = 512;
 
 pub const TABBAR_HEIGHT: f32 = 34.0;
@@ -314,6 +315,10 @@ impl UiState {
     }
 
     pub fn sanitize_clipboard_text(raw: &str, allow_newlines: bool) -> String {
+        Self::sanitize_clipboard_bounded(raw, allow_newlines, MAX_PASTE_BYTES)
+    }
+
+    fn sanitize_clipboard_bounded(raw: &str, allow_newlines: bool, max_bytes: usize) -> String {
         let mut out = String::new();
         for ch in raw.chars() {
             if ch == '\r' {
@@ -322,7 +327,7 @@ impl UiState {
             if ch.is_control() && !(allow_newlines && ch == '\n') {
                 continue;
             }
-            if out.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+            if out.len() + ch.len_utf8() > max_bytes {
                 break;
             }
             out.push(ch);
@@ -340,7 +345,7 @@ impl UiState {
     }
 
     pub fn copy_text(&mut self, text: &str) -> bool {
-        let clean = Self::sanitize_clipboard_text(text, true);
+        let clean = Self::sanitize_clipboard_bounded(text, true, MAX_COPY_BYTES);
         let Some(cb) = self.ensure_clipboard() else {
             return false;
         };
@@ -716,6 +721,8 @@ pub fn render_browser_frame(
                 &tab.styles,
                 &tab.network_log,
                 &tab.console_logs,
+                &tab.timings,
+                &tab.script_sources,
                 &browser.shield,
                 ui.cursor_pos,
             );

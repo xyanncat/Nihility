@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use url::Url;
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, Val, ValType};
 
-pub const MAX_JS_LOOP_ITERATIONS: u64 = 200_000;
+pub const MAX_JS_LOOP_ITERATIONS: u64 = 2_000_000;
 pub const MAX_JS_STACK_SIZE: usize = 256;
-pub const MAX_JS_SCRIPT_BYTES: usize = 512 * 1024;
+pub const MAX_JS_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WASM_FUEL: u64 = 500_000;
 pub const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TIMERS: usize = 32;
@@ -37,6 +37,8 @@ pub const MAX_STORAGE_ENTRIES: usize = 256;
 pub const MAX_INFLIGHT_JS_FETCH: usize = 4;
 pub const MAX_CANVAS_COUNT: usize = 16;
 pub const MAX_CANVAS_DIM: usize = 1920;
+pub const MAX_WINDOW_OPENS_PER_TICK: usize = 4;
+pub const MAX_CLIPBOARD_JS_BYTES: usize = 64 * 1024;
 
 type FetchThreadOutcome = Result<Result<ResourceResponse, (Url, BlockReason)>, String>;
 type FetchCompletedEntry = (u16, Vec<(String, String)>, String);
@@ -62,6 +64,12 @@ struct WasmSlot {
 #[derive(Debug, Clone)]
 pub enum JsMediaCommand {
     Load { node_id: NodeId, src: String },
+    LoadBytes {
+        node_id: NodeId,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    AudioCue { bytes: Vec<u8>, gain: f32 },
     Play { node_id: NodeId },
     Pause { node_id: NodeId },
     Seek { node_id: NodeId, time_secs: f32 },
@@ -89,6 +97,11 @@ pub struct ScriptHostState {
     pub media_status: HashMap<NodeId, (f32, f32, bool, bool)>,
     pub cookie_writes: Vec<(Option<Url>, String)>,
     pub canvas_sprites: HashMap<NodeId, Arc<RgbaSprite>>,
+    pub pending_window_opens: Vec<Url>,
+    pub pending_opener_msgs: Vec<(String, String)>,
+    pub pending_clipboard_write: Option<String>,
+    user_activation_until: Option<Instant>,
+    mse_buffers: HashMap<NodeId, Vec<u8>>,
     next_timer_id: i32,
     inflight_fetches: Vec<InflightJsFetch>,
     completed_fetches: HashMap<i32, Result<FetchCompletedEntry, String>>,
@@ -135,6 +148,11 @@ impl TabScriptRuntime {
             media_status: HashMap::new(),
             cookie_writes: Vec::new(),
             canvas_sprites: HashMap::new(),
+            pending_window_opens: Vec::new(),
+            pending_opener_msgs: Vec::new(),
+            pending_clipboard_write: None,
+            user_activation_until: None,
+            mse_buffers: HashMap::new(),
             next_timer_id: 1,
             inflight_fetches: Vec::new(),
             completed_fetches: HashMap::new(),
@@ -164,6 +182,7 @@ impl TabScriptRuntime {
             BOOTSTRAP_JS_DOM,
             &build_nav_bootstrap_js(&current_url),
             BOOTSTRAP_JS_NET,
+            BOOTSTRAP_JS_COMPONENTS,
         ] {
             let _ = context.eval(Source::from_bytes(chunk.as_bytes()));
         }
@@ -199,13 +218,17 @@ impl TabScriptRuntime {
         self.eval_script(&bundled);
     }
 
+    pub fn note_user_activation(&mut self) {
+        self.host.borrow_mut().user_activation_until = Some(Instant::now() + Duration::from_secs(2));
+    }
+
     pub fn eval_repl(&mut self, code: &str) -> String {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             return String::new();
         }
         if trimmed.len() > MAX_JS_SCRIPT_BYTES {
-            let msg = "ERR: REPL input exceeds 512 KiB safety cap".to_string();
+            let msg = "ERR: REPL input exceeds 4 MiB safety cap".to_string();
             self.host.borrow_mut().console_logs.push(ConsoleEntry {
                 level: ConsoleLevel::Error,
                 message: msg.clone(),
@@ -250,7 +273,7 @@ impl TabScriptRuntime {
         if source.len() > MAX_JS_SCRIPT_BYTES {
             self.host.borrow_mut().console_logs.push(ConsoleEntry {
                 level: ConsoleLevel::Warn,
-                message: "Skipped oversized JS script (> 512 KiB limit)".to_string(),
+                message: "Skipped oversized JS script (> 4 MiB limit)".to_string(),
             });
             return;
         }
@@ -269,10 +292,25 @@ impl TabScriptRuntime {
     }
 
     pub fn dispatch_dom_content_loaded(&mut self) {
-        self.eval_script("__nih_dispatch_doc('DOMContentLoaded');");
+        self.eval_script(
+            "if (globalThis.customElements) globalThis.customElements.upgrade(document); __nih_dispatch_doc('DOMContentLoaded');",
+        );
+    }
+
+    pub fn dispatch_window_message(&mut self, origin: &str, json_payload: &str) {
+        let origin_json = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
+        let data_json = if serde_json::from_str::<serde_json::Value>(json_payload).is_ok() {
+            json_payload.to_string()
+        } else {
+            serde_json::to_string(json_payload).unwrap_or_else(|_| "null".to_string())
+        };
+        let code = format!("__nih_dispatch_message({origin_json}, {data_json});");
+        self.eval_script(&code);
     }
 
     pub fn dispatch_node_event(&mut self, node_id: NodeId, event_name: &str) -> bool {
+        self.host.borrow_mut().user_activation_until =
+            Some(Instant::now() + Duration::from_secs(2));
         let code = format!(
             "__nih_dispatch({}, {:?});",
             node_id, event_name
@@ -551,6 +589,7 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_get_computed_style", 1, native_get_computed_style),
         ("__nih_get_text", 1, native_get_text),
         ("__nih_set_text", 2, native_set_text),
+        ("__nih_get_html", 1, native_get_html),
         ("__nih_set_html", 2, native_set_html),
         ("__nih_get_attr", 2, native_get_attr),
         ("__nih_set_attr", 3, native_set_attr),
@@ -583,7 +622,11 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_ws_close", 3, native_ws_close),
         ("__nih_media_cmd", 4, native_media_cmd),
         ("__nih_media_info", 1, native_media_info),
+        ("__nih_audio_cue", 2, native_audio_cue),
         ("__nih_canvas_op", 8, native_canvas_op),
+        ("__nih_window_open", 1, native_window_open),
+        ("__nih_post_opener", 2, native_post_opener),
+        ("__nih_clipboard_write", 1, native_clipboard_write),
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
     ];
@@ -1007,6 +1050,15 @@ fn native_set_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         h.doc.set_text_content(nid, &text);
         h.dom_dirty = true;
         Ok(JsValue::undefined())
+    })
+}
+
+fn native_get_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(nid) = arg_node_id(args, 0, ctx)? else {
+        return Ok(js_string!("").into());
+    };
+    with_bridge(ctx, |h| {
+        Ok(js_string!(h.doc.serialize_inner_html(nid, 256 * 1024)).into())
     })
 }
 
@@ -1497,6 +1549,31 @@ fn native_media_cmd(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                 h.dom_dirty = true;
                 JsMediaCommand::Load { node_id, src: str_arg }
             }
+            "mse_chunk" => {
+                let bytes = crate::image_cache::decode_base64_bounded(&str_arg, 1024 * 1024)
+                    .map_err(|e| JsNativeError::range().with_message(e))?;
+                let buf = h.mse_buffers.entry(node_id).or_default();
+                if buf.len().saturating_add(bytes.len()) > 16 * 1024 * 1024 {
+                    return Err(JsNativeError::range()
+                        .with_message("MediaSource exceeds 16 MiB cap")
+                        .into());
+                }
+                buf.extend_from_slice(&bytes);
+                return Ok(JsValue::undefined());
+            }
+            "mse_commit" => {
+                let Some(bytes) = h.mse_buffers.remove(&node_id) else {
+                    return Ok(JsValue::undefined());
+                };
+                if bytes.is_empty() {
+                    return Ok(JsValue::undefined());
+                }
+                JsMediaCommand::LoadBytes {
+                    node_id,
+                    mime: str_arg,
+                    bytes,
+                }
+            }
             "play" => JsMediaCommand::Play { node_id },
             "pause" => JsMediaCommand::Pause { node_id },
             "seek" if num_arg.is_finite() => JsMediaCommand::Seek {
@@ -1538,6 +1615,25 @@ fn native_media_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
         ctx,
     )
     .into())
+}
+
+fn native_audio_cue(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let b64 = arg_str(args, 0, ctx)?;
+    let raw_gain = args.get_or_undefined(1).to_number(ctx).unwrap_or(1.0);
+    let gain = if raw_gain.is_finite() {
+        raw_gain.clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let bytes = crate::image_cache::decode_base64_bounded(&b64, 4 * 1024 * 1024)
+        .map_err(|e| JsNativeError::range().with_message(e))?;
+    with_bridge(ctx, |h| {
+        if h.pending_media_cmds.len() < 128 && !bytes.is_empty() {
+            h.pending_media_cmds
+                .push(JsMediaCommand::AudioCue { bytes, gain });
+        }
+        Ok(JsValue::undefined())
+    })
 }
 
 fn ensure_canvas_entry(h: &mut ScriptHostState, node_id: NodeId, force_dim: Option<(usize, usize)>) -> bool {
@@ -1618,6 +1714,85 @@ fn canvas_fill_rect_rgba(rgba: &mut [u8], dims: (usize, usize), rect: [f64; 4], 
             blend_rgba_pixel(rgba, cw, ch, px, py, c);
         }
     }
+}
+
+fn native_window_open(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        let active = h
+            .user_activation_until
+            .map(|until| Instant::now() <= until)
+            .unwrap_or(false);
+        if !active || h.pending_window_opens.len() >= MAX_WINDOW_OPENS_PER_TICK {
+            return Ok(JsValue::new(false));
+        }
+        let Ok(target) = h.current_url.join(raw.trim()).or_else(|_| Url::parse(raw.trim())) else {
+            return Ok(JsValue::new(false));
+        };
+        let checker = ShieldState {
+            policy: h.policy.clone(),
+            ..Default::default()
+        };
+        if let Err(reason) = checker.check_viewport_navigation(&h.current_url, &target) {
+            h.blocked_subresources.push((target, reason));
+            return Ok(JsValue::new(false));
+        }
+        if matches!(h.current_url.scheme(), "http" | "https")
+            && !is_private_or_loopback_host(h.current_url.host_str())
+            && is_private_or_loopback_host(target.host_str())
+        {
+            h.blocked_subresources.push((
+                target,
+                BlockReason::UnsafeOriginTransition(
+                    "public origin cannot open private/loopback window".to_string(),
+                ),
+            ));
+            return Ok(JsValue::new(false));
+        }
+        h.pending_window_opens.push(target);
+        Ok(JsValue::new(true))
+    })
+}
+
+fn native_post_opener(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_str(args, 0, ctx)?;
+    let target_origin = arg_str(args, 1, ctx)?;
+    if payload.len() > 256 * 1024 {
+        return Err(JsNativeError::range()
+            .with_message("postMessage payload exceeds 256 KiB limit")
+            .into());
+    }
+    with_bridge(ctx, |h| {
+        if h.pending_opener_msgs.len() < 32 {
+            h.pending_opener_msgs.push((payload, target_origin));
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_clipboard_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        let active = h
+            .user_activation_until
+            .map(|until| Instant::now() <= until)
+            .unwrap_or(false);
+        if !active {
+            return Err(JsNativeError::error()
+                .with_message("NotAllowedError: clipboard requires user gesture")
+                .into());
+        }
+        h.user_activation_until = None;
+        let mut clean = String::new();
+        for ch in text.chars().filter(|&c| c != '\0') {
+            if clean.len() + ch.len_utf8() > MAX_CLIPBOARD_JS_BYTES {
+                break;
+            }
+            clean.push(ch);
+        }
+        h.pending_clipboard_write = Some(clean);
+        Ok(JsValue::undefined())
+    })
 }
 
 fn native_canvas_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -2272,6 +2447,7 @@ const BOOTSTRAP_JS_DOM: &str = r##"
       set: function(v) { __nih_set_text(id, String(v)); __notifyMutations(); }
     });
     Object.defineProperty(el, 'innerHTML', {
+      get: function() { return __nih_get_html(id); },
       set: function(v) { __nih_set_html(id, String(v)); __notifyMutations(); }
     });
     el.getAttribute = function(k) { return __nih_get_attr(id, String(k)); };
@@ -2309,7 +2485,10 @@ const BOOTSTRAP_JS_DOM: &str = r##"
       set: function(v) {
         var s = String(v);
         var tag = __nih_tag_name(id);
-        if (tag === 'AUDIO' || tag === 'VIDEO') { __nih_media_cmd(id, 'load', 0, s); }
+        if (tag === 'AUDIO' || tag === 'VIDEO') {
+          if (globalThis.__nih_mse_attach && s.indexOf('blob:nihility-mse:') === 0) { globalThis.__nih_mse_attach(id, s); }
+          else { __nih_media_cmd(id, 'load', 0, s); }
+        }
         else { __nih_set_attr(id, 'src', s); }
       }
     });
@@ -2328,7 +2507,7 @@ const BOOTSTRAP_JS_DOM: &str = r##"
     Object.defineProperty(el, 'volume', { set: function(v) { var n = Number(v); __nih_media_cmd(id, 'volume', Number.isNaN(n) ? 1 : n, null); } });
     el.canPlayType = function(mime) {
       var m = String(mime || '').toLowerCase();
-      if (m.indexOf('av01') >= 0 || m.indexOf('opus') >= 0 || m.indexOf('webm') >= 0 || m.indexOf('mp4') >= 0 || m.indexOf('mpeg') >= 0 || m.indexOf('ogg') >= 0 || m.indexOf('wav') >= 0 || m.indexOf('flac') >= 0) return 'maybe';
+      if (m.indexOf('av01') >= 0 || m.indexOf('vp9') >= 0 || m.indexOf('vp09') >= 0 || m.indexOf('opus') >= 0 || m.indexOf('webm') >= 0 || m.indexOf('mp4') >= 0 || m.indexOf('mpeg') >= 0 || m.indexOf('ogg') >= 0 || m.indexOf('wav') >= 0 || m.indexOf('flac') >= 0) return 'maybe';
       return '';
     };
     Object.defineProperty(el, 'width', {
@@ -2548,14 +2727,21 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   };
 
   globalThis.navigator = {
-    userAgent: 'Nihility/0.11 (Private; Rust)',
+    userAgent: 'Nihility/1.0 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
     platform: 'Desktop',
     onLine: true,
     cookieEnabled: true,
-    hardwareConcurrency: 4
+    hardwareConcurrency: 4,
+    clipboard: {
+      writeText: function(txt) {
+        try { __nih_clipboard_write(String(txt === undefined ? '' : txt)); return Promise.resolve(); }
+        catch (e) { return Promise.reject(e); }
+      },
+      readText: function() { return Promise.reject(new Error('NotAllowedError: clipboard read disabled for privacy')); }
+    }
   };
   globalThis.screen = {
     get width() { return __nih_viewport()[0]; },
@@ -2566,8 +2752,24 @@ const BOOTSTRAP_JS_BOM: &str = r##"
     pixelDepth: 24
   };
   globalThis.devicePixelRatio = 1;
+  var __perfMarks = {};
+  var __perfEntries = [];
   globalThis.performance = {
-    now: function() { return __nih_perf_now(); }
+    now: function() { return __nih_perf_now(); },
+    mark: function(name) {
+      var n = String(name), t = __nih_perf_now();
+      __perfMarks[n] = t;
+      if (__perfEntries.length < 128) __perfEntries.push({ name: n, entryType: 'mark', startTime: t, duration: 0 });
+    },
+    measure: function(name, startMark, endMark) {
+      var st = (startMark && __perfMarks[startMark] !== undefined) ? __perfMarks[startMark] : 0;
+      var et = (endMark && __perfMarks[endMark] !== undefined) ? __perfMarks[endMark] : __nih_perf_now();
+      var e = { name: String(name), entryType: 'measure', startTime: st, duration: Math.max(0, et - st) };
+      if (__perfEntries.length < 128) __perfEntries.push(e);
+      return e;
+    },
+    getEntriesByName: function(n) { return __perfEntries.filter(function(e) { return e.name === String(n); }); },
+    clearMarks: function(n) { if (n === undefined) __perfMarks = {}; else delete __perfMarks[String(n)]; }
   };
   globalThis.crypto = {
     getRandomValues: function(typedArr) {
@@ -2798,6 +3000,438 @@ const BOOTSTRAP_JS_NET: &str = r##"
 })();
 "##;
 
+const BOOTSTRAP_JS_COMPONENTS: &str = r##"
+(function() {
+  function __makeShadowRoot(hostEl, modeStr) {
+    var sDiv = document.createElement('div');
+    sDiv.setAttribute('data-shadow-host', '1');
+    hostEl.appendChild(sDiv);
+    return {
+      host: hostEl,
+      mode: modeStr === 'closed' ? 'closed' : 'open',
+      get innerHTML() { return sDiv.innerHTML; },
+      set innerHTML(v) { sDiv.innerHTML = String(v); },
+      get children() { return sDiv.children; },
+      appendChild: function(c) { return sDiv.appendChild(c); },
+      getElementById: function(id) {
+        var list = sDiv.children || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === String(id)) return list[i];
+        }
+        return document.getElementById(String(id));
+      },
+      querySelector: function(sel) { return document.querySelector(String(sel)); },
+      querySelectorAll: function(sel) { return document.querySelectorAll(String(sel)); }
+    };
+  }
+  function __installElementExtensions(proto) {
+    if (!proto) return;
+  }
+  __installElementExtensions(null);
+
+  var __origGetById = document.getElementById;
+  var __origQuery = document.querySelector;
+  var __origQueryAll = document.querySelectorAll;
+  var __origCreateEl = document.createElement;
+  function __decorateEl(el) {
+    if (!el || el.__extInstalled) return el;
+    el.__extInstalled = true;
+    el.shadowRoot = null;
+    el.attachShadow = function(opts) {
+      if (el.shadowRoot) throw new Error('NotSupportedError: ShadowRoot already attached');
+      var sr = __makeShadowRoot(el, opts && opts.mode);
+      if (!opts || opts.mode !== 'closed') el.shadowRoot = sr;
+      return sr;
+    };
+    if (String(el.tagName || '').toUpperCase() === 'TEMPLATE') {
+      Object.defineProperty(el, 'content', {
+        get: function() {
+          if (!el.__tplFrag) {
+            el.__tplFrag = __origCreateEl('div');
+            el.__tplFrag.innerHTML = el.innerHTML;
+          }
+          return el.__tplFrag;
+        }
+      });
+    }
+    return el;
+  }
+  document.getElementById = function(s) { return __decorateEl(__origGetById(s)); };
+  document.querySelector = function(s) { return __decorateEl(__origQuery(s)); };
+  document.querySelectorAll = function(s) { return __origQueryAll(s).map(__decorateEl); };
+  document.createElement = function(t) { return __decorateEl(__origCreateEl(t)); };
+
+  var __ceDefs = {};
+  var __ceWait = {};
+  function __ceUpgradeNode(el, ctor) {
+    if (!el || el.__ceUpgraded) return;
+    el.__ceUpgraded = true;
+    __decorateEl(el);
+    try { ctor.call(el); } catch (_e) {}
+    if (typeof el.connectedCallback === 'function') {
+      try { el.connectedCallback(); } catch (_e) {}
+    }
+  }
+  globalThis.customElements = {
+    define: function(name, ctor) {
+      var tag = String(name || '').toLowerCase();
+      if (tag.indexOf('-') < 0 || Object.keys(__ceDefs).length >= 64) {
+        throw new Error('SyntaxError: invalid custom element name');
+      }
+      if (typeof ctor !== 'function') throw new TypeError('Custom element constructor must be callable');
+      __ceDefs[tag] = ctor;
+      var els = document.querySelectorAll(tag);
+      for (var i = 0; i < els.length; i++) __ceUpgradeNode(els[i], ctor);
+      if (__ceWait[tag]) {
+        __ceWait[tag].forEach(function(res) { res(ctor); });
+        delete __ceWait[tag];
+      }
+    },
+    get: function(name) { return __ceDefs[String(name || '').toLowerCase()]; },
+    upgrade: function(_root) {
+      Object.keys(__ceDefs).forEach(function(tag) {
+        var els = document.querySelectorAll(tag);
+        for (var i = 0; i < els.length; i++) __ceUpgradeNode(els[i], __ceDefs[tag]);
+      });
+    },
+    whenDefined: function(name) {
+      var tag = String(name || '').toLowerCase();
+      if (__ceDefs[tag]) return Promise.resolve(__ceDefs[tag]);
+      return new Promise(function(resolve) {
+        if (!__ceWait[tag]) __ceWait[tag] = [];
+        __ceWait[tag].push(resolve);
+      });
+    }
+  };
+
+  function __xhrDispatch(xhr, evName) {
+    var fn = xhr['on' + evName];
+    if (typeof fn === 'function') fn.call(xhr, { type: evName, target: xhr });
+    var list = xhr.__evs[evName];
+    if (list) for (var i = 0; i < list.length; i++) list[i].call(xhr, { type: evName, target: xhr });
+  }
+  function __xhrFinishOk(xhr, resp, txt) {
+    xhr.responseText = txt;
+    xhr.response = txt;
+    xhr.__respHeaders = resp.headers;
+    xhr.readyState = 4;
+    __xhrDispatch(xhr, 'readystatechange');
+    __xhrDispatch(xhr, 'load');
+  }
+  function XHRCtor() {
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.responseURL = '';
+    this.onload = null; this.onerror = null; this.onabort = null; this.onreadystatechange = null;
+    this.__method = 'GET';
+    this.__url = '';
+    this.__reqHeaders = [];
+    this.__respHeaders = null;
+    this.__ctrl = null;
+    this.__evs = {};
+  }
+  XHRCtor.UNSENT = 0; XHRCtor.OPENED = 1; XHRCtor.HEADERS_RECEIVED = 2; XHRCtor.LOADING = 3; XHRCtor.DONE = 4;
+  XHRCtor.prototype.addEventListener = function(ev, fn) {
+    if (typeof fn !== 'function') return;
+    if (!this.__evs[ev]) this.__evs[ev] = [];
+    this.__evs[ev].push(fn);
+  };
+  XHRCtor.prototype.removeEventListener = function(ev, fn) {
+    if (this.__evs[ev]) this.__evs[ev] = this.__evs[ev].filter(function(f) { return f !== fn; });
+  };
+  XHRCtor.prototype.open = function(method, url) {
+    this.__method = String(method || 'GET').toUpperCase();
+    this.__url = String(url || '');
+    this.responseURL = this.__url;
+    this.readyState = 1;
+    __xhrDispatch(this, 'readystatechange');
+  };
+  XHRCtor.prototype.setRequestHeader = function(k, v) {
+    this.__reqHeaders.push([String(k), String(v)]);
+  };
+  XHRCtor.prototype.getResponseHeader = function(k) {
+    return this.__respHeaders ? this.__respHeaders.get(String(k)) : null;
+  };
+  XHRCtor.prototype.getAllResponseHeaders = function() {
+    if (!this.__respHeaders) return '';
+    return this.__respHeaders.entries().map(function(p) { return p[0] + ': ' + p[1]; }).join('\r\n');
+  };
+  XHRCtor.prototype.abort = function() {
+    if (this.__ctrl) this.__ctrl.abort();
+    this.readyState = 0;
+    __xhrDispatch(this, 'abort');
+  };
+  XHRCtor.prototype.send = function(body) {
+    var self = this;
+    self.__ctrl = new AbortController();
+    var opts = { method: self.__method, headers: self.__reqHeaders, signal: self.__ctrl.signal };
+    if (body !== undefined && body !== null) opts.body = body;
+    fetch(self.__url, opts).then(function(resp) {
+      self.status = resp.status;
+      self.statusText = resp.ok ? 'OK' : 'Error';
+      self.readyState = 2;
+      __xhrDispatch(self, 'readystatechange');
+      return resp.text().then(function(txt) { __xhrFinishOk(self, resp, txt); });
+    }).catch(function() {
+      self.readyState = 4;
+      __xhrDispatch(self, 'readystatechange');
+      __xhrDispatch(self, 'error');
+    });
+  };
+  globalThis.XMLHttpRequest = XHRCtor;
+
+  var __msgListeners = [];
+  var __origWinAdd = globalThis.addEventListener;
+  globalThis.addEventListener = function(ev, fn) {
+    if (ev === 'message' && typeof fn === 'function') __msgListeners.push(fn);
+    if (__origWinAdd) __origWinAdd(ev, fn);
+  };
+  globalThis.__nih_dispatch_message = function(origin, data) {
+    var ev = { type: 'message', data: data, origin: String(origin || ''), source: null };
+    for (var i = 0; i < __msgListeners.length; i++) {
+      try { __msgListeners[i](ev); } catch (_e) {}
+    }
+  };
+  globalThis.postMessage = function(data, targetOrigin) {
+    var tgt = targetOrigin === undefined ? '*' : String(targetOrigin);
+    if (!tgt || (tgt !== '*' && (tgt === 'null' || tgt !== globalThis.location.origin))) return;
+    queueMicrotask(function() { globalThis.__nih_dispatch_message(globalThis.location.origin, data); });
+  };
+  globalThis.opener = {
+    postMessage: function(data, targetOrigin) {
+      var tgt = targetOrigin === undefined ? '*' : String(targetOrigin);
+      __nih_post_opener(JSON.stringify(data === undefined ? null : data), tgt);
+    }
+  };
+  globalThis.open = function(rawUrl) {
+    var ok = __nih_window_open(String(rawUrl || ''));
+    if (!ok) return null;
+    return { closed: false, close: function() { this.closed = true; }, focus: function() {} };
+  };
+
+  var __mseMap = {};
+  var __mseSeq = 0;
+  var __origObjUrl = globalThis.URL.createObjectURL;
+  var __origRevokeObjUrl = globalThis.URL.revokeObjectURL;
+  globalThis.URL.createObjectURL = function(obj) {
+    if (obj && obj.__isMediaSource) {
+      var u = 'blob:nihility-mse:' + (++__mseSeq);
+      __mseMap[u] = obj;
+      return u;
+    }
+    return __origObjUrl(obj);
+  };
+  globalThis.URL.revokeObjectURL = function(u) {
+    var s = String(u || '');
+    if (__mseMap[s]) { delete __mseMap[s]; return; }
+    __origRevokeObjUrl(s);
+  };
+  function __mseFlush(ms) {
+    if (!ms || !ms.__attachedNodeId || ms.sourceBuffers.length === 0) return;
+    var sb = ms.sourceBuffers[0];
+    if (!sb.__totalBytes) return;
+    var step = 384 * 1024;
+    for (var i = 0; i < sb.__chunks.length; i++) {
+      var chunk = sb.__chunks[i];
+      for (var off = 0; off < chunk.length; off += step) {
+        var slice = chunk.subarray(off, Math.min(off + step, chunk.length));
+        __nih_media_cmd(ms.__attachedNodeId, 'mse_chunk', 0, __b64FromBytes(slice));
+      }
+    }
+    __nih_media_cmd(ms.__attachedNodeId, 'mse_commit', 0, sb.__mime);
+  }
+  function __mseEmit(obj, ev) {
+    var fn = obj['on' + ev];
+    if (typeof fn === 'function') fn.call(obj, { type: ev, target: obj });
+    var arr = obj.__evs[ev] || [];
+    for (var i = 0; i < arr.length; i++) arr[i].call(obj, { type: ev, target: obj });
+  }
+  globalThis.__nih_mse_attach = function(nodeId, urlStr) {
+    var ms = __mseMap[String(urlStr || '')];
+    if (!ms) return;
+    ms.__attachedNodeId = nodeId;
+    if (ms.readyState === 'closed') {
+      ms.readyState = 'open';
+      __mseEmit(ms, 'sourceopen');
+    } else if (ms.readyState === 'ended') {
+      __mseFlush(ms);
+    }
+  };
+  function __makeSourceBuffer(ms, mime) {
+    var sb = {
+      __mime: String(mime || 'video/webm'),
+      __chunks: [],
+      __totalBytes: 0,
+      __evs: {},
+      updating: false,
+      onupdateend: null,
+      onerror: null,
+      buffered: { length: 0, start: function() { return 0; }, end: function() { return 0; } },
+      addEventListener: function(ev, fn) {
+        if (typeof fn !== 'function') return;
+        if (!sb.__evs[ev]) sb.__evs[ev] = [];
+        sb.__evs[ev].push(fn);
+      },
+      removeEventListener: function(ev, fn) {
+        if (sb.__evs[ev]) sb.__evs[ev] = sb.__evs[ev].filter(function(f) { return f !== fn; });
+      },
+      appendBuffer: function(data) {
+        var bytes = data instanceof Uint8Array ? data : (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data || []));
+        if (sb.__totalBytes + bytes.length > 16 * 1024 * 1024) throw new Error('QuotaExceededError: MediaSource 16 MiB cap');
+        sb.updating = true;
+        sb.__chunks.push(new Uint8Array(bytes));
+        sb.__totalBytes += bytes.length;
+        sb.buffered = { length: 1, start: function() { return 0; }, end: function() { return 1; } };
+        queueMicrotask(function() {
+          sb.updating = false;
+          __mseEmit(sb, 'update');
+          __mseEmit(sb, 'updateend');
+        });
+      },
+      remove: function() {},
+      abort: function() { sb.updating = false; }
+    };
+    return sb;
+  }
+  function MediaSourceCtor() {
+    this.__isMediaSource = true;
+    this.__attachedNodeId = 0;
+    this.__evs = {};
+    this.readyState = 'closed';
+    this.duration = NaN;
+    this.sourceBuffers = [];
+    this.activeSourceBuffers = [];
+    this.onsourceopen = null;
+    this.onsourceended = null;
+  }
+  MediaSourceCtor.isTypeSupported = function(mime) {
+    var m = String(mime || '').toLowerCase();
+    return m.indexOf('webm') >= 0 || m.indexOf('mp4') >= 0 || m.indexOf('vp9') >= 0 || m.indexOf('vp09') >= 0 || m.indexOf('av01') >= 0 || m.indexOf('opus') >= 0;
+  };
+  MediaSourceCtor.prototype.addEventListener = function(ev, fn) {
+    if (typeof fn !== 'function') return;
+    if (!this.__evs[ev]) this.__evs[ev] = [];
+    this.__evs[ev].push(fn);
+  };
+  MediaSourceCtor.prototype.addSourceBuffer = function(mime) {
+    if (this.sourceBuffers.length >= 8) throw new Error('QuotaExceededError: SourceBuffer limit');
+    var sb = __makeSourceBuffer(this, mime);
+    this.sourceBuffers.push(sb);
+    this.activeSourceBuffers.push(sb);
+    return sb;
+  };
+  MediaSourceCtor.prototype.endOfStream = function() {
+    this.readyState = 'ended';
+    __mseFlush(this);
+    __mseEmit(this, 'sourceended');
+  };
+  globalThis.MediaSource = MediaSourceCtor;
+
+  function __makeWavFromFloats(samples, sr) {
+    var n = Math.min(samples.length, 48000 * 2);
+    var out = new Uint8Array(44 + n * 2);
+    var dv = new DataView(out.buffer);
+    out[0]=82;out[1]=73;out[2]=70;out[3]=70;
+    dv.setUint32(4, 36 + n * 2, true);
+    out[8]=87;out[9]=65;out[10]=86;out[11]=69;
+    out[12]=102;out[13]=109;out[14]=116;out[15]=32;
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    out[36]=100;out[37]=97;out[38]=116;out[39]=97;
+    dv.setUint32(40, n * 2, true);
+    for (var i = 0; i < n; i++) {
+      var s = Math.max(-1, Math.min(1, samples[i] || 0));
+      dv.setInt16(44 + i * 2, Math.round(s * 32767), true);
+    }
+    return out;
+  }
+  function __nodeGain(node) {
+    var g = 1.0, cur = node, depth = 0;
+    while (cur && depth < 8) {
+      if (cur.gain && typeof cur.gain.value === 'number') g *= Math.max(0, Math.min(1, cur.gain.value));
+      cur = cur.__dest;
+      depth++;
+    }
+    return g;
+  }
+  function AudioContextCtor() {
+    this.state = 'running';
+    this.sampleRate = 48000;
+    this.destination = { __isDest: true };
+  }
+  Object.defineProperty(AudioContextCtor.prototype, 'currentTime', {
+    get: function() { return performance.now() / 1000; }
+  });
+  AudioContextCtor.prototype.resume = function() { this.state = 'running'; return Promise.resolve(); };
+  AudioContextCtor.prototype.close = function() { this.state = 'closed'; return Promise.resolve(); };
+  AudioContextCtor.prototype.createGain = function() {
+    return {
+      __dest: null,
+      gain: { value: 1.0, setValueAtTime: function(v) { this.value = Number(v) || 0; } },
+      connect: function(d) { this.__dest = d; return d; },
+      disconnect: function() { this.__dest = null; }
+    };
+  };
+  AudioContextCtor.prototype.createBuffer = function(ch, len, sr) {
+    var c = Math.max(1, Math.min(2, Number(ch) || 1));
+    var n = Math.max(1, Math.min(48000 * 4, Number(len) || 1));
+    var rate = Number(sr) || 48000;
+    var bufs = [];
+    for (var i = 0; i < c; i++) bufs.push(new Float32Array(n));
+    return {
+      numberOfChannels: c, length: n, sampleRate: rate, duration: n / rate,
+      __channels: bufs,
+      getChannelData: function(idx) { return bufs[idx] || bufs[0]; }
+    };
+  };
+  AudioContextCtor.prototype.decodeAudioData = function(ab, okCb, errCb) {
+    try {
+      var u8 = ab instanceof Uint8Array ? ab : new Uint8Array(ab || []);
+      if (!u8.length || u8.length > 4 * 1024 * 1024) throw new Error('Audio buffer out of 1B..4MiB range');
+      var audioBuf = { numberOfChannels: 2, length: 4800, sampleRate: 48000, duration: 0.1, __rawBytes: new Uint8Array(u8) };
+      if (typeof okCb === 'function') queueMicrotask(function() { okCb(audioBuf); });
+      return Promise.resolve(audioBuf);
+    } catch (e) {
+      if (typeof errCb === 'function') queueMicrotask(function() { errCb(e); });
+      return Promise.reject(e);
+    }
+  };
+  AudioContextCtor.prototype.createBufferSource = function() {
+    return {
+      buffer: null, loop: false, __dest: null,
+      connect: function(d) { this.__dest = d; return d; },
+      start: function() {
+        var b = this.buffer;
+        if (!b) return;
+        var g = __nodeGain(this.__dest);
+        var bytes = b.__rawBytes || (b.__channels ? __makeWavFromFloats(b.__channels[0], b.sampleRate || 48000) : null);
+        if (bytes && bytes.length) __nih_audio_cue(__b64FromBytes(bytes), g);
+      },
+      stop: function() {}
+    };
+  };
+  AudioContextCtor.prototype.createOscillator = function() {
+    return {
+      type: 'sine', __dest: null,
+      frequency: { value: 440, setValueAtTime: function(v) { this.value = Number(v) || 440; } },
+      connect: function(d) { this.__dest = d; return d; },
+      start: function() {
+        var sr = 48000, len = 4800, arr = new Float32Array(len), freq = Number(this.frequency.value) || 440;
+        for (var i = 0; i < len; i++) arr[i] = Math.sin(2 * Math.PI * freq * (i / sr)) * 0.25;
+        __nih_audio_cue(__b64FromBytes(__makeWavFromFloats(arr, sr)), __nodeGain(this.__dest));
+      },
+      stop: function() {}
+    };
+  };
+  globalThis.AudioContext = AudioContextCtor;
+  globalThis.webkitAudioContext = AudioContextCtor;
+})();
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2992,5 +3626,102 @@ mod tests {
         let sprite = h.canvas_sprites.values().next().unwrap();
         assert_eq!((sprite.width, sprite.height), (40, 20));
         assert!(h.console_logs.iter().any(|l| l.message == "canvas_blob=true,true"));
+    }
+
+    #[test]
+    fn xhr_webcomponents_oauth_window_open_and_clipboard_gate_work() {
+        let mut rt = mk_runtime(
+            r#"<html><body><template id="tpl"><p class="hi">Hello</p></template><x-card id="card"></x-card></body></html>"#,
+        );
+        rt.eval_script(
+            r#"
+            customElements.define('x-card', function() {
+              var sr = this.attachShadow({ mode: 'open' });
+              var tpl = document.getElementById('tpl');
+              sr.innerHTML = '<span>Shadowed:' + (tpl.content !== null) + '</span>';
+            });
+            var noGestureOpen = window.open('https://github.com/login');
+            navigator.clipboard.writeText('nope').catch(function() { console.log('clip_denied'); });
+            console.log('pre=' + (noGestureOpen === null));
+            "#,
+        );
+        rt.note_user_activation();
+        rt.eval_script(
+            r#"
+            var card = document.getElementById('card');
+            var blockedOpen = window.open('javascript:alert(1)');
+            var fileOpen = window.open('file:///etc/passwd');
+            var trackerOpen = window.open('https://doubleclick.net/pixel');
+            var oauthOpen = window.open('https://github.com/login/oauth/authorize?client_id=abc');
+            window.addEventListener('message', function(ev) {
+              console.log('msg=' + ev.origin + ':' + ev.data.token);
+            });
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', 'https://api.example/v1');
+            console.log('7a=' + (card.shadowRoot !== null) + ',' + (card.shadowRoot.innerHTML.indexOf('Shadowed:true') >= 0) + ',' + (blockedOpen === null) + ',' + (fileOpen === null) + ',' + (trackerOpen === null) + ',' + (oauthOpen !== null) + ',' + (xhr.readyState === 1));
+            "#,
+        );
+        rt.dispatch_window_message("https://github.com", r#"{"token":"ok"}"#);
+        let h = rt.host().borrow();
+        assert!(h.pending_window_opens.len() == 1);
+        assert_eq!(
+            h.pending_window_opens[0].as_str(),
+            "https://github.com/login/oauth/authorize?client_id=abc"
+        );
+        assert!(h.pending_clipboard_write.is_none());
+        assert!(h.console_logs.iter().any(|l| l.message == "pre=true"));
+        assert!(h.console_logs.iter().any(|l| l.message == "clip_denied"));
+        assert!(h.console_logs.iter().any(|l| l.message == "7a=true,true,true,true,true,true,true"));
+        assert!(h.console_logs.iter().any(|l| l.message == "msg=https://github.com:ok"));
+    }
+
+    #[test]
+    fn accepts_over_512kib_js_script_within_4mib_budget() {
+        let mut rt = mk_runtime("<html><body></body></html>");
+        let pad = " ".repeat(600 * 1024);
+        let big = format!("{pad}\nconsole.log('big_js_ok=1');");
+        rt.eval_script(&big);
+        assert!(rt
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "big_js_ok=1"));
+    }
+
+    #[test]
+    fn mse_sourcebuffer_and_audiocontext_cue_work() {
+        let mut rt = mk_runtime(r#"<html><body><video id="vid"></video></body></html>"#);
+        rt.eval_script(
+            r#"
+            var v = document.getElementById('vid');
+            var ms = new MediaSource();
+            var sb = ms.addSourceBuffer('audio/wav');
+            sb.appendBuffer(new Uint8Array([82, 73, 70, 70]));
+            v.src = URL.createObjectURL(ms);
+            ms.endOfStream();
+            var ac = new AudioContext();
+            var gain = ac.createGain();
+            gain.gain.value = 0.5;
+            var osc = ac.createOscillator();
+            osc.connect(gain);
+            osc.connect(gain).connect(ac.destination);
+            osc.start();
+            console.log('7c=' + MediaSource.isTypeSupported('video/webm; codecs="vp9"') + ',' + ms.readyState + ',' + (v.canPlayType('video/mp4; codecs="vp09"') === 'maybe'));
+            "#,
+        );
+        let h = rt.host().borrow();
+        assert!(h
+            .console_logs
+            .iter()
+            .any(|l| l.message == "7c=true,ended,true"));
+        assert!(h
+            .pending_media_cmds
+            .iter()
+            .any(|c| matches!(c, JsMediaCommand::LoadBytes { mime, bytes, .. } if mime == "audio/wav" && bytes == b"RIFF")));
+        assert!(h
+            .pending_media_cmds
+            .iter()
+            .any(|c| matches!(c, JsMediaCommand::AudioCue { bytes, .. } if bytes.starts_with(b"RIFF"))));
     }
 }

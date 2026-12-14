@@ -33,7 +33,9 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --features h264 --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test --features h264
 
   build-release:
     needs: verify
@@ -48,26 +50,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - name: Install Linux audio and MinGW cross-compiler deps
+      - name: Install Linux audio, MinGW, and NASM deps
         run: |
           sudo rm -f /etc/apt/sources.list.d/*microsoft* || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libasound2-dev gcc-mingw-w64-x86-64
-      - name: Build Linux and Windows release binaries
+          sudo apt-get install -y -qq pkg-config libasound2-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nasm
+      - name: Build pure-Rust and H.264-opt-in Linux/Windows release binaries
         run: |
           cargo build --release
           cargo build --release --target x86_64-pc-windows-gnu
           mkdir -p dist
           cp target/release/nihility dist/nihility-linux-x86_64
           cp target/x86_64-pc-windows-gnu/release/nihility.exe dist/nihility-windows-x86_64.exe
-          (cd dist && sha256sum nihility-linux-x86_64 nihility-windows-x86_64.exe > SHA256SUMS.txt)
+          cargo build --release --features h264
+          cargo build --release --features h264 --target x86_64-pc-windows-gnu
+          cp target/release/nihility dist/nihility-linux-x86_64-h264
+          cp target/x86_64-pc-windows-gnu/release/nihility.exe dist/nihility-windows-x86_64-h264.exe
+          (cd dist && sha256sum nihility-linux-x86_64 nihility-windows-x86_64.exe nihility-linux-x86_64-h264 nihility-windows-x86_64-h264.exe > SHA256SUMS.txt)
       - name: Attach artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

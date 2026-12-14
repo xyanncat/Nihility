@@ -19,7 +19,8 @@ mod ws;
 use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
 use crate::cookies::CookieJar;
 use crate::devtools::{
-    build_dom_inspector_nodes, devtools_content_height, DevToolsAction, DevToolsState, DevToolsTab,
+    build_dom_inspector_nodes, devtools_content_height, format_network_entry_as_curl,
+    DevToolsAction, DevToolsState, DevToolsTab, NET_FILTER_BAR_HEIGHT,
 };
 use crate::forms::FormControlKind;
 use crate::layout::layout_document_with_frames;
@@ -106,6 +107,16 @@ impl NihilityApp {
     }
 
     fn sync_window_and_redraw(&mut self) {
+        let vw = self.viewport_dims().0;
+        for (opener_id, url) in self.browser.take_pending_window_opens() {
+            self.browser
+                .open_popup_tab(opener_id, url, &self.proxy, &self.fonts, vw);
+        }
+        if let Some(clip) = self.browser.take_pending_clipboard_write() {
+            if self.ui.copy_text(&clip) {
+                self.browser.active_mut().status_text = "Copied to clipboard".to_string();
+            }
+        }
         let active = self.browser.active();
         let url_str = active.current_url.as_str().to_string();
         let title = active.page_title.clone();
@@ -475,6 +486,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                     DevToolsTab::Console => tab.console_logs.clear(),
                                     DevToolsTab::Network => tab.network_log.clear(),
                                     DevToolsTab::Elements => self.devtools.picked_node = None,
+                                    DevToolsTab::Perf => {}
                                 }
                                 self.devtools.scroll_y = 0.0;
                             }
@@ -487,14 +499,42 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                 if let Some(dt_layout) = &tb.devtools {
                                     match self.devtools.active_tab {
                                         DevToolsTab::Network => {
+                                            let mut matched_filter = false;
                                             for (filter, rect) in dt_layout.net_filters {
                                                 if rect.contains(px, py) {
                                                     self.devtools.network_filter = filter;
                                                     self.devtools.scroll_y = 0.0;
+                                                    matched_filter = true;
                                                     break;
                                                 }
                                             }
+                                            let list_y = dt_layout.body.y + NET_FILTER_BAR_HEIGHT;
+                                            if !matched_filter && py >= list_y + 4.0 {
+                                                let rel_y = (py - (list_y + 4.0))
+                                                    + self.devtools.scroll_y;
+                                                let row_idx = (rel_y / 20.0) as usize;
+                                                let filter = self.devtools.network_filter;
+                                                let curl_cmd = self
+                                                    .browser
+                                                    .active()
+                                                    .network_log
+                                                    .iter()
+                                                    .filter(|e| filter.matches(e))
+                                                    .nth(row_idx)
+                                                    .map(format_network_entry_as_curl);
+                                                if let Some(cmd) = curl_cmd {
+                                                    if self.ui.copy_text(&cmd) {
+                                                        let tab = self.browser.active_mut();
+                                                        tab.status_text = "Copied cURL to clipboard".to_string();
+                                                        tab.console_logs.push(crate::devtools::ConsoleEntry {
+                                                            level: crate::devtools::ConsoleLevel::Info,
+                                                            message: format!("Copied cURL: {cmd}"),
+                                                        });
+                                                    }
+                                                }
+                                            }
                                         }
+                                        DevToolsTab::Perf => {}
                                         DevToolsTab::Console => {
                                             if dt_layout.repl_box.contains(px, py) {
                                                 self.devtools.repl_focused = true;
@@ -678,6 +718,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             &tab.doc,
                             net_count,
                             tab.console_logs.len(),
+                            tab.script_sources.len(),
                         );
                         self.devtools.scroll_by(dy, max_h, dt_layout.body.height);
                         if let Some(win) = &self.window {
@@ -686,7 +727,20 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         return;
                     }
                 }
-                self.browser.scroll_by(dy, tb.viewport.height);
+                let vp_x = mx - tb.viewport.x;
+                let vp_y = my - tb.viewport.y;
+                if tb.viewport.contains(mx, my) {
+                    self.browser.scroll_at(
+                        vp_x,
+                        vp_y,
+                        dy,
+                        &self.fonts,
+                        tb.viewport.width,
+                        tb.viewport.height,
+                    );
+                } else {
+                    self.browser.scroll_by(dy, tb.viewport.height);
+                }
                 self.update_hover();
                 if let Some(win) = &self.window {
                     win.request_redraw();

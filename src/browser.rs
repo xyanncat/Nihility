@@ -1,5 +1,5 @@
 use crate::cookies::CookieJar;
-use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
+use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry, PageTimings, ScriptSourceInfo};
 use crate::dom::{parse_html, Document, NodeId, ScriptSource};
 use crate::downloads::{
     default_downloads_dir, write_confirmed_download, PendingDownload,
@@ -13,7 +13,7 @@ use crate::importer::{
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
 use crate::layout::{
-    layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
+    layout_document_with_scrolls, EmbeddedFrame, LayoutOutput, MediaHitAction,
 };
 use crate::media::{
     decode_media_bytes, discover_media_sources, is_hls_playlist, parse_hls_m3u8, DecodedMedia,
@@ -71,6 +71,8 @@ pub enum FetchOutcome {
         blocked_subresources: Vec<(Url, BlockReason)>,
         network_log: Vec<NetworkEntry>,
         console_logs: Vec<ConsoleEntry>,
+        timings: PageTimings,
+        script_sources: Vec<ScriptSourceInfo>,
     },
     Blocked {
         url: Url,
@@ -124,12 +126,16 @@ pub struct TabState {
     pub script: Option<TabScriptRuntime>,
     pub forms: FormState,
     pub scroll_y: f32,
+    pub container_scroll: HashMap<NodeId, f32>,
     pub loading: bool,
     pub hovered_link: Option<String>,
     pub focused_link: Option<usize>,
     pub pending_download: Option<PendingDownload>,
     pub network_log: Vec<NetworkEntry>,
     pub console_logs: Vec<ConsoleEntry>,
+    pub timings: PageTimings,
+    pub script_sources: Vec<ScriptSourceInfo>,
+    pub opener_tab_id: Option<u64>,
     active_request_id: u64,
 }
 
@@ -157,12 +163,16 @@ impl TabState {
             script: None,
             forms: FormState::default(),
             scroll_y: 0.0,
+            container_scroll: HashMap::new(),
             loading: false,
             hovered_link: None,
             focused_link: None,
             pending_download: None,
             network_log: Vec::new(),
             console_logs: Vec::new(),
+            timings: PageTimings::default(),
+            script_sources: Vec::new(),
+            opener_tab_id: None,
             active_request_id: 0,
         }
     }
@@ -213,6 +223,8 @@ pub struct BrowserState {
     pub image_cache: ImageCache,
     pub cookie_jar: CookieJar,
     pub local_storage: HashMap<String, HashMap<String, String>>,
+    pending_window_opens: Vec<(u64, Url)>,
+    pending_clipboard_writes: Vec<String>,
     next_tab_id: u64,
     next_request_id: u64,
     in_flight_fetches: Arc<AtomicUsize>,
@@ -231,6 +243,8 @@ impl BrowserState {
             image_cache: ImageCache::new(),
             cookie_jar: CookieJar::new(),
             local_storage: HashMap::new(),
+            pending_window_opens: Vec::new(),
+            pending_clipboard_writes: Vec::new(),
             next_tab_id: 2,
             next_request_id: 1,
             in_flight_fetches: Arc::new(AtomicUsize::new(0)),
@@ -270,6 +284,33 @@ impl BrowserState {
         self.active_tab = self.tabs.len() - 1;
         self.navigate_async(url, true, proxy, fonts, viewport_w);
         self.active_tab
+    }
+
+    pub fn open_popup_tab(
+        &mut self,
+        opener_tab_id: u64,
+        url: Url,
+        proxy: &EventLoopProxy<AppEvent>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) -> usize {
+        if self.tabs.len() >= MAX_TABS {
+            self.active_mut().status_text = format!("Tab limit ({MAX_TABS}) reached.");
+            return self.active_tab;
+        }
+        let idx = self.new_tab(url, proxy, fonts, viewport_w);
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.opener_tab_id = Some(opener_tab_id);
+        }
+        idx
+    }
+
+    pub fn take_pending_window_opens(&mut self) -> Vec<(u64, Url)> {
+        std::mem::take(&mut self.pending_window_opens)
+    }
+
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.pending_clipboard_writes.drain(..).last()
     }
 
     pub fn switch_tab(
@@ -898,6 +939,8 @@ impl BrowserState {
                 level: ConsoleLevel::Info,
                 message: format!("Rendered internal page {url}"),
             }],
+            timings: PageTimings::default(),
+            script_sources: Vec::new(),
         })
     }
 
@@ -1123,7 +1166,7 @@ impl BrowserState {
             },
         );
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_with_frames(
+        tab.layout = layout_document_with_scrolls(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1133,6 +1176,7 @@ impl BrowserState {
             Some(&tab.forms),
             Some(&tab.media),
             &tab.page_frames,
+            &tab.container_scroll,
         );
         tab.clamp_scroll(viewport_h);
     }
@@ -1237,6 +1281,44 @@ impl BrowserState {
         let tab = self.active_mut();
         tab.scroll_y += delta_y;
         tab.clamp_scroll(viewport_h);
+    }
+
+    pub fn scroll_at(
+        &mut self,
+        vp_x: f32,
+        vp_y: f32,
+        delta_y: f32,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        if !delta_y.is_finite() {
+            return;
+        }
+        let target_node = {
+            let tab = self.active();
+            tab.layout
+                .scroll_containers
+                .iter()
+                .rev()
+                .find(|sc| {
+                    let y = if sc.fixed { vp_y } else { vp_y + tab.scroll_y };
+                    let visible = sc.clip.map(|c| c.contains(vp_x, y)).unwrap_or(true);
+                    visible && sc.rect.contains(vp_x, y) && sc.max_scroll_y > 0.5
+                })
+                .map(|sc| (sc.node_id, sc.max_scroll_y))
+        };
+        if let Some((nid, max_sy)) = target_node {
+            let tab = self.active_mut();
+            let cur = tab.container_scroll.get(&nid).copied().unwrap_or(0.0);
+            let next = (cur + delta_y).clamp(0.0, max_sy);
+            if (next - cur).abs() > 0.1 {
+                tab.container_scroll.insert(nid, next);
+                self.relayout(fonts, viewport_w, viewport_h);
+                return;
+            }
+        }
+        self.scroll_by(delta_y, viewport_h);
     }
 
     pub fn scroll_rect_into_view(&mut self, rect_y: f32, rect_h: f32, viewport_h: f32) {
@@ -1426,14 +1508,7 @@ impl BrowserState {
                 }
             }
             let d = rt.dispatch_node_event(node_id, event_name);
-            let hl = {
-                let h = rt.host().borrow();
-                !h.console_logs.is_empty()
-                    || !h.network_log.is_empty()
-                    || !h.pending_history_urls.is_empty()
-                    || !h.pending_media_cmds.is_empty()
-                    || !h.cookie_writes.is_empty()
-            };
+            let hl = host_has_pending_side_effects(&rt.host().borrow());
             (d, hl)
         } else {
             (false, false)
@@ -1501,17 +1576,12 @@ impl BrowserState {
                 return media_updated;
             };
             let dirty = rt.tick_timers(now);
-            let h = rt.host().borrow();
-            let has_logs = !h.console_logs.is_empty()
-                || !h.network_log.is_empty()
-                || !h.pending_history_urls.is_empty()
-                || !h.pending_media_cmds.is_empty()
-                || !h.cookie_writes.is_empty();
+            let has_logs = host_has_pending_side_effects(&rt.host().borrow());
             (dirty, has_logs)
         };
         if dirty || has_logs || media_updated {
             self.sync_script_changes(tab_idx, dirty || media_updated, fonts, viewport_w, viewport_h);
-            return dirty || media_updated;
+            return true;
         }
         false
     }
@@ -1533,34 +1603,27 @@ impl BrowserState {
                     let Ok(target_url) = tab.current_url.join(src.trim()) else {
                         continue;
                     };
-                    let kind = match tab.doc.tag_name(node_id).as_deref() {
-                        Some("VIDEO") => MediaKind::Video,
-                        _ => MediaKind::Audio,
-                    };
-                    if tab.inflight_media_jobs.len() >= 4
-                        || ACTIVE_MEDIA_WORKERS.load(Ordering::Relaxed) >= MAX_ACTIVE_MEDIA_WORKERS
-                    {
-                        continue;
-                    }
-                    tab.inflight_media_jobs.retain(|j| j.node_id != node_id);
-                    ACTIVE_MEDIA_WORKERS.fetch_add(1, Ordering::Relaxed);
                     let base_url = tab.current_url.clone();
                     let p_clone = policy.clone();
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let out = fetch_and_decode_media_url(&base_url, &target_url, &p_clone);
-                        ACTIVE_MEDIA_WORKERS.fetch_sub(1, Ordering::Relaxed);
-                        let _ = tx.send(out);
+                    spawn_tab_media_job(tab, node_id, move || {
+                        fetch_and_decode_media_url(&base_url, &target_url, &p_clone)
                     });
-                    tab.inflight_media_jobs.push(InflightMediaJob {
-                        node_id,
-                        kind,
-                        auto_play: false,
-                        pending_muted: false,
-                        pending_volume: 1.0,
-                        pending_seek: None,
-                        rx,
+                }
+                JsMediaCommand::LoadBytes {
+                    node_id,
+                    mime,
+                    bytes,
+                } => {
+                    let base_url = tab.current_url.clone();
+                    spawn_tab_media_job(tab, node_id, move || {
+                        match crate::media::decode_media_bytes(&bytes, Some(&mime), None) {
+                            Ok(dec) => Ok(Ok((base_url, dec))),
+                            Err(e) => Err(e),
+                        }
                     });
+                }
+                JsMediaCommand::AudioCue { bytes, gain } => {
+                    let _ = tab.media.play_audio_cue(&bytes, gain);
                 }
                 JsMediaCommand::Play { node_id } => {
                     if !allow_autoplay {
@@ -1711,7 +1774,23 @@ impl BrowserState {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let (doc_opt, cookie_writes, storage_key, storage_map, logs, nets, blocks, hist_list, media_cmds) = {
+        let tab_id = self.tabs[tab_idx].id;
+        let opener_tab_id = self.tabs[tab_idx].opener_tab_id;
+        let tab_origin = self.tabs[tab_idx].current_url.origin().ascii_serialization();
+        let (
+            doc_opt,
+            cookie_writes,
+            storage_key,
+            storage_map,
+            logs,
+            nets,
+            blocks,
+            hist_list,
+            media_cmds,
+            win_opens,
+            opener_msgs,
+            clip_write,
+        ) = {
             let Some(rt) = &mut self.tabs[tab_idx].script else {
                 return;
             };
@@ -1725,6 +1804,9 @@ impl BrowserState {
             let storage_map = h.origin_storage.clone();
             let hist_list = std::mem::take(&mut h.pending_history_urls);
             let media_cmds = std::mem::take(&mut h.pending_media_cmds);
+            let win_opens = std::mem::take(&mut h.pending_window_opens);
+            let opener_msgs = std::mem::take(&mut h.pending_opener_msgs);
+            let clip_write = h.pending_clipboard_write.take();
             (
                 doc_opt,
                 cookie_writes,
@@ -1735,8 +1817,20 @@ impl BrowserState {
                 blocks,
                 hist_list,
                 media_cmds,
+                win_opens,
+                opener_msgs,
+                clip_write,
             )
         };
+        for u in win_opens {
+            self.pending_window_opens.push((tab_id, u));
+        }
+        if let Some(txt) = clip_write {
+            self.pending_clipboard_writes.push(txt);
+        }
+        if let Some(op_id) = opener_tab_id {
+            self.deliver_opener_messages(op_id, &tab_origin, opener_msgs, fonts, viewport_w, viewport_h);
+        }
         for (u, reason) in blocks {
             self.shield.record_block(&u, &reason);
         }
@@ -1794,7 +1888,7 @@ impl BrowserState {
                 },
             );
             tab.forms.sync_from_dom(&tab.doc);
-            tab.layout = layout_document_with_frames(
+            tab.layout = layout_document_with_scrolls(
                 &tab.doc,
                 &tab.styles,
                 viewport_w,
@@ -1804,6 +1898,7 @@ impl BrowserState {
                 Some(&tab.forms),
                 Some(&tab.media),
                 &tab.page_frames,
+                &tab.container_scroll,
             );
             tab.clamp_scroll(viewport_h);
         }
@@ -1840,6 +1935,8 @@ impl BrowserState {
                 blocked_subresources,
                 network_log,
                 console_logs,
+                mut timings,
+                script_sources,
             }) => {
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
@@ -1861,11 +1958,14 @@ impl BrowserState {
                     dark_scheme: false,
                 };
                 let mut active_script = None;
+                let t_style_js = Instant::now();
+                let mut js_elapsed_ms = 0u32;
                 let (final_doc, final_styles, final_title, extra_logs, extra_net, init_hist) =
                     if scripts.is_empty() {
                         let vp_styles = compute_styles_for_viewport(&doc, &external_css, viewport);
                         (doc, vp_styles, title, Vec::new(), Vec::new(), Vec::new())
                     } else {
+                        let t_js = Instant::now();
                         let mut rt = TabScriptRuntime::new(
                             doc,
                             final_url.clone(),
@@ -1882,6 +1982,7 @@ impl BrowserState {
                             }
                         }
                         rt.dispatch_dom_content_loaded();
+                        js_elapsed_ms = t_js.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         let mut h = rt.host().borrow_mut();
                         let updated_doc = h.doc.clone();
                         let updated_styles =
@@ -1891,9 +1992,27 @@ impl BrowserState {
                         let extra_net = std::mem::take(&mut h.network_log);
                         let extra_blocks = std::mem::take(&mut h.blocked_subresources);
                         let init_hist = std::mem::take(&mut h.pending_history_urls);
+                        let init_opens = std::mem::take(&mut h.pending_window_opens);
+                        let init_opener_msgs = std::mem::take(&mut h.pending_opener_msgs);
+                        let cur_id = self.tabs[tab_idx].id;
+                        let opener_id = self.tabs[tab_idx].opener_tab_id;
+                        for u in init_opens {
+                            self.pending_window_opens.push((cur_id, u));
+                        }
                         self.cookie_jar = h.cookie_jar.clone();
                         self.local_storage.insert(origin_key, h.origin_storage.clone());
                         drop(h);
+                        if let Some(op_id) = opener_id {
+                            let child_origin = final_url.origin().ascii_serialization();
+                            self.deliver_opener_messages(
+                                op_id,
+                                &child_origin,
+                                init_opener_msgs,
+                                fonts,
+                                viewport_w,
+                                800.0,
+                            );
+                        }
                         for (bu, br) in extra_blocks {
                             self.shield.record_block(&bu, &br);
                         }
@@ -1902,6 +2021,11 @@ impl BrowserState {
                     };
 
                 let tab = &mut self.tabs[tab_idx];
+                timings.js_ms = js_elapsed_ms;
+                timings.style_ms = (t_style_js.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                    .saturating_sub(js_elapsed_ms);
+                tab.timings = timings;
+                tab.script_sources = script_sources;
                 tab.current_url = final_url.clone();
                 tab.page_title = final_title;
                 tab.doc = final_doc;
@@ -1930,6 +2054,7 @@ impl BrowserState {
                 tab.forms.reset();
                 tab.focused_link = None;
                 tab.scroll_y = 0.0;
+                tab.container_scroll.clear();
                 tab.forms.sync_from_dom(&tab.doc);
                 tab.network_log = network_log;
                 tab.network_log.extend(extra_net);
@@ -2001,6 +2126,8 @@ impl BrowserState {
                 tab.page_frames.clear();
                 tab.media.reset();
                 tab.forms.reset();
+                tab.timings = PageTimings::default();
+                tab.script_sources.clear();
                 tab.focused_link = None;
                 tab.scroll_y = 0.0;
                 tab.network_log = vec![NetworkEntry {
@@ -2034,6 +2161,8 @@ impl BrowserState {
                 tab.page_frames.clear();
                 tab.media.reset();
                 tab.forms.reset();
+                tab.timings = PageTimings::default();
+                tab.script_sources.clear();
                 tab.focused_link = None;
                 tab.scroll_y = 0.0;
                 tab.network_log = vec![NetworkEntry {
@@ -2054,7 +2183,8 @@ impl BrowserState {
         }
         let tab = &mut self.tabs[tab_idx];
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_with_frames(
+        let t_layout = Instant::now();
+        tab.layout = layout_document_with_scrolls(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -2064,7 +2194,9 @@ impl BrowserState {
             Some(&tab.forms),
             Some(&tab.media),
             &tab.page_frames,
+            &tab.container_scroll,
         );
+        tab.timings.layout_ms = t_layout.elapsed().as_millis().min(u32::MAX as u128) as u32;
     }
 }
 
@@ -2080,8 +2212,10 @@ pub fn load_page_with_options(
     is_same_site: bool,
     post_form_body: Option<&str>,
 ) -> Result<FetchOutcome, String> {
+    let t_fetch = Instant::now();
     match fetch_document_with_options(url, policy, jar_snapshot, is_same_site, post_form_body)? {
         Ok(resp) => {
+            let fetch_ms = t_fetch.elapsed().as_millis().min(u32::MAX as u128) as u32;
             if let Some(pending) = resp.download {
                 return Ok(FetchOutcome::DownloadOffer {
                     url: resp.final_url,
@@ -2099,7 +2233,9 @@ pub fn load_page_with_options(
             let mut set_cookies = resp.set_cookies;
             let mut console_logs = Vec::new();
 
+            let t_parse = Instant::now();
             let doc = parse_html(&resp.body);
+            let parse_ms = t_parse.elapsed().as_millis().min(u32::MAX as u128) as u32;
             let title = doc
                 .title()
                 .unwrap_or_else(|| resp.final_url.as_str().to_string());
@@ -2186,10 +2322,25 @@ pub fn load_page_with_options(
             }
 
             let mut scripts = Vec::new();
+            let mut script_sources = Vec::new();
             for source in doc.discover_scripts(&resp.final_url) {
                 match source {
-                    ScriptSource::Inline(code) => scripts.push((code, false)),
-                    ScriptSource::ModuleInline(code) => scripts.push((code, true)),
+                    ScriptSource::Inline(code) => {
+                        script_sources.push(ScriptSourceInfo {
+                            label: "<inline script>".to_string(),
+                            bytes: code.len(),
+                            is_module: false,
+                        });
+                        scripts.push((code, false));
+                    }
+                    ScriptSource::ModuleInline(code) => {
+                        script_sources.push(ScriptSourceInfo {
+                            label: "<inline module>".to_string(),
+                            bytes: code.len(),
+                            is_module: true,
+                        });
+                        scripts.push((code, true));
+                    }
                     ScriptSource::External(ref script_url) | ScriptSource::ModuleExternal(ref script_url) => {
                         let is_module = matches!(source, ScriptSource::ModuleExternal(_));
                         match fetch_text_subresource(
@@ -2207,6 +2358,11 @@ pub fn load_page_with_options(
                                     url: script_url.as_str().to_string(),
                                 });
                                 set_cookies.extend(res.set_cookies);
+                                script_sources.push(ScriptSourceInfo {
+                                    label: script_url.as_str().to_string(),
+                                    bytes: res.body.len(),
+                                    is_module,
+                                });
                                 scripts.push((res.body, is_module));
                             }
                             Ok(Err((blocked_url, reason))) => {
@@ -2371,6 +2527,14 @@ pub fn load_page_with_options(
                 blocked_subresources,
                 network_log,
                 console_logs,
+                timings: PageTimings {
+                    fetch_ms,
+                    parse_ms,
+                    style_ms: 0,
+                    layout_ms: 0,
+                    js_ms: 0,
+                },
+                script_sources,
             })
         }
         Err((blocked_url, reason)) => Ok(FetchOutcome::Blocked {
@@ -2378,6 +2542,38 @@ pub fn load_page_with_options(
             reason,
         }),
     }
+}
+
+fn spawn_tab_media_job<F>(tab: &mut TabState, node_id: NodeId, work: F)
+where
+    F: FnOnce() -> MediaJobOutcome + Send + 'static,
+{
+    let kind = match tab.doc.tag_name(node_id).as_deref() {
+        Some("VIDEO") => MediaKind::Video,
+        _ => MediaKind::Audio,
+    };
+    if tab.inflight_media_jobs.len() >= 4
+        || ACTIVE_MEDIA_WORKERS.load(Ordering::Relaxed) >= MAX_ACTIVE_MEDIA_WORKERS
+    {
+        return;
+    }
+    tab.inflight_media_jobs.retain(|j| j.node_id != node_id);
+    ACTIVE_MEDIA_WORKERS.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let out = work();
+        ACTIVE_MEDIA_WORKERS.fetch_sub(1, Ordering::Relaxed);
+        let _ = tx.send(out);
+    });
+    tab.inflight_media_jobs.push(InflightMediaJob {
+        node_id,
+        kind,
+        auto_play: false,
+        pending_muted: false,
+        pending_volume: 1.0,
+        pending_seek: None,
+        rx,
+    });
 }
 
 fn fetch_and_decode_media_url(
@@ -2481,6 +2677,53 @@ fn render_error_html(url: &Url, err: &str) -> String {
     )
 }
 
+fn host_has_pending_side_effects(h: &crate::script::ScriptHostState) -> bool {
+    !h.console_logs.is_empty()
+        || !h.network_log.is_empty()
+        || !h.pending_history_urls.is_empty()
+        || !h.pending_media_cmds.is_empty()
+        || !h.cookie_writes.is_empty()
+        || !h.pending_window_opens.is_empty()
+        || !h.pending_opener_msgs.is_empty()
+        || h.pending_clipboard_write.is_some()
+}
+
+impl BrowserState {
+    fn deliver_opener_messages(
+        &mut self,
+        opener_tab_id: u64,
+        child_origin: &str,
+        msgs: Vec<(String, String)>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        if msgs.is_empty() {
+            return;
+        }
+        let Some(op_idx) = self.tabs.iter().position(|t| t.id == opener_tab_id) else {
+            return;
+        };
+        let opener_origin = self.tabs[op_idx].current_url.origin().ascii_serialization();
+        let (dirty, has_side_effects) = if let Some(rt) = &mut self.tabs[op_idx].script {
+            for (payload, target_origin) in msgs {
+                let exact_match = opener_origin != "null" && target_origin == opener_origin;
+                if target_origin == "*" || exact_match {
+                    rt.dispatch_window_message(child_origin, &payload);
+                }
+            }
+            let d = rt.take_dirty();
+            let s = host_has_pending_side_effects(&rt.host().borrow());
+            (d, s)
+        } else {
+            (false, false)
+        };
+        if dirty || has_side_effects {
+            self.sync_script_changes(op_idx, dirty, fonts, viewport_w, viewport_h);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2523,5 +2766,38 @@ mod tests {
         browser.active_mut().scroll_y = f32::NAN;
         browser.active_mut().clamp_scroll(600.0);
         assert_eq!(browser.active().scroll_y, 0.0);
+    }
+
+    #[test]
+    fn delivers_oauth_opener_postmessage_only_when_target_origin_matches() {
+        let mut browser = BrowserState::new(Url::parse("https://app.example/login").unwrap());
+        let opener_id = browser.active().id;
+        browser.tabs[0].script = Some(TabScriptRuntime::new(
+            parse_html("<html><body></body></html>"),
+            Url::parse("https://app.example/login").unwrap(),
+            browser.shield.policy.clone(),
+            browser.cookie_jar.clone(),
+            HashMap::new(),
+        ));
+        if let Some(rt) = &mut browser.tabs[0].script {
+            rt.eval_script(
+                "window.addEventListener('message', function(e) { console.log('oauth=' + e.origin + ':' + e.data.code); });",
+            );
+        }
+        let fonts = FontEngine::new();
+        browser.deliver_opener_messages(
+            opener_id,
+            "https://github.com",
+            vec![
+                (r#"{"code":"bad"}"#.to_string(), "https://wrong.example".to_string()),
+                (r#"{"code":"good123"}"#.to_string(), "https://app.example".to_string()),
+            ],
+            &fonts,
+            800.0,
+            600.0,
+        );
+        let logs = &browser.tabs[0].script.as_ref().unwrap().host().borrow().console_logs;
+        assert!(logs.iter().any(|l| l.message == "oauth=https://github.com:good123"));
+        assert!(!logs.iter().any(|l| l.message.contains("bad")));
     }
 }

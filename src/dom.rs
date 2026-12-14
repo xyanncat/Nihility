@@ -147,7 +147,7 @@ impl Document {
     /// Serialize an element subtree (such as inline `<svg>`) into bounded XML.
     pub fn serialize_svg_xml(&self, node_id: NodeId) -> Option<String> {
         let mut buf = String::new();
-        self.write_svg_node(node_id, 0, &mut buf, 256 * 1024);
+        self.write_markup_node(node_id, 0, &mut buf, 256 * 1024, true);
         if buf.is_empty() {
             None
         } else {
@@ -155,7 +155,26 @@ impl Document {
         }
     }
 
-    fn write_svg_node(&self, node_id: NodeId, depth: usize, out: &mut String, max_bytes: usize) {
+    /// Serialize children of an element into bounded HTML markup for `element.innerHTML`.
+    pub fn serialize_inner_html(&self, node_id: NodeId, max_bytes: usize) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
+        let mut buf = String::new();
+        for &child_id in &node.children {
+            self.write_markup_node(child_id, 0, &mut buf, max_bytes, false);
+        }
+        buf
+    }
+
+    fn write_markup_node(
+        &self,
+        node_id: NodeId,
+        depth: usize,
+        out: &mut String,
+        max_bytes: usize,
+        svg_mode: bool,
+    ) {
         if depth > MAX_DOM_DEPTH || out.len() >= max_bytes {
             return;
         }
@@ -169,32 +188,75 @@ impl Document {
                 }
                 out.push('<');
                 out.push_str(&el.tag);
-                if el.tag.eq_ignore_ascii_case("svg")
+                if svg_mode
+                    && el.tag.eq_ignore_ascii_case("svg")
                     && !el.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("xmlns"))
                 {
                     out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
                 }
                 for (k, v) in &el.attrs {
+                    if k.is_empty()
+                        || !k
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+                    {
+                        continue;
+                    }
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
                     push_escaped_xml(out, v);
                     out.push('"');
+                    if out.len() >= max_bytes {
+                        break;
+                    }
                 }
                 if node.children.is_empty() {
-                    out.push_str("/>");
+                    if svg_mode {
+                        out.push_str("/>");
+                    } else if matches!(
+                        el.tag.as_str(),
+                        "area"
+                            | "base"
+                            | "br"
+                            | "col"
+                            | "embed"
+                            | "hr"
+                            | "img"
+                            | "input"
+                            | "link"
+                            | "meta"
+                            | "source"
+                            | "track"
+                            | "wbr"
+                    ) {
+                        out.push('>');
+                    } else {
+                        out.push_str("></");
+                        out.push_str(&el.tag);
+                        out.push('>');
+                    }
                     return;
                 }
                 out.push('>');
                 for &child_id in &node.children {
-                    self.write_svg_node(child_id, depth + 1, out, max_bytes);
+                    self.write_markup_node(child_id, depth + 1, out, max_bytes, svg_mode);
                 }
                 out.push_str("</");
                 out.push_str(&el.tag);
                 out.push('>');
             }
             NodeData::Text(t) => {
-                push_escaped_xml(out, t);
+                let avail = max_bytes.saturating_sub(out.len());
+                if avail > 0 {
+                    let safe_end = t
+                        .char_indices()
+                        .take_while(|&(i, _)| i < avail)
+                        .last()
+                        .map(|(i, c)| i + c.len_utf8())
+                        .unwrap_or(0);
+                    push_escaped_xml(out, &t[..safe_end]);
+                }
             }
             NodeData::Document | NodeData::Comment => {}
         }

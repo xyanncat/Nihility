@@ -299,20 +299,13 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
-        if color.a == 0
-            || !rect_is_finite(&rect)
-            || !radius.is_finite()
-            || rect.width <= 0.0
-            || rect.height <= 0.0
-        {
-            return;
-        }
+    fn for_each_rounded_pixel<F: FnMut(&mut Self, i32, i32, f32, f32)>(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        mut f: F,
+    ) {
         let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
-        if r <= 0.5 {
-            self.fill_rect(rect, color);
-            return;
-        }
         let x0 = rect.x.max(self.clip.x).floor() as i32;
         let y0 = rect.y.max(self.clip.y).floor() as i32;
         let x1 = (rect.x + rect.width)
@@ -324,15 +317,16 @@ impl<'a> Canvas<'a> {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-
         let inner_left = rect.x + r;
         let inner_right = rect.x + rect.width - r;
         let inner_top = rect.y + r;
         let inner_bottom = rect.y + rect.height - r;
         let r_sq = r * r;
+        let h_inv = 1.0 / rect.height.max(1.0);
 
         for y in y0..y1 {
             let py = y as f32 + 0.5;
+            let t = ((py - rect.y) * h_inv).clamp(0.0, 1.0);
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
                 let dx = if px < inner_left {
@@ -349,11 +343,91 @@ impl<'a> Canvas<'a> {
                 } else {
                     0.0
                 };
-                if dx * dx + dy * dy <= r_sq {
-                    self.blend_pixel(x, y, color, color.a);
+                let d_sq = dx * dx + dy * dy;
+                if d_sq <= r_sq {
+                    f(self, x, y, d_sq, t);
                 }
             }
         }
+    }
+
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        if color.a == 0
+            || !rect_is_finite(&rect)
+            || !radius.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return;
+        }
+        let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        if r <= 0.5 {
+            self.fill_rect(rect, color);
+            return;
+        }
+        self.for_each_rounded_pixel(rect, r, |c, x, y, _, _| {
+            c.blend_pixel(x, y, color, color.a);
+        });
+    }
+
+    pub fn fill_linear_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        top: Color,
+        bottom: Color,
+        alpha_scale: f32,
+    ) {
+        if !rect_is_finite(&rect) || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+        };
+        self.for_each_rounded_pixel(rect, radius, |c, x, y, _, t| {
+            let col = Color::rgba(
+                lerp_u8(top.r, bottom.r, t),
+                lerp_u8(top.g, bottom.g, t),
+                lerp_u8(top.b, bottom.b, t),
+                ((lerp_u8(top.a, bottom.a, t) as f32) * alpha_scale).round() as u8,
+            );
+            if col.a > 0 {
+                c.blend_pixel(x, y, col, col.a);
+            }
+        });
+    }
+
+    pub fn stroke_rounded_outline(&mut self, rect: Rect, radius: f32, thickness: f32, color: Color) {
+        if color.a == 0 || thickness <= 0.0 || !rect_is_finite(&rect) {
+            return;
+        }
+        let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+        if r <= 0.5 {
+            self.stroke_rect_outline(rect, thickness, color);
+            return;
+        }
+        let inner_left = rect.x + thickness;
+        let inner_right = rect.x + rect.width - thickness;
+        let inner_top = rect.y + thickness;
+        let inner_bottom = rect.y + rect.height - thickness;
+        let inner_r_sq = (r - thickness).max(0.0).powi(2);
+        let c_left = rect.x + r;
+        let c_right = rect.x + rect.width - r;
+        let c_top = rect.y + r;
+        let c_bottom = rect.y + rect.height - r;
+        self.for_each_rounded_pixel(rect, r, |c, x, y, d_sq, _| {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let in_corner = (px < c_left || px > c_right) && (py < c_top || py > c_bottom);
+            let on_edge = if in_corner {
+                d_sq >= inner_r_sq
+            } else {
+                px < inner_left || px > inner_right || py < inner_top || py > inner_bottom
+            };
+            if on_edge {
+                c.blend_pixel(x, y, color, color.a);
+            }
+        });
     }
 
     pub fn stroke_rect_outline(&mut self, rect: Rect, thickness: f32, color: Color) {
@@ -666,7 +740,35 @@ pub fn paint_document(
                 box_frag.border_color.b,
                 ((box_frag.border_color.a as f32) * alpha_scale).round() as u8,
             );
-            if bg.a > 0 {
+            if let Some(sh) = box_frag.box_shadow {
+                let steps = if sh.blur > 1.0 { 3 } else { 1 };
+                for s in 0..steps {
+                    let spread = (sh.blur * 0.28) * ((steps - s) as f32);
+                    let sr = Rect {
+                        x: r.x + sh.offset_x - spread,
+                        y: r.y + sh.offset_y - spread,
+                        width: r.width + spread * 2.0,
+                        height: r.height + spread * 2.0,
+                    };
+                    let sa = ((sh.color.a as f32) * alpha_scale / (steps as f32 + 0.5)).round() as u8;
+                    if sa > 0 {
+                        canvas.fill_rounded_rect(
+                            sr,
+                            box_frag.border_radius + spread,
+                            Color::rgba(sh.color.r, sh.color.g, sh.color.b, sa),
+                        );
+                    }
+                }
+            }
+            if let Some(grad) = box_frag.background_gradient {
+                canvas.fill_linear_gradient(
+                    r,
+                    box_frag.border_radius,
+                    grad.top,
+                    grad.bottom,
+                    alpha_scale,
+                );
+            } else if bg.a > 0 {
                 if box_frag.border_radius > 0.5 {
                     canvas.fill_rounded_rect(r, box_frag.border_radius, bg);
                 } else {
@@ -675,49 +777,56 @@ pub fn paint_document(
             }
             let bw = box_frag.border_width;
             if bc.a > 0 {
-                if bw.top > 0.0 {
-                    canvas.fill_rect(
-                        Rect {
-                            x: r.x,
-                            y: r.y,
-                            width: r.width,
-                            height: bw.top,
-                        },
-                        bc,
-                    );
-                }
-                if bw.bottom > 0.0 {
-                    canvas.fill_rect(
-                        Rect {
-                            x: r.x,
-                            y: r.y + r.height - bw.bottom,
-                            width: r.width,
-                            height: bw.bottom,
-                        },
-                        bc,
-                    );
-                }
-                if bw.left > 0.0 {
-                    canvas.fill_rect(
-                        Rect {
-                            x: r.x,
-                            y: r.y,
-                            width: bw.left,
-                            height: r.height,
-                        },
-                        bc,
-                    );
-                }
-                if bw.right > 0.0 {
-                    canvas.fill_rect(
-                        Rect {
-                            x: r.x + r.width - bw.right,
-                            y: r.y,
-                            width: bw.right,
-                            height: r.height,
-                        },
-                        bc,
-                    );
+                if box_frag.border_radius > 0.5
+                    && (bw.top - bw.left).abs() < 0.5
+                    && bw.top > 0.0
+                {
+                    canvas.stroke_rounded_outline(r, box_frag.border_radius, bw.top, bc);
+                } else {
+                    if bw.top > 0.0 {
+                        canvas.fill_rect(
+                            Rect {
+                                x: r.x,
+                                y: r.y,
+                                width: r.width,
+                                height: bw.top,
+                            },
+                            bc,
+                        );
+                    }
+                    if bw.bottom > 0.0 {
+                        canvas.fill_rect(
+                            Rect {
+                                x: r.x,
+                                y: r.y + r.height - bw.bottom,
+                                width: r.width,
+                                height: bw.bottom,
+                            },
+                            bc,
+                        );
+                    }
+                    if bw.left > 0.0 {
+                        canvas.fill_rect(
+                            Rect {
+                                x: r.x,
+                                y: r.y,
+                                width: bw.left,
+                                height: r.height,
+                            },
+                            bc,
+                        );
+                    }
+                    if bw.right > 0.0 {
+                        canvas.fill_rect(
+                            Rect {
+                                x: r.x + r.width - bw.right,
+                                y: r.y,
+                                width: bw.right,
+                                height: r.height,
+                            },
+                            bc,
+                        );
+                    }
                 }
             }
             if box_frag.clip.is_some() {
@@ -1087,6 +1196,32 @@ pub fn paint_document(
             }
         }
     } // end z_layer
+
+    for sc in &layout.scroll_containers {
+        if sc.max_scroll_y <= 1.0 || sc.rect.height < 16.0 || sc.rect.width < 12.0 {
+            continue;
+        }
+        let sy = if sc.fixed { 0.0 } else { scroll_y };
+        let clip = intersect_viewport_clip(viewport, sc.clip, scroll_y, sc.fixed);
+        if clip.width <= 0.0 || clip.height <= 0.0 {
+            continue;
+        }
+        canvas.set_clip(clip);
+        let track_h = sc.rect.height;
+        let thumb_h = (track_h * (track_h / (track_h + sc.max_scroll_y))).clamp(18.0, track_h);
+        let ratio = (sc.scroll_y / sc.max_scroll_y).clamp(0.0, 1.0);
+        let thumb_y = viewport.y + sc.rect.y - sy + (track_h - thumb_h) * ratio;
+        canvas.fill_rounded_rect(
+            Rect {
+                x: viewport.x + sc.rect.x + sc.rect.width - 7.0,
+                y: thumb_y + 2.0,
+                width: 4.0,
+                height: (thumb_h - 4.0).max(8.0),
+            },
+            2.0,
+            Color::rgba(148, 163, 184, 140),
+        );
+    }
 
     canvas.reset_clip();
 }

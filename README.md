@@ -142,14 +142,14 @@ Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipy
 
 ## Releases & Packaging
 
-- **GitHub Releases:** Prebuilt Linux (`nihility-linux-x86_64`) and Windows (`nihility-windows-x86_64.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.11.0`, `MIT` license).
+- **GitHub Releases:** Prebuilt pure-Rust Linux/Windows (`nihility-linux-x86_64`, `nihility-windows-x86_64.exe`) and opt-in H.264 (`nihility-linux-x86_64-h264`, `nihility-windows-x86_64-h264.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v1.0.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`0.11.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`1.0.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 

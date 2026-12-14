@@ -4,8 +4,9 @@ use crate::image_cache::decode_svg_bytes;
 use crate::media::{MediaKind, MediaRenderSnapshot, TabMediaState};
 use crate::paint::RgbaSprite;
 use crate::style::{
-    AlignItemsKind, BoxSizingKind, Color, ComputedStyle, Display, Edges, FlexDirectionKind,
-    FontFamilyKind, GridTrackKind, JustifyContentKind, Length, PositionKind, StyleTree, TextAlign,
+    AlignItemsKind, BoxShadow, BoxSizingKind, Color, ComputedStyle, Display, Edges,
+    FlexDirectionKind, FontFamilyKind, GridTrackKind, JustifyContentKind, Length, LinearGradient,
+    PositionKind, StyleTree, TextAlign,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -30,14 +31,26 @@ pub struct BoxFragment {
     pub node_id: NodeId,
     pub rect: Rect,
     pub background: Color,
+    pub background_gradient: Option<LinearGradient>,
     pub border_color: Color,
     pub border_width: Edges,
     pub border_radius: f32,
+    pub box_shadow: Option<BoxShadow>,
     pub opacity: f32,
     pub z_index: i32,
     pub fixed: bool,
     pub clip: Option<Rect>,
     pub(crate) layer_tier: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollContainerHitbox {
+    pub node_id: NodeId,
+    pub rect: Rect,
+    pub max_scroll_y: f32,
+    pub scroll_y: f32,
+    pub fixed: bool,
+    pub clip: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +193,7 @@ pub struct LayoutOutput {
     pub control_hits: Vec<ControlHitbox>,
     pub media_hits: Vec<MediaHitbox>,
     pub links: Vec<LinkHitbox>,
+    pub scroll_containers: Vec<ScrollContainerHitbox>,
     pub content_height: f32,
     pub page_bg: Color,
 }
@@ -195,6 +209,7 @@ impl LayoutOutput {
             control_hits: Vec::new(),
             media_hits: Vec::new(),
             links: Vec::new(),
+            scroll_containers: Vec::new(),
             content_height: 0.0,
             page_bg: Color::WHITE,
         }
@@ -462,6 +477,35 @@ pub fn layout_document_with_frames(
     media: Option<&TabMediaState>,
     frames: &HashMap<String, EmbeddedFrame>,
 ) -> LayoutOutput {
+    let empty_scrolls = HashMap::new();
+    layout_document_with_scrolls(
+        doc,
+        styles,
+        viewport_width,
+        measurer,
+        base_url,
+        images,
+        forms,
+        media,
+        frames,
+        &empty_scrolls,
+    )
+}
+
+/// Full layout with per-container `overflow: auto | scroll` vertical scroll offsets.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_with_scrolls(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
+    frames: &HashMap<String, EmbeddedFrame>,
+    container_scrolls: &HashMap<NodeId, f32>,
+) -> LayoutOutput {
     layout_document_inner(
         doc,
         styles,
@@ -472,6 +516,7 @@ pub fn layout_document_with_frames(
         forms,
         media,
         frames,
+        container_scrolls,
         0,
     )
 }
@@ -487,6 +532,7 @@ fn layout_document_inner(
     forms: Option<&FormState>,
     media: Option<&TabMediaState>,
     frames: &HashMap<String, EmbeddedFrame>,
+    container_scrolls: &HashMap<NodeId, f32>,
     frame_depth: usize,
 ) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
@@ -511,6 +557,7 @@ fn layout_document_inner(
         control_hits: Vec::new(),
         media_hits: Vec::new(),
         links: Vec::new(),
+        scroll_containers: Vec::new(),
         content_height: 0.0,
         page_bg,
     };
@@ -560,6 +607,7 @@ fn layout_document_inner(
         base_url,
         images,
         frames,
+        container_scrolls,
         frame_depth,
         viewport_w: vw,
     };
@@ -1057,29 +1105,6 @@ fn build_media_atom(
         });
     }
 
-    if el.tag.eq_ignore_ascii_case("canvas") {
-        let key = format!("canvas:{node_id}");
-        let cw = parse_dim_attr(el.attr("width")).unwrap_or(300.0).clamp(1.0, 1920.0);
-        let ch = parse_dim_attr(el.attr("height")).unwrap_or(150.0).clamp(1.0, 1080.0);
-        let sprite = if let Some(cached) = images.get(&key) {
-            cached.clone()
-        } else {
-            Arc::new(RgbaSprite {
-                width: 1,
-                height: 1,
-                rgba: vec![0, 0, 0, 0],
-            })
-        };
-        let (w, h) = resolve_media_box(el, style, cw, ch);
-        return Some(InlineAtom::Image {
-            sprite,
-            width: w,
-            height: h,
-            style: style.clone(),
-            href: href.map(str::to_string),
-        });
-    }
-
     let alt = el.attr("alt").map(str::trim).unwrap_or("");
     if !alt.is_empty() {
         return Some(InlineAtom::Word {
@@ -1419,12 +1444,25 @@ fn to_taffy_style(style: &ComputedStyle, el: Option<&ElementData>) -> taffy::Sty
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct PaintMeta {
     z_index: i32,
     fixed: bool,
     layer_tier: u8,
     clip: Option<Rect>,
+    opacity: f32,
+}
+
+impl Default for PaintMeta {
+    fn default() -> Self {
+        Self {
+            z_index: 0,
+            fixed: false,
+            layer_tier: 0,
+            clip: None,
+            opacity: 1.0,
+        }
+    }
 }
 
 struct EmitContext<'a> {
@@ -1434,6 +1472,7 @@ struct EmitContext<'a> {
     base_url: Option<&'a Url>,
     images: &'a HashMap<String, Arc<RgbaSprite>>,
     frames: &'a HashMap<String, EmbeddedFrame>,
+    container_scrolls: &'a HashMap<NodeId, f32>,
     frame_depth: usize,
     viewport_w: f32,
 }
@@ -1572,6 +1611,8 @@ fn emit_taffy_fragments(
                     abs_y = py;
                 }
             }
+            abs_x += style.transform_offset.0;
+            abs_y += style.transform_offset.1;
             let el_opt = match &ctx.doc.nodes[*dom_id].data {
                 NodeData::Element(el) => Some(el),
                 _ => None,
@@ -1588,6 +1629,7 @@ fn emit_taffy_fragments(
             } else {
                 parent_meta.clip
             };
+            let eff_opacity = (parent_meta.opacity * style.opacity).clamp(0.0, 1.0);
             let meta = PaintMeta {
                 z_index: if is_positioned || style.z_index != 0 {
                     style.z_index
@@ -1601,6 +1643,7 @@ fn emit_taffy_fragments(
                     parent_meta.layer_tier
                 },
                 clip: child_clip,
+                opacity: eff_opacity,
             };
             let is_body = el_opt.map(|el| el.tag == "body").unwrap_or(false);
             if style.display != Display::None {
@@ -1612,10 +1655,16 @@ fn emit_taffy_fragments(
                     } else {
                         style.background_color
                     },
+                    background_gradient: if is_body {
+                        None
+                    } else {
+                        style.background_gradient
+                    },
                     border_color: style.border_color,
                     border_width: style.border_width,
                     border_radius: style.border_radius,
-                    opacity: style.opacity,
+                    box_shadow: style.box_shadow,
+                    opacity: eff_opacity,
                     z_index: meta.z_index,
                     fixed: meta.fixed,
                     clip: parent_meta.clip,
@@ -1646,8 +1695,44 @@ fn emit_taffy_fragments(
                     }
                 }
             }
+            let scroll_offset_y = if style.overflow_scroll && style.display != Display::None {
+                let child_content_h = handle
+                    .children
+                    .iter()
+                    .filter_map(|c| tree.layout(c.taffy_id).ok())
+                    .map(|cl| cl.location.y + cl.size.height.max(cl.content_size.height))
+                    .fold(layout.content_size.height, f32::max);
+                let max_scroll_y = (child_content_h - layout.size.height).max(0.0);
+                let sy = ctx
+                    .container_scrolls
+                    .get(dom_id)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, max_scroll_y);
+                if max_scroll_y > 0.5 {
+                    out.scroll_containers.push(ScrollContainerHitbox {
+                        node_id: *dom_id,
+                        rect: box_rect,
+                        max_scroll_y,
+                        scroll_y: sy,
+                        fixed: meta.fixed,
+                        clip: parent_meta.clip,
+                    });
+                }
+                sy
+            } else {
+                0.0
+            };
             for ch in &handle.children {
-                emit_taffy_fragments(tree, ch, abs_x, abs_y, ctx, meta, out);
+                emit_taffy_fragments(
+                    tree,
+                    ch,
+                    abs_x,
+                    abs_y - scroll_offset_y,
+                    ctx,
+                    meta,
+                    out,
+                );
             }
         }
         BoxKind::AnonymousBlock => {
@@ -1688,6 +1773,7 @@ fn emit_iframe_sublayout(
         return;
     };
 
+    let empty_scrolls = HashMap::new();
     let child_out = layout_document_inner(
         &frame.doc,
         &frame.styles,
@@ -1698,6 +1784,7 @@ fn emit_iframe_sublayout(
         None,
         None,
         &HashMap::new(),
+        &empty_scrolls,
         ctx.frame_depth + 1,
     );
 
@@ -1706,9 +1793,11 @@ fn emit_iframe_sublayout(
         node_id: 0,
         rect: inner,
         background: child_out.page_bg,
+        background_gradient: None,
         border_color: Color::TRANSPARENT,
         border_width: Edges::default(),
         border_radius: 0.0,
+        box_shadow: None,
         opacity: 1.0,
         z_index: meta.z_index,
         fixed: meta.fixed,
@@ -1947,12 +2036,18 @@ fn run_inline_pass(
             match item.kind {
                 PendingKind::Word { text, style } => {
                     let text_y = y_pos + ((line_h - item.height) * 0.5).max(0.0);
+                    let scaled_color = Color::rgba(
+                        style.color.r,
+                        style.color.g,
+                        style.color.b,
+                        ((style.color.a as f32) * meta.opacity).round() as u8,
+                    );
                     out.texts.push(TextFragment {
                         x,
                         y: text_y,
                         width: item.width,
                         text,
-                        color: style.color,
+                        color: scaled_color,
                         font_size: style.font_size,
                         bold: style.bold,
                         underline: style.underline,
@@ -2480,5 +2575,50 @@ mod tests {
         assert!((cells[1].rect.x - cells[3].rect.x).abs() < 1.0);
         assert!(layout.links.iter().any(|l| l.href == "https://example.com/sub"));
         assert!(!layout.links.iter().any(|l| l.href.starts_with("file:")));
+    }
+
+    #[test]
+    fn overflow_scroll_container_offsets_children_and_propagates_opacity() {
+        let html = r#"<html><body>
+            <div id="scroller" style="height: 80px; overflow: auto; opacity: 0.5;">
+                <p>LineOne</p><p>LineTwo</p><p>LineThree</p><p>LineFour</p><p>LineFive</p>
+            </div>
+        </body></html>"#;
+        let doc = parse_html(html);
+        let scroller_id = doc.find_by_id("scroller").unwrap();
+        let styles = compute_styles(&doc, &[]);
+        let mut scrolls = HashMap::new();
+        let lo0 = layout_document_with_scrolls(
+            &doc,
+            &styles,
+            400.0,
+            &FixedMeasurer,
+            None,
+            &HashMap::new(),
+            None,
+            None,
+            &HashMap::new(),
+            &scrolls,
+        );
+        assert_eq!(lo0.scroll_containers.len(), 1);
+        assert!(lo0.scroll_containers[0].max_scroll_y > 0.0);
+        let y0 = lo0.texts.iter().find(|t| t.text == "LineOne").unwrap().y;
+        assert!(lo0.texts.iter().all(|t| t.color.a <= 130));
+
+        scrolls.insert(scroller_id, 20.0);
+        let lo1 = layout_document_with_scrolls(
+            &doc,
+            &styles,
+            400.0,
+            &FixedMeasurer,
+            None,
+            &HashMap::new(),
+            None,
+            None,
+            &HashMap::new(),
+            &scrolls,
+        );
+        let y1 = lo1.texts.iter().find(|t| t.text == "LineOne").unwrap().y;
+        assert!((y0 - y1 - 20.0).abs() < 0.5);
     }
 }

@@ -21,6 +21,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use url::Url;
+use vp9dec::{Decoder as Vp9Decoder, Frame as Vp9Frame, PlaneData as Vp9PlaneData};
 
 pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MEDIA_WIDTH: u32 = 1920;
@@ -328,9 +329,12 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
     if bytes.len() < 32 || &bytes[0..4] != b"DKIF" {
         return Err("Invalid IVF header".to_string());
     }
-    if &bytes[8..12] != b"AV01" {
-        return Err("IVF stream is not AV01".to_string());
-    }
+    let fourcc = &bytes[8..12];
+    let is_vp9 = match fourcc {
+        b"AV01" => false,
+        b"VP90" => true,
+        _ => return Err("IVF stream is not AV01 or VP90".to_string()),
+    };
     let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
     let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
     if width == 0 || height == 0 || width > MAX_MEDIA_WIDTH || height > MAX_MEDIA_HEIGHT {
@@ -340,14 +344,21 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
     let num = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]).max(1) as f64;
     let tb = num / den;
 
-    let mut decoder =
-        Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?;
+    let mut av1_decoder = if !is_vp9 {
+        Some(Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?)
+    } else {
+        None
+    };
+    let mut vp9_decoder = is_vp9.then(Vp9Decoder::new);
     let mut frames = Vec::new();
     let mut total_rgba_bytes = 0usize;
     let mut off = 32usize;
     let mut last_pts = 0.0f32;
 
-    while off + 12 <= bytes.len() && frames.len() < MAX_VIDEO_FRAMES {
+    while off + 12 <= bytes.len()
+        && frames.len() < MAX_VIDEO_FRAMES
+        && total_rgba_bytes < MAX_VIDEO_RGBA_BYTES
+    {
         let frame_sz =
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
         let pts_raw = u64::from_le_bytes([
@@ -369,36 +380,57 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
         let pts_secs = (pts_raw as f64 * tb) as f32;
         last_pts = last_pts.max(pts_secs);
 
-        if let Some(frame) = decoder
-            .decode(payload)
-            .map_err(|e| format!("AV1 decode error: {e:?}"))?
-        {
-            if !push_video_frame_bounded(
-                &mut frames,
-                &mut total_rgba_bytes,
-                pts_secs,
-                av1_frame_to_sprite(&frame)?,
-            ) {
-                break;
+        if let Some(decoder) = av1_decoder.as_mut() {
+            if let Some(frame) = decoder
+                .decode(payload)
+                .map_err(|e| format!("AV1 decode error: {e:?}"))?
+            {
+                if !push_video_frame_bounded(
+                    &mut frames,
+                    &mut total_rgba_bytes,
+                    pts_secs,
+                    av1_frame_to_sprite(&frame)?,
+                ) {
+                    break;
+                }
+            }
+        } else if let Some(decoder) = vp9_decoder.as_mut() {
+            let decoded_list = decoder
+                .decode_frame(payload)
+                .map_err(|e| format!("VP9 decode error: {e:?}"))?;
+            for decoded in decoded_list {
+                if let Some(frame) = decoded.frame {
+                    if !push_video_frame_bounded(
+                        &mut frames,
+                        &mut total_rgba_bytes,
+                        pts_secs,
+                        vp9_frame_to_sprite(&frame)?,
+                    ) {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    if let Ok(flushed) = decoder.flush() {
-        for frame in flushed {
-            if !push_video_frame_bounded(
-                &mut frames,
-                &mut total_rgba_bytes,
-                last_pts,
-                av1_frame_to_sprite(&frame)?,
-            ) {
-                break;
+    if let Some(mut decoder) = av1_decoder {
+        if let Ok(flushed) = decoder.flush() {
+            for frame in flushed {
+                if !push_video_frame_bounded(
+                    &mut frames,
+                    &mut total_rgba_bytes,
+                    last_pts,
+                    av1_frame_to_sprite(&frame)?,
+                ) {
+                    break;
+                }
             }
         }
     }
 
+    let codec_label = if is_vp9 { "VP9" } else { "AV1" };
     if frames.is_empty() {
-        return Err("IVF stream yielded zero AV1 video frames".to_string());
+        return Err(format!("IVF stream yielded zero {codec_label} video frames"));
     }
 
     let duration_secs = (last_pts + 1.0 / 30.0).max(0.1);
@@ -406,23 +438,30 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
         duration_secs,
         video_frames: frames,
         audio: None,
-        label: format!("AV1 {width}x{height}"),
+        label: format!("{codec_label} {width}x{height}"),
     })
 }
 
 fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia, String> {
+    #[derive(Clone, Copy)]
+    enum MkvVideoCodec {
+        Av1,
+        Vp9,
+    }
+
     let mut mkv = MatroskaFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Invalid WebM/MKV container: {e}"))?;
     let ts_scale_ns = mkv.info().timestamp_scale().get() as f64;
 
-    let mut av1_video_track: Option<u64> = None;
+    let mut video_track: Option<(u64, MkvVideoCodec)> = None;
     let mut opus_track_cfg: Option<(u64, usize, usize)> = None;
     for track in mkv.tracks() {
-        if av1_video_track.is_none()
-            && track.track_type() == TrackType::Video
-            && track.codec_id() == "V_AV1"
-        {
-            av1_video_track = Some(track.track_number().get());
+        if video_track.is_none() && track.track_type() == TrackType::Video {
+            match track.codec_id() {
+                "V_AV1" => video_track = Some((track.track_number().get(), MkvVideoCodec::Av1)),
+                "V_VP9" => video_track = Some((track.track_number().get(), MkvVideoCodec::Vp9)),
+                _ => {}
+            }
         } else if opus_track_cfg.is_none()
             && track.track_type() == TrackType::Audio
             && track.codec_id() == "A_OPUS"
@@ -448,18 +487,22 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
 
     let mut video_frames = Vec::new();
     let mut total_rgba_bytes = 0usize;
-    let mut video_budget_hit = av1_video_track.is_none();
+    let mut video_budget_hit = video_track.is_none();
     let mut max_video_pts = 0.0f32;
     let mut opus_packets: Vec<Vec<u8>> = Vec::new();
     let mut opus_packet_bytes = 0usize;
     let opus_track_num = opus_track_cfg.map(|(n, _, _)| n);
+    let codec_label = match video_track {
+        Some((_, MkvVideoCodec::Vp9)) => "VP9",
+        _ => "AV1",
+    };
 
-    if av1_video_track.is_some() || opus_track_num.is_some() {
-        let mut av1_decoder = if av1_video_track.is_some() {
-            Some(Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?)
-        } else {
-            None
-        };
+    if let Some((v_track_num, v_codec)) = video_track {
+        let mut av1_decoder = matches!(v_codec, MkvVideoCodec::Av1)
+            .then(Av1Decoder::new)
+            .transpose()
+            .map_err(|e| format!("AV1 decoder init failed: {e:?}"))?;
+        let mut vp9_decoder = matches!(v_codec, MkvVideoCodec::Vp9).then(Vp9Decoder::new);
         let mut pkt = MkvFrame::default();
         loop {
             let has_more = match mkv.next_frame(&mut pkt) {
@@ -474,7 +517,7 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
             if !has_more {
                 break;
             }
-            if Some(pkt.track) == av1_video_track && !pkt.data.is_empty() {
+            if pkt.track == v_track_num && !pkt.data.is_empty() {
                 if !video_budget_hit {
                     let pts_secs = ((pkt.timestamp as f64) * ts_scale_ns / 1_000_000_000.0) as f32;
                     max_video_pts = max_video_pts.max(pts_secs);
@@ -487,6 +530,22 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
                                 av1_frame_to_sprite(&frame)?,
                             ) {
                                 video_budget_hit = true;
+                            }
+                        }
+                    } else if let Some(decoder) = vp9_decoder.as_mut() {
+                        if let Ok(decoded_list) = decoder.decode_frame(&pkt.data) {
+                            for decoded in decoded_list {
+                                if let Some(frame) = decoded.frame {
+                                    if !push_video_frame_bounded(
+                                        &mut video_frames,
+                                        &mut total_rgba_bytes,
+                                        pts_secs,
+                                        vp9_frame_to_sprite(&frame)?,
+                                    ) {
+                                        video_budget_hit = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -520,6 +579,20 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
                 }
             }
         }
+    } else if opus_track_num.is_some() {
+        let mut pkt = MkvFrame::default();
+        while opus_packets.len() < 6000 {
+            let Ok(true) = mkv.next_frame(&mut pkt) else {
+                break;
+            };
+            if Some(pkt.track) == opus_track_num
+                && !pkt.data.is_empty()
+                && opus_packet_bytes.saturating_add(pkt.data.len()) <= MAX_MEDIA_BYTES
+            {
+                opus_packet_bytes += pkt.data.len();
+                opus_packets.push(pkt.data.clone());
+            }
+        }
     }
 
     let opus_audio = if let Some((_, channels, pre_skip)) = opus_track_cfg {
@@ -536,17 +609,17 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
     let audio = opus_audio.or_else(|| decode_audio_symphonia(bytes.to_vec(), Some(&ext)).ok());
 
     if video_frames.is_empty() && audio.is_none() {
-        return Err("No supported AV1 video or audio track found in WebM/MKV".to_string());
+        return Err("No supported AV1/VP9 video or audio track found in WebM/MKV".to_string());
     }
 
     let audio_dur = audio.as_ref().map(|a| a.duration_secs).unwrap_or(0.0);
     let duration_secs = (max_video_pts + 0.04).max(audio_dur).max(0.1);
     let label = match (video_frames.first(), &audio) {
         (Some(f), Some(a)) => format!(
-            "AV1 {}x{} + {}Hz",
+            "{codec_label} {}x{} + {}Hz",
             f.sprite.width, f.sprite.height, a.sample_rate
         ),
-        (Some(f), None) => format!("AV1 {}x{}", f.sprite.width, f.sprite.height),
+        (Some(f), None) => format!("{codec_label} {}x{}", f.sprite.width, f.sprite.height),
         (None, Some(a)) => format!("Audio {}Hz {}ch", a.sample_rate, a.channels),
         (None, None) => "Media".to_string(),
     };
@@ -617,6 +690,7 @@ const MP4_MAX_SIBLING_BOXES: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mp4VideoCodec {
     Av1,
+    Vp9,
     #[cfg(feature = "h264")]
     H264,
 }
@@ -825,6 +899,7 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
     #[cfg(feature = "h264")]
     let (codec, nal_length_size, avcc_sps_pps) = match &codec_fourcc {
         b"av01" => (Mp4VideoCodec::Av1, 4usize, Vec::new()),
+        b"vp09" => (Mp4VideoCodec::Vp9, 4usize, Vec::new()),
         b"avc1" | b"avc3" => {
             let entry_slice = &stsd_data[8 + entry_s..8 + entry_e];
             let mut found = (4usize, Vec::new());
@@ -845,6 +920,7 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
     #[cfg(not(feature = "h264"))]
     let codec = match &codec_fourcc {
         b"av01" => Mp4VideoCodec::Av1,
+        b"vp09" => Mp4VideoCodec::Vp9,
         _ => return Ok(None),
     };
 
@@ -1302,6 +1378,33 @@ fn decode_mp4_video(bytes: &[u8]) -> Result<DecodedMedia, String> {
                     }
                 }
             }
+            Mp4VideoCodec::Vp9 => {
+                codec_name = "VP9";
+                let mut decoder = Vp9Decoder::new();
+                for sample in &track.samples {
+                    if video_frames.len() >= MAX_VIDEO_FRAMES
+                        || total_rgba_bytes >= MAX_VIDEO_RGBA_BYTES
+                    {
+                        break;
+                    }
+                    let pkt = &bytes[sample.offset..sample.offset + sample.len];
+                    max_video_pts = max_video_pts.max(sample.pts_secs);
+                    if let Ok(decoded_list) = decoder.decode_frame(pkt) {
+                        for decoded in decoded_list {
+                            if let Some(frame) = decoded.frame {
+                                if !push_video_frame_bounded(
+                                    &mut video_frames,
+                                    &mut total_rgba_bytes,
+                                    sample.pts_secs,
+                                    vp9_frame_to_sprite(&frame)?,
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             #[cfg(feature = "h264")]
             Mp4VideoCodec::H264 => {
                 codec_name = "H.264";
@@ -1350,7 +1453,7 @@ fn decode_mp4_video(bytes: &[u8]) -> Result<DecodedMedia, String> {
 
     let audio = decode_audio_symphonia(bytes.to_vec(), Some("mp4")).ok();
     if video_frames.is_empty() && audio.is_none() {
-        return Err("No supported video (AV1/H.264) or audio track found in MP4".to_string());
+        return Err("No supported video (AV1/VP9/H.264) or audio track found in MP4".to_string());
     }
 
     let audio_dur = audio.as_ref().map(|a| a.duration_secs).unwrap_or(0.0);
@@ -1466,6 +1569,63 @@ fn decode_audio_symphonia(
     })
 }
 
+fn vp9_plane_len(plane: &Vp9PlaneData) -> usize {
+    match plane {
+        Vp9PlaneData::U8(v) => v.len(),
+        Vp9PlaneData::U16(v) => v.len(),
+    }
+}
+
+fn vp9_plane_sample(plane: &Vp9PlaneData, idx: usize, shift: u8, default: u8) -> u8 {
+    match plane {
+        Vp9PlaneData::U8(v) => v.get(idx).copied().unwrap_or(default),
+        Vp9PlaneData::U16(v) => v
+            .get(idx)
+            .map(|&s| ((s >> shift) & 0xFF) as u8)
+            .unwrap_or(default),
+    }
+}
+
+fn vp9_frame_to_sprite(frame: &Vp9Frame) -> Result<RgbaSprite, String> {
+    let w = frame.width;
+    let h = frame.height;
+    if w == 0 || h == 0 || w > MAX_MEDIA_WIDTH || h > MAX_MEDIA_HEIGHT {
+        return Err(format!("VP9 frame {w}x{h} exceeds media dimension bounds"));
+    }
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let mut rgba = vec![0u8; w_usize * h_usize * 4];
+    let sub_x = (frame.subsampling_x as usize).min(1);
+    let sub_y = (frame.subsampling_y as usize).min(1);
+    let cw = (w_usize + (1 << sub_x) - 1) >> sub_x;
+    let ch = (h_usize + (1 << sub_y) - 1) >> sub_y;
+    let y_stride = (vp9_plane_len(&frame.y) / h_usize.max(1)).max(w_usize);
+    let u_stride = (vp9_plane_len(&frame.u) / ch.max(1)).max(cw);
+    let v_stride = (vp9_plane_len(&frame.v) / ch.max(1)).max(cw);
+    let shift = frame.bit_depth.saturating_sub(8).min(8);
+
+    for py in 0..h_usize {
+        let cy = (py >> sub_y).min(ch.saturating_sub(1));
+        for px in 0..w_usize {
+            let cx = (px >> sub_x).min(cw.saturating_sub(1));
+            let y = vp9_plane_sample(&frame.y, py * y_stride + px, shift, 16);
+            let u = vp9_plane_sample(&frame.u, cy * u_stride + cx, shift, 128);
+            let v = vp9_plane_sample(&frame.v, cy * v_stride + cx, shift, 128);
+            let (r, g, b) = yuv_to_rgb_bt601(y, u, v, false);
+            let dst = (py * w_usize + px) * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = 255;
+        }
+    }
+    Ok(RgbaSprite {
+        width: w_usize,
+        height: h_usize,
+        rgba,
+    })
+}
+
 fn av1_frame_to_sprite(frame: &Av1Frame) -> Result<RgbaSprite, String> {
     let w = frame.width();
     let h = frame.height();
@@ -1508,7 +1668,7 @@ fn av1_frame_to_sprite(frame: &Av1Frame) -> Result<RgbaSprite, String> {
             }
         }
         Planes::Depth16(planes) => {
-            let shift = frame.bit_depth().saturating_sub(8);
+            let shift = frame.bit_depth().saturating_sub(8).min(8);
             let y_p = planes.y();
             let u_p = planes.u();
             let v_p = planes.v();
@@ -1611,6 +1771,7 @@ struct AudioDevice {
 #[derive(Default)]
 pub struct TabMediaState {
     players: HashMap<NodeId, MediaPlayerEntry>,
+    cue_sinks: Vec<Sink>,
     audio_device: Option<AudioDevice>,
     audio_init_failed: bool,
 }
@@ -1630,6 +1791,41 @@ impl TabMediaState {
                 sink.stop();
             }
         }
+        for sink in self.cue_sinks.drain(..) {
+            sink.stop();
+        }
+    }
+
+    pub fn play_audio_cue(&mut self, bytes: &[u8], gain: f32) -> Result<(), String> {
+        const MAX_CUE_BYTES: usize = 4 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_CUE_BYTES {
+            return Err("AudioContext cue size outside 1B..4MiB bound".to_string());
+        }
+        let decoded = decode_media_bytes(bytes, None, None)?;
+        let Some(audio) = decoded.audio else {
+            return Err("AudioContext buffer had no decodable audio track".to_string());
+        };
+        self.cue_sinks.retain(|s| !s.empty());
+        if self.cue_sinks.len() >= 8 {
+            if let Some(oldest) = self.cue_sinks.first() {
+                oldest.stop();
+            }
+            self.cue_sinks.remove(0);
+        }
+        self.ensure_audio_device();
+        if let Some(dev) = self.audio_device.as_ref() {
+            if let Ok(sink) = Sink::try_new(&dev.handle) {
+                sink.set_volume(if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 });
+                sink.append(SamplesBuffer::new(
+                    audio.channels,
+                    audio.sample_rate,
+                    audio.samples,
+                ));
+                sink.play();
+                self.cue_sinks.push(sink);
+            }
+        }
+        Ok(())
     }
 
     pub fn populate(
@@ -1873,6 +2069,7 @@ impl TabMediaState {
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
+        self.cue_sinks.retain(|s| !s.empty());
         let mut updated = false;
         for p in self.players.values_mut() {
             if !p.playing {
@@ -2243,5 +2440,56 @@ mod tests {
         assert_eq!(track.samples.len(), 1);
         assert_eq!(track.samples[0].len, 4);
         assert!((track.samples[0].pts_secs - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn recognizes_vp9_mp4_track_renders_vp9_yuv_and_bounds_audio_cue() {
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&mp4_box(b"vp09", &[0u8; 78]));
+        let mut stts_payload = vec![0u8; 16];
+        stts_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stts_payload[12..16].copy_from_slice(&33u32.to_be_bytes());
+        let mut stsz_payload = vec![0u8; 12];
+        stsz_payload[4..8].copy_from_slice(&4u32.to_be_bytes());
+        stsz_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let mut stco_payload = vec![0u8; 12];
+        stco_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&mp4_box(b"stsd", &stsd_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stts", &stts_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stsz", &stsz_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stco", &stco_payload));
+        let mut hdlr_payload = vec![0u8; 16];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let mut mdhd_payload = vec![0u8; 24];
+        mdhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mp4_box(b"mdhd", &mdhd_payload));
+        mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr_payload));
+        mdia_body.extend_from_slice(&mp4_box(b"minf", &mp4_box(b"stbl", &stbl_body)));
+        let mut file = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00");
+        file.extend_from_slice(&mp4_box(b"moov", &mp4_box(b"trak", &mp4_box(b"mdia", &mdia_body))));
+        let track = find_mp4_video_track(&file).unwrap().unwrap();
+        assert_eq!(track.codec, Mp4VideoCodec::Vp9);
+
+        let vp9_frame = Vp9Frame {
+            width: 4,
+            height: 4,
+            bit_depth: 8,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            y: Vp9PlaneData::U8(vec![235u8; 16]),
+            u: Vp9PlaneData::U8(vec![128u8; 4]),
+            v: Vp9PlaneData::U8(vec![128u8; 4]),
+        };
+        let sprite = vp9_frame_to_sprite(&vp9_frame).unwrap();
+        assert_eq!((sprite.width, sprite.height), (4, 4));
+        assert_eq!(&sprite.rgba[0..4], &[255, 255, 255, 255]);
+
+        let mut media = TabMediaState::default();
+        assert!(media.play_audio_cue(&[], 1.0).is_err());
+        assert!(media.play_audio_cue(&vec![0u8; 5 * 1024 * 1024], 1.0).is_err());
     }
 }

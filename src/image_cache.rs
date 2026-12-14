@@ -376,7 +376,15 @@ pub(crate) fn decode_data_url_with_prefixes(
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    decode_base64_bounded(input, MAX_IMAGE_BYTES)
+}
+
+pub(crate) fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let cap_est = (input.len() / 4)
+        .saturating_mul(3)
+        .saturating_add(3)
+        .min(max_bytes);
+    let mut out = Vec::with_capacity(cap_est);
     let mut buf = 0u32;
     let mut bits = 0u8;
     for b in input.bytes() {
@@ -389,15 +397,15 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            _ => return Err("Invalid base64 byte in data:image URL".to_string()),
+            _ => return Err("Invalid base64 byte".to_string()),
         };
         buf = (buf << 6) | (val as u32);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
-            if out.len() > MAX_IMAGE_BYTES {
-                return Err("Base64 data:image payload exceeds 8 MiB cap".to_string());
+            if out.len() > max_bytes {
+                return Err(format!("Base64 payload exceeds {} byte cap", max_bytes));
             }
         }
     }
