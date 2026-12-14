@@ -1925,8 +1925,6 @@ fn run_inline_pass(
         for item in line_items.drain(..) {
             let x = origin_x + align_offset + item.x_rel;
             if let Some(href) = item.href {
-                out.links.push(LinkHitbox {
-            if let Some(href) = item.href {
                 let raw_rect = Rect {
                     x,
                     y: y_pos,
