@@ -218,6 +218,7 @@ impl TabScriptRuntime {
         self.eval_script(&bundled);
     }
 
+    #[cfg(test)]
     pub fn note_user_activation(&mut self) {
         self.host.borrow_mut().user_activation_until = Some(Instant::now() + Duration::from_secs(2));
     }

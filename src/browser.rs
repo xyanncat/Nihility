@@ -310,7 +310,7 @@ impl BrowserState {
     }
 
     pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
-        self.pending_clipboard_writes.drain(..).last()
+        self.pending_clipboard_writes.drain(..).next_back()
     }
 
     pub fn switch_tab(

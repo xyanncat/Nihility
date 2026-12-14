@@ -509,10 +509,7 @@ fn matches_simple(el: &ElementData, sel: &SimpleSelector) -> bool {
             }
         }
     }
-    if sel.pseudo_disabled && el.attr("disabled").is_none() {
-        return false;
-    }
-    true
+    !(sel.pseudo_disabled && el.attr("disabled").is_none())
 }
 
 fn strip_comments(css: &str) -> String {

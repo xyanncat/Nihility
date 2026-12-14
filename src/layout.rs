@@ -1936,6 +1936,7 @@ pub(crate) fn collect_paint_z_layers(layout: &LayoutOutput) -> Vec<(i32, u8)> {
     set.into_iter().collect()
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PendingKind {
     Word {
         text: String,
