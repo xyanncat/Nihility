@@ -2384,7 +2384,7 @@ fn fetch_and_decode_media_url(
     base_url: &Url,
     target_url: &Url,
     policy: &ShieldPolicy,
-) -> Result<Result<(Url, DecodedMedia), (Url, BlockReason)>, String> {
+) -> MediaJobOutcome {
     let bin = match fetch_media_range_progressive(base_url, target_url, policy, MAX_MEDIA_BYTES)? {
         Ok(b) => b,
         Err(blocked) => return Ok(Err(blocked)),

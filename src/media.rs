@@ -638,6 +638,8 @@ struct Mp4VideoTrack {
     nal_length_size: usize,
 }
 
+type Mp4BoxSpan = ([u8; 4], usize, usize, usize);
+
 fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> {
     Ok(iter_mp4_boxes_with_starts(slice)?
         .into_iter()
@@ -645,7 +647,7 @@ fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> 
         .collect())
 }
 
-fn iter_mp4_boxes_with_starts(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize, usize)>, String> {
+fn iter_mp4_boxes_with_starts(slice: &[u8]) -> Result<Vec<Mp4BoxSpan>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= slice.len() {

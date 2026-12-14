@@ -1594,7 +1594,9 @@ fn blend_rgba_pixel(rgba: &mut [u8], w: usize, h: usize, x: i32, y: i32, c: Colo
     rgba[idx + 3] = (sa + (da * inv) / 255).min(255) as u8;
 }
 
-fn canvas_fill_rect_rgba(rgba: &mut [u8], cw: usize, ch: usize, x: f64, y: f64, w: f64, h: f64, c: Color) {
+fn canvas_fill_rect_rgba(rgba: &mut [u8], dims: (usize, usize), rect: [f64; 4], c: Color) {
+    let (cw, ch) = dims;
+    let [x, y, w, h] = rect;
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
         return;
     }
@@ -1668,12 +1670,12 @@ fn native_canvas_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                     }
                 }
             }
-            "fillRect" => canvas_fill_rect_rgba(rgba, cw, ch, a, b, c, d, col),
+            "fillRect" => canvas_fill_rect_rgba(rgba, (cw, ch), [a, b, c, d], col),
             "strokeRect" => {
-                canvas_fill_rect_rgba(rgba, cw, ch, a, b, c, 1.0, col);
-                canvas_fill_rect_rgba(rgba, cw, ch, a, b + d - 1.0, c, 1.0, col);
-                canvas_fill_rect_rgba(rgba, cw, ch, a, b, 1.0, d, col);
-                canvas_fill_rect_rgba(rgba, cw, ch, a + c - 1.0, b, 1.0, d, col);
+                canvas_fill_rect_rgba(rgba, (cw, ch), [a, b, c, 1.0], col);
+                canvas_fill_rect_rgba(rgba, (cw, ch), [a, b + d - 1.0, c, 1.0], col);
+                canvas_fill_rect_rgba(rgba, (cw, ch), [a, b, 1.0, d], col);
+                canvas_fill_rect_rgba(rgba, (cw, ch), [a + c - 1.0, b, 1.0, d], col);
             }
             "line" if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() => {
                 let mut x0 = a.round().clamp(-4096.0, 4096.0) as i32;
