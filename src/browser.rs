@@ -1918,7 +1918,7 @@ pub fn load_page_with_options(
                         let is_module = matches!(source, ScriptSource::ModuleExternal(_));
                         match fetch_text_subresource(
                             &resp.final_url,
-                            &script_url,
+                            script_url,
                             policy,
                             jar_snapshot,
                             "script",

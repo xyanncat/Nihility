@@ -288,8 +288,8 @@ impl TabScriptRuntime {
                 match outcome {
                     Ok(Ok(resp)) => {
                         let same_orig_no_bounce =
-                            &target.origin() == &page_origin
-                                && &resp.final_url.origin() == &page_origin
+                            target.origin() == page_origin
+                                && resp.final_url.origin() == page_origin
                                 && !resp.had_cross_origin_redirect;
                         let acao_ok = check_cors(
                             &page_origin,
@@ -297,7 +297,7 @@ impl TabScriptRuntime {
                             resp.access_control_allow_origin.as_deref(),
                         ) && (!resp.had_cross_origin_redirect
                             || resp.access_control_allow_origin.is_some());
-                        if same_orig_no_bounce || (acao_ok && &resp.final_url.origin() != &page_origin)
+                        if same_orig_no_bounce || (acao_ok && resp.final_url.origin() != page_origin)
                         {
                             h.cookie_jar.apply_set_cookies(&resp.set_cookies);
                             if h.network_log.len() < 256 {
