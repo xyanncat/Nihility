@@ -67,7 +67,9 @@ pub fn validate_ws_url(
 
     let mut check_url = target_url.clone();
     if check_url.set_scheme(equiv_scheme).is_err() {
-        return Err(BlockReason::InvalidUrl);
+        return Err(BlockReason::UnsafeOriginTransition(
+            "Invalid WebSocket URL scheme".to_string(),
+        ));
     }
     let checker = ShieldState {
         policy: policy.clone(),
@@ -159,9 +161,9 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
         req.headers_mut()
             .insert("user-agent", HeaderValue::from_static("Nihility/0.10 (Private; Rust)"));
 
-        let cfg = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
+        let mut cfg = WebSocketConfig::default();
+        cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+        cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
 
         let (mut socket, _) = match client_tls_with_config(req, stream, Some(cfg), None) {
             Ok(pair) => pair,

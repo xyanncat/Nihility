@@ -2385,7 +2385,7 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     if (fn) fn();
   };
 })();
-"##
+"##;
 
 #[cfg(test)]
 mod tests {

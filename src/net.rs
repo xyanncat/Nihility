@@ -136,7 +136,9 @@ fn verify_http_dns_target(url: &Url, allow_private: bool) -> Result<(), BlockRea
         return Ok(());
     }
     let Some(raw_host) = url.host_str() else {
-        return Err(BlockReason::InvalidUrl);
+        return Err(BlockReason::UnsafeOriginTransition(
+            "URL missing host".to_string(),
+        ));
     };
     let host = raw_host.trim_matches(['[', ']']);
     let port = url.port_or_known_default().unwrap_or(443);
