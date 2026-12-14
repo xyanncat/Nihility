@@ -22,7 +22,7 @@ use boa_engine::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use url::Url;
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, Val, ValType};
