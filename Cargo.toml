@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -19,6 +19,8 @@ fontdue = "0.9"
 html5ever = "0.39"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 matroska-demuxer = "0.8"
+openh264 = { version = "0.6", optional = true }
+opus-decoder = "0.1"
 rav1d-safe = "0.7"
 resvg = "0.47"
 rodio = { version = "0.20", default-features = false }
@@ -35,3 +37,7 @@ ureq = { version = "3", default-features = false, features = ["native-tls", "gzi
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 ureq = { version = "3", features = ["gzip"] }
+
+[features]
+default = []
+h264 = ["dep:openh264"]

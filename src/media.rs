@@ -1,6 +1,11 @@
 use crate::dom::{Document, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::paint::RgbaSprite;
 use matroska_demuxer::{Frame as MkvFrame, MatroskaFile, TrackType};
+#[cfg(feature = "h264")]
+use openh264::decoder::Decoder as H264Decoder;
+#[cfg(feature = "h264")]
+use openh264::formats::YUVSource;
+use opus_decoder::OpusDecoder;
 use rav1d_safe::{ColorRange, Decoder as Av1Decoder, Frame as Av1Frame, PixelLayout, Planes};
 use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
@@ -21,7 +26,31 @@ pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MEDIA_WIDTH: u32 = 1920;
 pub const MAX_MEDIA_HEIGHT: u32 = 1080;
 pub const MAX_VIDEO_FRAMES: usize = 600;
+pub const MAX_VIDEO_RGBA_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 120;
+
+fn push_video_frame_bounded(
+    frames: &mut Vec<DecodedVideoFrame>,
+    total_rgba_bytes: &mut usize,
+    pts_secs: f32,
+    sprite: RgbaSprite,
+) -> bool {
+    if frames.len() >= MAX_VIDEO_FRAMES {
+        return false;
+    }
+    let Some(next_total) = total_rgba_bytes.checked_add(sprite.rgba.len()) else {
+        return false;
+    };
+    if next_total > MAX_VIDEO_RGBA_BYTES {
+        return false;
+    }
+    *total_rgba_bytes = next_total;
+    frames.push(DecodedVideoFrame {
+        pts_secs,
+        sprite: Arc::new(sprite),
+    });
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -166,6 +195,13 @@ pub fn decode_media_bytes(
         }
     }
 
+    let looks_mp4 = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+    if looks_mp4 || ct_lower.contains("mp4") || matches!(ext_hint.as_deref(), Some("mp4" | "m4v")) {
+        if let Ok(decoded) = decode_mp4_video(bytes) {
+            return Ok(decoded);
+        }
+    }
+
     let audio = decode_audio_symphonia(bytes.to_vec(), ext_hint.as_deref())?;
     let duration_secs = audio.duration_secs;
     let label = format!("Audio {}Hz {}ch", audio.sample_rate, audio.channels);
@@ -208,6 +244,7 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
     let mut decoder =
         Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?;
     let mut frames = Vec::new();
+    let mut total_rgba_bytes = 0usize;
     let mut off = 32usize;
     let mut last_pts = 0.0f32;
 
@@ -237,22 +274,27 @@ fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
             .decode(payload)
             .map_err(|e| format!("AV1 decode error: {e:?}"))?
         {
-            frames.push(DecodedVideoFrame {
+            if !push_video_frame_bounded(
+                &mut frames,
+                &mut total_rgba_bytes,
                 pts_secs,
-                sprite: Arc::new(av1_frame_to_sprite(&frame)?),
-            });
+                av1_frame_to_sprite(&frame)?,
+            ) {
+                break;
+            }
         }
     }
 
     if let Ok(flushed) = decoder.flush() {
         for frame in flushed {
-            if frames.len() >= MAX_VIDEO_FRAMES {
+            if !push_video_frame_bounded(
+                &mut frames,
+                &mut total_rgba_bytes,
+                last_pts,
+                av1_frame_to_sprite(&frame)?,
+            ) {
                 break;
             }
-            frames.push(DecodedVideoFrame {
-                pts_secs: last_pts,
-                sprite: Arc::new(av1_frame_to_sprite(&frame)?),
-            });
         }
     }
 
@@ -275,55 +317,124 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
     let ts_scale_ns = mkv.info().timestamp_scale().get() as f64;
 
     let mut av1_video_track: Option<u64> = None;
+    let mut opus_track_cfg: Option<(u64, usize, usize)> = None;
     for track in mkv.tracks() {
-        if track.track_type() == TrackType::Video && track.codec_id() == "V_AV1" {
+        if av1_video_track.is_none()
+            && track.track_type() == TrackType::Video
+            && track.codec_id() == "V_AV1"
+        {
             av1_video_track = Some(track.track_number().get());
-            break;
+        } else if opus_track_cfg.is_none()
+            && track.track_type() == TrackType::Audio
+            && track.codec_id() == "A_OPUS"
+        {
+            let priv_bytes = track.codec_private().unwrap_or(&[]);
+            let valid_opus_head =
+                priv_bytes.starts_with(b"OpusHead") && priv_bytes.len() >= 19 && priv_bytes[8] == 1;
+            let raw_ch = if valid_opus_head {
+                Some(priv_bytes[9] as usize)
+            } else {
+                track.audio().map(|a| a.channels().get() as usize)
+            };
+            if let Some(channels) = raw_ch.filter(|&c| (1..=2).contains(&c)) {
+                let pre_skip = if valid_opus_head {
+                    u16::from_le_bytes([priv_bytes[10], priv_bytes[11]]) as usize
+                } else {
+                    0
+                };
+                opus_track_cfg = Some((track.track_number().get(), channels, pre_skip));
+            }
         }
     }
 
     let mut video_frames = Vec::new();
+    let mut total_rgba_bytes = 0usize;
+    let mut video_budget_hit = av1_video_track.is_none();
     let mut max_video_pts = 0.0f32;
-    if let Some(vtrack) = av1_video_track {
-        let mut decoder =
-            Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?;
+    let mut opus_packets: Vec<Vec<u8>> = Vec::new();
+    let mut opus_packet_bytes = 0usize;
+    let opus_track_num = opus_track_cfg.map(|(n, _, _)| n);
+
+    if av1_video_track.is_some() || opus_track_num.is_some() {
+        let mut av1_decoder = if av1_video_track.is_some() {
+            Some(Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?)
+        } else {
+            None
+        };
         let mut pkt = MkvFrame::default();
-        while mkv
-            .next_frame(&mut pkt)
-            .map_err(|e| format!("WebM frame read failed: {e}"))?
-        {
-            if pkt.track != vtrack || pkt.data.is_empty() {
-                continue;
-            }
-            let pts_secs = ((pkt.timestamp as f64) * ts_scale_ns / 1_000_000_000.0) as f32;
-            max_video_pts = max_video_pts.max(pts_secs);
-            if let Ok(Some(frame)) = decoder.decode(&pkt.data) {
-                if video_frames.len() < MAX_VIDEO_FRAMES {
-                    video_frames.push(DecodedVideoFrame {
-                        pts_secs,
-                        sprite: Arc::new(av1_frame_to_sprite(&frame)?),
-                    });
+        loop {
+            let has_more = match mkv.next_frame(&mut pkt) {
+                Ok(m) => m,
+                Err(e) => {
+                    if !video_frames.is_empty() || !opus_packets.is_empty() {
+                        break;
+                    }
+                    return Err(format!("WebM frame read failed: {e}"));
                 }
+            };
+            if !has_more {
+                break;
             }
-            if video_frames.len() >= MAX_VIDEO_FRAMES {
+            if Some(pkt.track) == av1_video_track && !pkt.data.is_empty() {
+                if !video_budget_hit {
+                    let pts_secs = ((pkt.timestamp as f64) * ts_scale_ns / 1_000_000_000.0) as f32;
+                    max_video_pts = max_video_pts.max(pts_secs);
+                    if let Some(decoder) = av1_decoder.as_mut() {
+                        if let Ok(Some(frame)) = decoder.decode(&pkt.data) {
+                            if !push_video_frame_bounded(
+                                &mut video_frames,
+                                &mut total_rgba_bytes,
+                                pts_secs,
+                                av1_frame_to_sprite(&frame)?,
+                            ) {
+                                video_budget_hit = true;
+                            }
+                        }
+                    }
+                }
+            } else if Some(pkt.track) == opus_track_num
+                && !pkt.data.is_empty()
+                && opus_packets.len() < 6000
+                && opus_packet_bytes.saturating_add(pkt.data.len()) <= MAX_MEDIA_BYTES
+            {
+                opus_packet_bytes += pkt.data.len();
+                opus_packets.push(pkt.data.clone());
+            }
+
+            let video_done = video_budget_hit || video_frames.len() >= MAX_VIDEO_FRAMES;
+            let audio_done = opus_track_num.is_none() || opus_packets.len() >= 6000;
+            if video_done && audio_done {
                 break;
             }
         }
-        if let Ok(flushed) = decoder.flush() {
-            for frame in flushed {
-                if video_frames.len() >= MAX_VIDEO_FRAMES {
-                    break;
+        if let Some(mut decoder) = av1_decoder {
+            if let Ok(flushed) = decoder.flush() {
+                for frame in flushed {
+                    if !push_video_frame_bounded(
+                        &mut video_frames,
+                        &mut total_rgba_bytes,
+                        max_video_pts,
+                        av1_frame_to_sprite(&frame)?,
+                    ) {
+                        break;
+                    }
                 }
-                video_frames.push(DecodedVideoFrame {
-                    pts_secs: max_video_pts,
-                    sprite: Arc::new(av1_frame_to_sprite(&frame)?),
-                });
             }
         }
     }
 
+    let opus_audio = if let Some((_, channels, pre_skip)) = opus_track_cfg {
+        if !opus_packets.is_empty() {
+            decode_opus_packets(opus_packets.iter().map(Vec::as_slice), channels, pre_skip).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let ext = extract_ext_hint(url_hint).unwrap_or_else(|| "mkv".to_string());
-    let audio = decode_audio_symphonia(bytes.to_vec(), Some(&ext)).ok();
+    let audio = opus_audio.or_else(|| decode_audio_symphonia(bytes.to_vec(), Some(&ext)).ok());
 
     if video_frames.is_empty() && audio.is_none() {
         return Err("No supported AV1 video or audio track found in WebM/MKV".to_string());
@@ -339,6 +450,595 @@ fn decode_mkv_webm(bytes: &[u8], url_hint: Option<&str>) -> Result<DecodedMedia,
         (Some(f), None) => format!("AV1 {}x{}", f.sprite.width, f.sprite.height),
         (None, Some(a)) => format!("Audio {}Hz {}ch", a.sample_rate, a.channels),
         (None, None) => "Media".to_string(),
+    };
+
+    Ok(DecodedMedia {
+        duration_secs,
+        video_frames,
+        audio,
+        label,
+    })
+}
+
+const OPUS_SAMPLE_RATE: u32 = 48_000;
+const OPUS_MAX_PACKET_SAMPLES: usize = 5760;
+
+fn decode_opus_packets<'a>(
+    packets: impl Iterator<Item = &'a [u8]>,
+    channels: usize,
+    pre_skip: usize,
+) -> Result<DecodedAudioTrack, String> {
+    if !(1..=2).contains(&channels) {
+        return Err(format!("Unsupported Opus channel count: {channels}"));
+    }
+    let mut decoder = OpusDecoder::new(OPUS_SAMPLE_RATE, channels)
+        .map_err(|e| format!("Opus decoder init failed: {e:?}"))?;
+    let mut pcm_i16 = vec![0i16; OPUS_MAX_PACKET_SAMPLES * channels];
+    let mut out_samples: Vec<f32> = Vec::new();
+    let mut remaining_skip = pre_skip;
+
+    for packet in packets {
+        if out_samples.len() >= MAX_AUDIO_SAMPLES {
+            break;
+        }
+        if packet.is_empty() {
+            continue;
+        }
+        let Ok(raw_frames) = decoder.decode(packet, &mut pcm_i16, false) else {
+            continue;
+        };
+        let frames_per_ch = raw_frames.min(OPUS_MAX_PACKET_SAMPLES);
+        if frames_per_ch == 0 {
+            continue;
+        }
+        let skip_frames = remaining_skip.min(frames_per_ch);
+        remaining_skip -= skip_frames;
+        let start_idx = skip_frames * channels;
+        let end_idx = (frames_per_ch * channels).min(pcm_i16.len());
+        let avail = MAX_AUDIO_SAMPLES - out_samples.len();
+        for &s in pcm_i16[start_idx..end_idx].iter().take(avail) {
+            out_samples.push((s as f32) / 32768.0);
+        }
+    }
+
+    if out_samples.is_empty() {
+        return Err("Opus stream yielded no audio samples".to_string());
+    }
+    let duration_secs = (out_samples.len() as f32) / (OPUS_SAMPLE_RATE as f32 * channels as f32);
+    Ok(DecodedAudioTrack {
+        sample_rate: OPUS_SAMPLE_RATE,
+        channels: channels as u16,
+        samples: out_samples,
+        duration_secs,
+    })
+}
+
+const MP4_MAX_SIBLING_BOXES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mp4VideoCodec {
+    Av1,
+    #[cfg(feature = "h264")]
+    H264,
+}
+
+#[derive(Debug)]
+struct Mp4SampleLocation {
+    offset: usize,
+    len: usize,
+    pts_secs: f32,
+}
+
+#[derive(Debug)]
+struct Mp4VideoTrack {
+    codec: Mp4VideoCodec,
+    samples: Vec<Mp4SampleLocation>,
+    #[cfg(feature = "h264")]
+    avcc_sps_pps: Vec<u8>,
+    #[cfg(feature = "h264")]
+    nal_length_size: usize,
+}
+
+fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= slice.len() {
+        if out.len() >= MP4_MAX_SIBLING_BOXES {
+            return Err("MP4 box table limit exceeded".to_string());
+        }
+        let size32 = u32::from_be_bytes([slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]])
+            as u64;
+        let kind: [u8; 4] = [slice[pos + 4], slice[pos + 5], slice[pos + 6], slice[pos + 7]];
+        let (header_len, total_size) = match size32 {
+            0 => (8usize, (slice.len() - pos) as u64),
+            1 => {
+                if pos + 16 > slice.len() {
+                    return Err("Truncated MP4 extended box header".to_string());
+                }
+                let large = u64::from_be_bytes(
+                    slice[pos + 8..pos + 16]
+                        .try_into()
+                        .map_err(|_| "Invalid largesize")?,
+                );
+                if large < 16 {
+                    return Err("Invalid MP4 largesize box".to_string());
+                }
+                (16usize, large)
+            }
+            n if n < 8 => return Err(format!("Invalid MP4 box size {n}")),
+            n => (8usize, n),
+        };
+        let end_u64 = (pos as u64)
+            .checked_add(total_size)
+            .ok_or_else(|| "MP4 box size overflow".to_string())?;
+        if end_u64 > slice.len() as u64 {
+            return Err("MP4 box extends past container EOF".to_string());
+        }
+        let end = end_u64 as usize;
+        let body_start = pos + header_len;
+        if end < body_start {
+            return Err("Invalid MP4 box bounds".to_string());
+        }
+        out.push((kind, body_start, end));
+        pos = end;
+    }
+    Ok(out)
+}
+
+fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    data.get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_be_bytes)
+}
+
+fn read_be_u64(data: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    data.get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_be_bytes)
+}
+
+fn parse_mp4_mdhd_timescale(mdhd: &[u8]) -> u32 {
+    let Some(&version) = mdhd.first() else {
+        return 1000;
+    };
+    if version == 1 {
+        read_be_u32(mdhd, 20).filter(|&t| t > 0).unwrap_or(1000)
+    } else {
+        read_be_u32(mdhd, 12).filter(|&t| t > 0).unwrap_or(1000)
+    }
+}
+
+#[cfg(feature = "h264")]
+fn parse_avcc_config(avcc: &[u8]) -> (usize, Vec<u8>) {
+    let mut annexb = Vec::new();
+    if avcc.len() < 7 {
+        return (4, annexb);
+    }
+    let nal_len_size = ((avcc[4] & 0x03) as usize) + 1;
+    let num_sps = (avcc[5] & 0x1F) as usize;
+    let mut off = 6usize;
+    for _ in 0..num_sps {
+        if off + 2 > avcc.len() {
+            return (nal_len_size, annexb);
+        }
+        let len = u16::from_be_bytes([avcc[off], avcc[off + 1]]) as usize;
+        off += 2;
+        if off + len > avcc.len() {
+            return (nal_len_size, annexb);
+        }
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(&avcc[off..off + len]);
+        off += len;
+    }
+    if off >= avcc.len() {
+        return (nal_len_size, annexb);
+    }
+    let num_pps = avcc[off] as usize;
+    off += 1;
+    for _ in 0..num_pps {
+        if off + 2 > avcc.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([avcc[off], avcc[off + 1]]) as usize;
+        off += 2;
+        if off + len > avcc.len() {
+            break;
+        }
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(&avcc[off..off + len]);
+        off += len;
+    }
+    (nal_len_size, annexb)
+}
+
+#[cfg(feature = "h264")]
+fn avcc_sample_to_annexb(sample: &[u8], nal_len_size: usize, prefix: &[u8], prepend_prefix: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len() + if prepend_prefix { prefix.len() } else { 0 } + 16);
+    if prepend_prefix && !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
+    let mut pos = 0usize;
+    let nlen = nal_len_size.clamp(1, 4);
+    while pos + nlen <= sample.len() {
+        let mut size = 0usize;
+        for &b in &sample[pos..pos + nlen] {
+            size = (size << 8) | (b as usize);
+        }
+        pos += nlen;
+        if size == 0 || pos.saturating_add(size) > sample.len() {
+            break;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&sample[pos..pos + size]);
+        pos += size;
+    }
+    out
+}
+
+fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Option<Mp4VideoTrack>, String> {
+    let boxes = iter_mp4_boxes(stbl)?;
+    let mut stsd: Option<&[u8]> = None;
+    let mut stts: Option<&[u8]> = None;
+    let mut stsz: Option<&[u8]> = None;
+    let mut stsc: Option<&[u8]> = None;
+    let mut stco: Option<&[u8]> = None;
+    let mut co64: Option<&[u8]> = None;
+
+    for (kind, s, e) in boxes {
+        match &kind {
+            b"stsd" => stsd = Some(&stbl[s..e]),
+            b"stts" => stts = Some(&stbl[s..e]),
+            b"stsz" => stsz = Some(&stbl[s..e]),
+            b"stsc" => stsc = Some(&stbl[s..e]),
+            b"stco" => stco = Some(&stbl[s..e]),
+            b"co64" => co64 = Some(&stbl[s..e]),
+            _ => {}
+        }
+    }
+
+    let Some(stsd_data) = stsd else {
+        return Ok(None);
+    };
+    if stsd_data.len() < 16 {
+        return Ok(None);
+    }
+    let entry_count = read_be_u32(stsd_data, 4).unwrap_or(0);
+    if entry_count == 0 {
+        return Ok(None);
+    }
+    let entry_boxes = iter_mp4_boxes(&stsd_data[8..])?;
+    let Some((codec_fourcc, _entry_s, _entry_e)) = entry_boxes.first().copied() else {
+        return Ok(None);
+    };
+
+    #[cfg(feature = "h264")]
+    let (codec, nal_length_size, avcc_sps_pps) = match &codec_fourcc {
+        b"av01" => (Mp4VideoCodec::Av1, 4usize, Vec::new()),
+        b"avc1" | b"avc3" => {
+            let entry_slice = &stsd_data[8 + _entry_s..8 + _entry_e];
+            let mut found = (4usize, Vec::new());
+            if entry_slice.len() > 78 {
+                if let Ok(sub_boxes) = iter_mp4_boxes(&entry_slice[78..]) {
+                    for (sk, ss, se) in sub_boxes {
+                        if &sk == b"avcC" {
+                            found = parse_avcc_config(&entry_slice[78 + ss..78 + se]);
+                            break;
+                        }
+                    }
+                }
+            }
+            (Mp4VideoCodec::H264, found.0, found.1)
+        }
+        _ => return Ok(None),
+    };
+    #[cfg(not(feature = "h264"))]
+    let codec = match &codec_fourcc {
+        b"av01" => Mp4VideoCodec::Av1,
+        _ => return Ok(None),
+    };
+
+    let Some(stsz_data) = stsz else {
+        return Ok(None);
+    };
+    if stsz_data.len() < 12 {
+        return Ok(None);
+    }
+    let uniform_size = read_be_u32(stsz_data, 4).unwrap_or(0) as usize;
+    let total_samples = read_be_u32(stsz_data, 8).unwrap_or(0) as usize;
+    let sample_cap = total_samples.min(MAX_VIDEO_FRAMES);
+    if sample_cap == 0 {
+        return Ok(None);
+    }
+
+    let mut sample_sizes = Vec::with_capacity(sample_cap);
+    if uniform_size > 0 {
+        sample_sizes.resize(sample_cap, uniform_size);
+    } else {
+        for i in 0..sample_cap {
+            let Some(sz) = read_be_u32(stsz_data, 12 + i * 4) else {
+                break;
+            };
+            sample_sizes.push(sz as usize);
+        }
+    }
+
+    let mut chunk_offsets: Vec<usize> = Vec::new();
+    if let Some(stco_data) = stco {
+        let count = read_be_u32(stco_data, 4).unwrap_or(0) as usize;
+        for i in 0..count.min(MAX_VIDEO_FRAMES) {
+            if let Some(off) = read_be_u32(stco_data, 8 + i * 4) {
+                chunk_offsets.push(off as usize);
+            }
+        }
+    } else if let Some(co64_data) = co64 {
+        let count = read_be_u32(co64_data, 4).unwrap_or(0) as usize;
+        for i in 0..count.min(MAX_VIDEO_FRAMES) {
+            if let Some(off) = read_be_u64(co64_data, 8 + i * 8).and_then(|v| usize::try_from(v).ok()) {
+                chunk_offsets.push(off);
+            }
+        }
+    }
+    if chunk_offsets.is_empty() {
+        return Ok(None);
+    }
+
+    let mut stsc_runs: Vec<(usize, usize)> = Vec::new();
+    if let Some(stsc_data) = stsc {
+        let count = read_be_u32(stsc_data, 4).unwrap_or(0) as usize;
+        for i in 0..count.min(MAX_VIDEO_FRAMES) {
+            let base = 8 + i * 12;
+            if let (Some(fc), Some(spc)) = (read_be_u32(stsc_data, base), read_be_u32(stsc_data, base + 4)) {
+                if fc >= 1 && spc >= 1 {
+                    stsc_runs.push((fc as usize - 1, spc as usize));
+                }
+            }
+        }
+    }
+    if stsc_runs.is_empty() {
+        stsc_runs.push((0, 1));
+    }
+
+    let mut pts_ticks: Vec<u64> = Vec::with_capacity(sample_sizes.len());
+    if let Some(stts_data) = stts {
+        let count = read_be_u32(stts_data, 4).unwrap_or(0) as usize;
+        let mut cur_tick = 0u64;
+        for i in 0..count.min(MAX_VIDEO_FRAMES) {
+            let base = 8 + i * 8;
+            let (Some(sc), Some(delta)) = (read_be_u32(stts_data, base), read_be_u32(stts_data, base + 4)) else {
+                break;
+            };
+            for _ in 0..(sc as usize).min(sample_sizes.len() - pts_ticks.len()) {
+                pts_ticks.push(cur_tick);
+                cur_tick = cur_tick.saturating_add(delta as u64);
+            }
+            if pts_ticks.len() >= sample_sizes.len() {
+                break;
+            }
+        }
+    }
+
+    let mut samples = Vec::new();
+    let mut sample_idx = 0usize;
+    for (chunk_idx, &chunk_base) in chunk_offsets.iter().enumerate() {
+        if sample_idx >= sample_sizes.len() {
+            break;
+        }
+        let spc = stsc_runs
+            .iter()
+            .rev()
+            .find(|(fc, _)| chunk_idx >= *fc)
+            .map(|(_, s)| *s)
+            .unwrap_or(1);
+        let mut cursor = chunk_base;
+        for _ in 0..spc {
+            if sample_idx >= sample_sizes.len() {
+                break;
+            }
+            let len = sample_sizes[sample_idx];
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| "MP4 sample offset overflow".to_string())?;
+            if end > total_len {
+                return Err("MP4 sample points past EOF".to_string());
+            }
+            let tick = pts_ticks.get(sample_idx).copied().unwrap_or(sample_idx as u64 * (timescale as u64 / 30).max(1));
+            samples.push(Mp4SampleLocation {
+                offset: cursor,
+                len,
+                pts_secs: (tick as f64 / timescale as f64) as f32,
+            });
+            cursor = end;
+            sample_idx += 1;
+        }
+    }
+
+    Ok((!samples.is_empty()).then_some(Mp4VideoTrack {
+        codec,
+        samples,
+        #[cfg(feature = "h264")]
+        avcc_sps_pps,
+        #[cfg(feature = "h264")]
+        nal_length_size,
+    }))
+}
+
+fn find_mp4_video_track(bytes: &[u8]) -> Result<Option<Mp4VideoTrack>, String> {
+    for (kind, s, e) in iter_mp4_boxes(bytes)? {
+        if &kind != b"moov" {
+            continue;
+        }
+        let moov = &bytes[s..e];
+        for (tk, ts, te) in iter_mp4_boxes(moov)? {
+            if &tk != b"trak" {
+                continue;
+            }
+            let trak = &moov[ts..te];
+            for (mk, ms, me) in iter_mp4_boxes(trak)? {
+                if &mk != b"mdia" {
+                    continue;
+                }
+                let mdia = &trak[ms..me];
+                let mut timescale = 1000u32;
+                let mut is_video = false;
+                let mut minf_slice: Option<&[u8]> = None;
+                for (dk, ds, de) in iter_mp4_boxes(mdia)? {
+                    match &dk {
+                        b"mdhd" => timescale = parse_mp4_mdhd_timescale(&mdia[ds..de]),
+                        b"hdlr" => {
+                            let hdlr = &mdia[ds..de];
+                            if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
+                                is_video = true;
+                            }
+                        }
+                        b"minf" => minf_slice = Some(&mdia[ds..de]),
+                        _ => {}
+                    }
+                }
+                if !is_video {
+                    continue;
+                }
+                if let Some(minf) = minf_slice {
+                    for (sk, ss, se) in iter_mp4_boxes(minf)? {
+                        if &sk == b"stbl" {
+                            if let Some(track) = parse_mp4_stbl(&minf[ss..se], timescale, bytes.len())? {
+                                return Ok(Some(track));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "h264")]
+fn h264_yuv_to_sprite(yuv: &(impl YUVSource + ?Sized)) -> Result<RgbaSprite, String> {
+    let (w, h) = yuv.dimensions();
+    if w == 0 || h == 0 || w > MAX_MEDIA_WIDTH as usize || h > MAX_MEDIA_HEIGHT as usize {
+        return Err(format!("Unsupported H.264 dimensions: {w}x{h}"));
+    }
+    let rgba_len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "H.264 frame RGBA overflow".to_string())?;
+    let mut rgba = vec![0u8; rgba_len];
+    yuv.write_rgba8(&mut rgba);
+    Ok(RgbaSprite {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn decode_mp4_video(bytes: &[u8]) -> Result<DecodedMedia, String> {
+    let track_opt = find_mp4_video_track(bytes)?;
+    let mut video_frames = Vec::new();
+    let mut total_rgba_bytes = 0usize;
+    let mut max_video_pts = 0.0f32;
+    let mut codec_name = "MP4";
+
+    if let Some(track) = track_opt {
+        match track.codec {
+            Mp4VideoCodec::Av1 => {
+                codec_name = "AV1";
+                let mut decoder =
+                    Av1Decoder::new().map_err(|e| format!("AV1 decoder init failed: {e:?}"))?;
+                for sample in &track.samples {
+                    if video_frames.len() >= MAX_VIDEO_FRAMES
+                        || total_rgba_bytes >= MAX_VIDEO_RGBA_BYTES
+                    {
+                        break;
+                    }
+                    let pkt = &bytes[sample.offset..sample.offset + sample.len];
+                    max_video_pts = max_video_pts.max(sample.pts_secs);
+                    if let Ok(Some(frame)) = decoder.decode(pkt) {
+                        if !push_video_frame_bounded(
+                            &mut video_frames,
+                            &mut total_rgba_bytes,
+                            sample.pts_secs,
+                            av1_frame_to_sprite(&frame)?,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(flushed) = decoder.flush() {
+                    for frame in flushed {
+                        if !push_video_frame_bounded(
+                            &mut video_frames,
+                            &mut total_rgba_bytes,
+                            max_video_pts,
+                            av1_frame_to_sprite(&frame)?,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "h264")]
+            Mp4VideoCodec::H264 => {
+                codec_name = "H.264";
+                let mut decoder =
+                    H264Decoder::new().map_err(|e| format!("H.264 decoder init failed: {e}"))?;
+                for (idx, sample) in track.samples.iter().enumerate() {
+                    if video_frames.len() >= MAX_VIDEO_FRAMES
+                        || total_rgba_bytes >= MAX_VIDEO_RGBA_BYTES
+                    {
+                        break;
+                    }
+                    let raw = &bytes[sample.offset..sample.offset + sample.len];
+                    let annexb = avcc_sample_to_annexb(
+                        raw,
+                        track.nal_length_size,
+                        &track.avcc_sps_pps,
+                        idx == 0,
+                    );
+                    max_video_pts = max_video_pts.max(sample.pts_secs);
+                    if let Ok(Some(yuv)) = decoder.decode(&annexb) {
+                        if !push_video_frame_bounded(
+                            &mut video_frames,
+                            &mut total_rgba_bytes,
+                            sample.pts_secs,
+                            h264_yuv_to_sprite(&yuv)?,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(flushed) = decoder.flush_remaining() {
+                    for yuv in flushed {
+                        if !push_video_frame_bounded(
+                            &mut video_frames,
+                            &mut total_rgba_bytes,
+                            max_video_pts,
+                            h264_yuv_to_sprite(&yuv)?,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let audio = decode_audio_symphonia(bytes.to_vec(), Some("mp4")).ok();
+    if video_frames.is_empty() && audio.is_none() {
+        return Err("No supported video (AV1/H.264) or audio track found in MP4".to_string());
+    }
+
+    let audio_dur = audio.as_ref().map(|a| a.duration_secs).unwrap_or(0.0);
+    let duration_secs = (max_video_pts + 0.04).max(audio_dur).max(0.1);
+    let label = match (video_frames.first(), &audio) {
+        (Some(f), Some(a)) => format!(
+            "{codec_name} {}x{} + {}Hz",
+            f.sprite.width, f.sprite.height, a.sample_rate
+        ),
+        (Some(f), None) => format!("{codec_name} {}x{}", f.sprite.width, f.sprite.height),
+        (None, Some(a)) => format!("Audio {}Hz {}ch", a.sample_rate, a.channels),
+        (None, None) => "MP4 Media".to_string(),
     };
 
     Ok(DecodedMedia {
@@ -954,5 +1654,90 @@ mod tests {
             layout.hit_test_media(vid_hit.mute_rect.x + 5.0, vid_hit.mute_rect.y + 5.0),
             Some((vid_hit.node_id, crate::layout::MediaHitAction::ToggleMute))
         );
+    }
+
+    #[test]
+    fn opus_decoder_handles_valid_silence_and_rejects_bad_channels() {
+        // RFC 6716 stereo 20ms CELT/FB silence packet + trailing malformed packet resilience.
+        let silence_pkt: &[u8] = &[0xF8, 0xFF, 0xFE];
+        let bad_pkt: &[u8] = &[0x01];
+        let decoded = decode_opus_packets(
+            [silence_pkt, silence_pkt, bad_pkt].into_iter(),
+            2,
+            312,
+        )
+        .unwrap();
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert_eq!(decoded.channels, 2);
+        // 2 * 960 frames = 1920 frames; minus pre_skip 312 = 1608 frames * 2 channels.
+        assert_eq!(decoded.samples.len(), (1920 - 312) * 2);
+        assert!(decode_opus_packets([silence_pkt].into_iter(), 8, 0).is_err());
+    }
+
+    fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = total.to_be_bytes().to_vec();
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mp4_box_parser_demuxes_av01_track_and_rejects_overflow() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&4u32.to_be_bytes());
+        bad.extend_from_slice(b"ftyp");
+        assert!(iter_mp4_boxes(&bad).is_err());
+
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&mp4_box(b"av01", &[0u8; 78]));
+
+        let mut stsz_payload = vec![0u8; 12];
+        stsz_payload[4..8].copy_from_slice(&4u32.to_be_bytes()); // uniform sample size = 4
+        stsz_payload[8..12].copy_from_slice(&1u32.to_be_bytes()); // 1 sample
+
+        let mut stsc_payload = vec![0u8; 20];
+        stsc_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stsc_payload[12..16].copy_from_slice(&1u32.to_be_bytes());
+        stsc_payload[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut stco_payload = vec![0u8; 12];
+        stco_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco_payload[8..12].copy_from_slice(&0u32.to_be_bytes()); // sample points at offset 0
+
+        let mut stts_payload = vec![0u8; 16];
+        stts_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stts_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&mp4_box(b"stsd", &stsd_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stts", &stts_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stsz", &stsz_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stsc", &stsc_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stco", &stco_payload));
+
+        let minf = mp4_box(b"minf", &mp4_box(b"stbl", &stbl_body));
+        let mut hdlr_payload = vec![0u8; 16];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let mut mdhd_payload = vec![0u8; 24];
+        mdhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mp4_box(b"mdhd", &mdhd_payload));
+        mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr_payload));
+        mdia_body.extend_from_slice(&minf);
+
+        let moov = mp4_box(b"moov", &mp4_box(b"trak", &mp4_box(b"mdia", &mdia_body)));
+        let mut file = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00");
+        file.extend_from_slice(&moov);
+
+        let track = find_mp4_video_track(&file).unwrap().unwrap();
+        assert_eq!(track.codec, Mp4VideoCodec::Av1);
+        assert_eq!(track.samples.len(), 1);
+        assert_eq!(track.samples[0].offset, 0);
+        assert_eq!(track.samples[0].len, 4);
     }
 }

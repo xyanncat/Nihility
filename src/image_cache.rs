@@ -330,6 +330,14 @@ fn looks_like_svg(bytes: &[u8], content_type: Option<&str>, url_hint: Option<&st
 
 /// Decode safe `data:image/...` URIs strictly in memory (`base64` raster or SVG XML).
 pub fn decode_data_image_url(url_str: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    decode_data_url_with_prefixes(url_str, &["image/"], MAX_IMAGE_BYTES)
+}
+
+pub(crate) fn decode_data_url_with_prefixes(
+    url_str: &str,
+    allowed_prefixes: &[&str],
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let rest = url_str
         .trim()
         .strip_prefix("data:")
@@ -345,12 +353,14 @@ pub fn decode_data_image_url(url_str: &str) -> Result<(Vec<u8>, Option<String>),
         .next()
         .filter(|m| !m.is_empty())
         .map(str::to_string);
-    let is_image = mime
+    let allowed = mime
         .as_deref()
-        .map(|m| m.starts_with("image/"))
-        .unwrap_or(false);
-    if !is_image {
-        return Err("Only data:image/* subresources are permitted".to_string());
+        .is_some_and(|m| allowed_prefixes.iter().any(|p| m.starts_with(p)));
+    if !allowed {
+        return Err(format!(
+            "Only data:{} subresources are permitted",
+            allowed_prefixes.join("|")
+        ));
     }
 
     let is_base64 = meta_lower.split(';').any(|p| p == "base64");
@@ -359,8 +369,8 @@ pub fn decode_data_image_url(url_str: &str) -> Result<(Vec<u8>, Option<String>),
     } else {
         percent_decode_bytes(payload)
     };
-    if raw_bytes.len() > MAX_IMAGE_BYTES {
-        return Err("data:image payload exceeds 8 MiB cap".to_string());
+    if raw_bytes.len() > max_bytes {
+        return Err(format!("data: payload exceeds {max_bytes} byte cap"));
     }
     Ok((raw_bytes, mime))
 }

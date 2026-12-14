@@ -20,7 +20,8 @@ use crate::media::{
 };
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
-    fetch_stylesheets_checked, fetch_text_subresource, normalize_url,
+    fetch_media_range_progressive, fetch_stylesheets_checked, fetch_text_subresource,
+    normalize_url,
 };
 use crate::paint::{FontEngine, RgbaSprite};
 use crate::script::TabScriptRuntime;
@@ -1966,7 +1967,7 @@ pub fn load_page_with_options(
             let mut media = HashMap::new();
             let mut media_errors = HashMap::new();
             for spec in discover_media_sources(&doc, &resp.final_url) {
-                match fetch_binary_subresource(&resp.final_url, &spec.url, policy, MAX_MEDIA_BYTES) {
+                match fetch_media_range_progressive(&resp.final_url, &spec.url, policy, MAX_MEDIA_BYTES) {
                     Ok(Ok(bin)) => {
                         let key = spec.url.as_str().to_string();
                         match decode_media_bytes(
@@ -1999,18 +2000,19 @@ pub fn load_page_with_options(
                         }
                     }
                     Ok(Err((blocked_url, reason))) => {
-                        let key = blocked_url.as_str().to_string();
+                        let req_key = spec.url.as_str().to_string();
+                        let blocked_key = blocked_url.as_str().to_string();
                         network_log.push(NetworkEntry {
                             kind: "MEDIA",
                             status: "BLOCKED".to_string(),
                             blocked: true,
-                            url: key.clone(),
+                            url: blocked_key.clone(),
                         });
                         console_logs.push(ConsoleEntry {
                             level: ConsoleLevel::Warn,
-                            message: format!("Shield blocked media {key}: {reason}"),
+                            message: format!("Shield blocked media {blocked_key}: {reason}"),
                         });
-                        media_errors.insert(key, reason.to_string());
+                        media_errors.insert(req_key, reason.to_string());
                         blocked_subresources.push((blocked_url, reason));
                     }
                     Err(err) => {

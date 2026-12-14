@@ -22,8 +22,8 @@ Nihility is built from the ground up in pure Rust to stay **minimal, transparent
 
 - **Zero Disk Logs & Zero Telemetry** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, imported bookmarks, and logins stay strictly in RAM and vanish on exit or `nihility://clear-session`.
 - **Built-In Privacy Shield** — Pre-dial and post-redirect blocking of ads, trackers, malware/cryptojacking, plaintext `http://`, and unsafe cross-origin leaks (`fetch()`, `<img>`, `<script>`, `<video>`/`<audio>`).
-- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox & Grid (`taffy`), SVG/Web images (`resvg` + `image`), sandboxed JS/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits), and AV1/audio playback (`rav1d-safe` + `symphonia` + `rodio`).
-- **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `softbuffer`) with built-in Elements, Network/Shield, and Console DevTools (`F12`).
+- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`, `--*` vars, `@media`, clipped `<iframe>`), animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits & async `fetch()`), and progressive `Range` AV1/Opus/MP4 media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
+- **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
 - **Chrome & Brave Import** — One-click RAM import for Chromium `Bookmarks` JSON and RFC-4180 exported `Passwords.csv` vaults.
 
 ---
@@ -38,11 +38,11 @@ flowchart LR
     Browser --> Shield["shield.rs\nAd / Malware / HTTPS Gate"]
     Shield --> Net["net.rs\nureq TLS + about: + file://"]
     Net --> DOM["dom.rs\nhtml5ever Arena DOM"]
-    DOM --> Script["script.rs\nboa_engine JS + wasmi WASM"]
+    DOM --> Script["script.rs\nboa_engine JS + fetch + WASM"]
     Script --> DOM
-    DOM --> Media["media.rs\nrav1d-safe AV1 + symphonia + rodio"]
-    DOM --> Style["style.rs\nUA + Author CSS Cascade"]
-    Style --> Layout["layout.rs\ntaffy Flexbox/Grid + Text Wrap"]
+    DOM --> Media["media.rs\nAV1 / Opus / MP4 + rodio"]
+    DOM --> Style["style.rs\nUA + Vars + @media Cascade"]
+    Style --> Layout["layout.rs\ntaffy + Position + Table + iframe"]
     Media --> Paint["paint.rs\nGlyphs, Images/SVG & Video"]
     Layout --> Paint
     Paint --> UI
@@ -51,17 +51,17 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| [`src/net.rs`](src/net.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq`), redirect checks, external CSS/JS/media subresources |
+| [`src/net.rs`](src/net.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq`), progressive `Range` chunk streaming, strict single-header CORS, redirect SSRF/IPv6 checks |
 | [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement, origin isolation |
-| [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, DOM mutation helpers, CSS/JS/media/image discovery |
-| [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`) & WebAssembly (`wasmi`) with step/fuel limits, RAM `localStorage`, and Shield-gated `fetch()` |
-| [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1 video, `matroska-demuxer`, `symphonia` audio decode, `rodio` playback, dark media controls |
-| [`src/style.rs`](src/style.rs) | UA stylesheet, forgiving CSS parser, selector specificity, Flexbox/Grid rules, inheritance |
-| [`src/layout.rs`](src/layout.rs) | `taffy` CSS Flexbox & Grid layout, word-wrapping text measurement, images/SVG, form & media hitboxes |
-| [`src/image_cache.rs`](src/image_cache.rs) | Bounded RAM decoder/cache for PNG, JPEG, WebP, GIF, and pure-Rust SVG (`resvg`) |
-| [`src/forms.rs`](src/forms.rs) & [`src/cookies.rs`](src/cookies.rs) | Interactive HTML form state, Vault autofill prompts, and RAM-only `SameSite`/`Secure` origin cookies |
-| [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph cache, embedded logo, image/video frame blitting, clipped `softbuffer` canvas |
-| [`src/devtools.rs`](src/devtools.rs) & [`src/importer.rs`](src/importer.rs) | Live Elements/Network/Console inspector (`F12`) and Chrome/Brave `Bookmarks` + `Passwords.csv` RAM import |
+| [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe discovery |
+| [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`), ES `<script type="module">`, `wasmi`, async `fetch()`, `URL`/`history`, DOM/style bindings |
+| [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1, `opus-decoder` Opus, `matroska-demuxer`, ISO-BMFF `MP4` demuxer, `symphonia`, `rodio`, opt-in `--features h264` |
+| [`src/style.rs`](src/style.rs) | UA stylesheet, `--*`/`var()` custom properties, `@media` queries, selector specificity, Flexbox/Grid/position/table cascade |
+| [`src/layout.rs`](src/layout.rs) | `taffy` Flexbox/Grid, `relative`/`absolute`/`fixed` positioning, `z-index`, `<table>` layout, clipped sandboxed `<iframe>`, hitboxes |
+| [`src/image_cache.rs`](src/image_cache.rs) | Bounded RAM decoder/cache for PNG, JPEG, animated GIF/WebP sprites, and pure-Rust SVG (`resvg`) |
+| [`src/forms.rs`](src/forms.rs) & [`src/cookies.rs`](src/cookies.rs) | Interactive HTML form state, two-way JS bindings, Vault autofill, clipboard ops, and RAM-only `SameSite`/`Secure` cookies |
+| [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph cache, embedded logo, image/animated/video frame blitting, clipped `softbuffer` canvas |
+| [`src/devtools.rs`](src/devtools.rs) & [`src/importer.rs`](src/importer.rs) | Element Picker, computed styles, Network filter pills, Console REPL (`F12`), and Chrome/Brave `Bookmarks` + `Passwords.csv` RAM import |
 | [`src/browser.rs`](src/browser.rs), [`src/ui.rs`](src/ui.rs) & [`src/main.rs`](src/main.rs) | Multi-tab session orchestration, async workers, custom dark toolbar, CLI flags, `winit` event loop |
 
 ---
@@ -117,6 +117,9 @@ cargo run -- --import-bookmarks /path/to/Bookmarks --import-logins /path/to/Pass
 
 # Run headless end-to-end fetch + layout + pixel render verification
 cargo run -- --headless-check about:nihility
+
+# Optional patent-encumbered H.264 MP4 build (OpenH264; pure-Rust default excludes H.264)
+cargo build --release --features h264
 ```
 
 ---
@@ -133,28 +136,28 @@ cargo build --release
 ```
 
 ### Google Colab Build (Linux + Windows Cross-Compile)
-Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipynb) in [Google Colab](https://colab.research.google.com/github/xyanncat/Nihility/blob/main/notebooks/nihility_colab_build.ipynb) to run `cargo clippy`, `cargo test` (`29/29` passing), headless rendering & shield checks, Xvfb window launch verification, Linux `release` builds, and Windows `x86_64-pc-windows-gnu` `.exe` cross-compilation.
+Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipynb) in [Google Colab](https://colab.research.google.com/github/xyanncat/Nihility/blob/main/notebooks/nihility_colab_build.ipynb) to run `cargo clippy`, `cargo test`, headless rendering & shield checks, Xvfb window launch verification, Linux `release` builds, and Windows `x86_64-pc-windows-gnu` `.exe` cross-compilation.
 
 ---
 
 ## Releases & Packaging
 
 - **GitHub Releases:** Prebuilt Linux (`nihility-linux-x86_64`) and Windows (`nihility-windows-x86_64.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.5.0`, `MIT` license).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.9.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`0.1.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`0.9.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 
-## V1 Scope & Current Boundaries
+## Current Scope & Codec Policy
 
-Nihility v0.1 focuses on fast, inspectable HTML5 + CSS document rendering and privacy controls:
-- **Included:** HTML5 parsing, CSS selectors/cascade/box model, word-wrapping inline layout, clickable links, dark custom toolbar, embedded logo/icon, ad/malware/HTTPS shield, resource/depth caps, and Chrome/Brave `Bookmarks` JSON + `Passwords.csv` RAM import.
-- **Not yet in V1:** JavaScript execution, HTML `<form>`/`<input>` autofill, CSS Flexbox/Grid, and web `<img>` page image decoding.
+- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position`/`z-index`, sandboxed `<iframe>`), animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()`, Element Picker + Console REPL DevTools, and bounded progressive AV1 + Opus + WebM/MKV/MP4/Symphonia audio/video playback.
+- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` to opt into OpenH264 MP4 `avc1`/`avc3` decoding.
+- **Not Yet Implemented:** Hardware GPU shaders (`wgpu`), WebRTC/Service Workers, full ACID/WHATWG dynamic `XMLHttpRequest`, and browser extensions.
 
 ---
 

@@ -306,6 +306,304 @@ pub fn fetch_stylesheets_checked(
     (sheets, blocked)
 }
 
+const MEDIA_RANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MEDIA_RANGE_CHUNKS: usize = 8;
+const MAX_DECLARED_MEDIA_TOTAL: usize = 2 * 1024 * 1024 * 1024;
+
+struct HttpFetchedChunk {
+    resource: BinaryResource,
+    content_range: Option<String>,
+    etag: Option<String>,
+}
+
+fn preflight_subresource(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    resource_kind: &str,
+) -> Result<ShieldState, (Url, BlockReason)> {
+    let base_is_web = matches!(base_url.scheme(), "http" | "https");
+    if base_is_web && target_url.scheme() == "file" {
+        return Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(format!(
+                "web page cannot load local file:// {resource_kind}"
+            )),
+        ));
+    }
+    if base_is_web
+        && !is_private_or_loopback_host(base_url.host_str())
+        && is_private_or_loopback_host(target_url.host_str())
+    {
+        return Err((
+            target_url.clone(),
+            BlockReason::UnsafeOriginTransition(
+                "public origin cannot load private/loopback subresource".to_string(),
+            ),
+        ));
+    }
+
+    let checker = ShieldState {
+        policy: policy.clone(),
+        ..Default::default()
+    };
+    if let Err(reason) = checker.check_url(target_url) {
+        return Err((target_url.clone(), reason));
+    }
+    Ok(checker)
+}
+
+/// Strictly parse HTTP `Content-Range: bytes start-end/total|*` against expected chunk offset & limit.
+fn parse_content_range_strict(
+    header: &str,
+    expected_start: usize,
+    max_chunk: usize,
+) -> Result<(usize, usize, Option<usize>), String> {
+    let trimmed = header.trim();
+    if !trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bytes "))
+    {
+        return Err(format!("Unsupported Content-Range unit: {trimmed}"));
+    }
+    let rest = trimmed[6..].trim();
+    let (span_part, total_part) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("Invalid Content-Range syntax: {trimmed}"))?;
+    if span_part.trim() == "*" {
+        return Err("Unsatisfied wildcard Content-Range".to_string());
+    }
+    let (start_str, end_str) = span_part
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| format!("Invalid Content-Range byte span: {trimmed}"))?;
+    let start: usize = start_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid Content-Range start: {trimmed}"))?;
+    let end: usize = end_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid Content-Range end: {trimmed}"))?;
+    if start != expected_start {
+        return Err(format!(
+            "Content-Range offset mismatch: expected {expected_start}, got {start}"
+        ));
+    }
+    if end < start {
+        return Err(format!("Invalid inverted Content-Range span {start}-{end}"));
+    }
+    let span_len = end
+        .checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| "Content-Range span overflow".to_string())?;
+    if span_len > max_chunk {
+        return Err(format!(
+            "Content-Range chunk exceeds cap ({span_len} > {max_chunk})"
+        ));
+    }
+
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        let parsed: usize = total_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid Content-Range total: {trimmed}"))?;
+        if parsed > MAX_DECLARED_MEDIA_TOTAL {
+            return Err(format!(
+                "Content-Range total exceeds safety limit ({parsed} bytes)"
+            ));
+        }
+        if end >= parsed {
+            return Err(format!(
+                "Content-Range end ({end}) out of bounds for total ({parsed})"
+            ));
+        }
+        Some(parsed)
+    };
+
+    Ok((start, end, total))
+}
+
+/// Fetch a media subresource progressively via bounded 4 MiB HTTP `Range` chunks, falling back cleanly on `200 OK`.
+pub fn fetch_media_range_progressive(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    max_total_bytes: usize,
+) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
+    if target_url.scheme() == "data" {
+        let (bytes, content_type) = crate::image_cache::decode_data_url_with_prefixes(
+            target_url.as_str(),
+            &["audio/", "video/"],
+            max_total_bytes,
+        )?;
+        return Ok(Ok(BinaryResource {
+            final_url: target_url.clone(),
+            status: 200,
+            content_type,
+            content_disposition: None,
+            bytes,
+            set_cookies: Vec::new(),
+            access_control_allow_origin: None,
+            had_cross_origin_redirect: false,
+        }));
+    }
+
+    let checker = match preflight_subresource(base_url, target_url, policy, "media") {
+        Ok(c) => c,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+
+    match target_url.scheme() {
+        "file" => {
+            let path = target_url
+                .to_file_path()
+                .map_err(|_| format!("Invalid file media URL: {target_url}"))?;
+            let bytes = read_file_bounded(&path, max_total_bytes)?;
+            Ok(Ok(BinaryResource {
+                final_url: target_url.clone(),
+                status: 200,
+                content_type: None,
+                content_disposition: None,
+                bytes,
+                set_cookies: Vec::new(),
+                access_control_allow_origin: None,
+                had_cross_origin_redirect: false,
+            }))
+        }
+        "http" | "https" => {
+            let empty_jar = CookieJar::new();
+            let mut active_url = target_url.clone();
+            let mut offset = 0usize;
+            let mut assembled = Vec::new();
+            let mut template_meta: Option<BinaryResource> = None;
+            let mut expected_etag: Option<String> = None;
+
+            for chunk_idx in 0..MAX_MEDIA_RANGE_CHUNKS {
+                if offset >= max_total_bytes {
+                    break;
+                }
+                let req_end = offset
+                    .saturating_add(MEDIA_RANGE_CHUNK_BYTES)
+                    .saturating_sub(1)
+                    .min(max_total_bytes.saturating_sub(1));
+                let range_hdr = format!("bytes={offset}-{req_end}");
+                let read_cap = if chunk_idx == 0 {
+                    max_total_bytes
+                } else {
+                    MEDIA_RANGE_CHUNK_BYTES
+                };
+
+                let chunk = match fetch_http_bytes_with_range(
+                    &active_url,
+                    &checker,
+                    "video/webm,video/mp4,audio/ogg,audio/webm,*/*;q=0.5",
+                    read_cap,
+                    &empty_jar,
+                    true,
+                    None,
+                    false,
+                    false,
+                    Some(&range_hdr),
+                )? {
+                    Ok(c) => c,
+                    Err(blocked) => return Ok(Err(blocked)),
+                };
+
+                let status = chunk.resource.status;
+                if status == 200 {
+                    if chunk_idx == 0 {
+                        return Ok(Ok(chunk.resource));
+                    }
+                    return Err("Media server stopped honoring HTTP Range requests".to_string());
+                }
+                if status == 416 && !assembled.is_empty() {
+                    break;
+                }
+                if status != 206 {
+                    if assembled.is_empty() {
+                        return Ok(Ok(chunk.resource));
+                    }
+                    return Err(format!("Unexpected HTTP status {status} during media Range stream"));
+                }
+
+                let cr_header = chunk
+                    .content_range
+                    .as_deref()
+                    .ok_or_else(|| "HTTP 206 response missing Content-Range header".to_string())?;
+                let (start, end, total) =
+                    parse_content_range_strict(cr_header, offset, MEDIA_RANGE_CHUNK_BYTES)?;
+                let expected_len = end - start + 1;
+                if chunk.resource.bytes.len() != expected_len {
+                    return Err(format!(
+                        "HTTP 206 body length mismatch: expected {expected_len}, got {}",
+                        chunk.resource.bytes.len()
+                    ));
+                }
+                if assembled.len().saturating_add(expected_len) > max_total_bytes {
+                    return Err("Progressive media stream exceeded safety buffer cap".to_string());
+                }
+
+                if template_meta.is_none() {
+                    active_url = chunk.resource.final_url.clone();
+                    expected_etag = chunk.etag.clone();
+                    template_meta = Some(BinaryResource {
+                        final_url: chunk.resource.final_url.clone(),
+                        status: 206,
+                        content_type: chunk.resource.content_type.clone(),
+                        content_disposition: chunk.resource.content_disposition.clone(),
+                        bytes: Vec::new(),
+                        set_cookies: chunk.resource.set_cookies.clone(),
+                        access_control_allow_origin: chunk
+                            .resource
+                            .access_control_allow_origin
+                            .clone(),
+                        had_cross_origin_redirect: chunk.resource.had_cross_origin_redirect,
+                    });
+                } else {
+                    if let (Some(exp), Some(got)) = (&expected_etag, &chunk.etag) {
+                        if exp != got {
+                            return Err("Media ETag changed mid-Range transfer".to_string());
+                        }
+                    }
+                    if let Some(meta) = template_meta.as_mut() {
+                        meta.had_cross_origin_redirect |= chunk.resource.had_cross_origin_redirect;
+                    }
+                }
+                assembled.extend_from_slice(&chunk.resource.bytes);
+                offset = end.saturating_add(1);
+
+                let at_eof = match total {
+                    Some(t) => offset >= t,
+                    None => expected_len < MEDIA_RANGE_CHUNK_BYTES,
+                };
+                if at_eof || assembled.len() >= max_total_bytes {
+                    break;
+                }
+            }
+
+            let mut out = template_meta.unwrap_or_else(|| BinaryResource {
+                final_url: target_url.clone(),
+                status: 206,
+                content_type: None,
+                content_disposition: None,
+                bytes: Vec::new(),
+                set_cookies: Vec::new(),
+                access_control_allow_origin: None,
+                had_cross_origin_redirect: false,
+            });
+            out.bytes = assembled;
+            Ok(Ok(out))
+        }
+        scheme => Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsupportedScheme(scheme.to_string()),
+        ))),
+    }
+}
+
 /// Fetch an image/binary subresource with Shield policy, origin isolation, and bounded payload size.
 pub fn fetch_binary_subresource(
     base_url: &Url,
@@ -327,34 +625,10 @@ pub fn fetch_binary_subresource(
         }));
     }
 
-    let base_is_web = matches!(base_url.scheme(), "http" | "https");
-    if base_is_web && target_url.scheme() == "file" {
-        return Ok(Err((
-            target_url.clone(),
-            BlockReason::UnsafeOriginTransition(
-                "web page cannot load local file:// image".to_string(),
-            ),
-        )));
-    }
-    if base_is_web
-        && !is_private_or_loopback_host(base_url.host_str())
-        && is_private_or_loopback_host(target_url.host_str())
-    {
-        return Ok(Err((
-            target_url.clone(),
-            BlockReason::UnsafeOriginTransition(
-                "public origin cannot load private/loopback subresource".to_string(),
-            ),
-        )));
-    }
-
-    let checker = ShieldState {
-        policy: policy.clone(),
-        ..Default::default()
+    let checker = match preflight_subresource(base_url, target_url, policy, "image") {
+        Ok(c) => c,
+        Err(blocked) => return Ok(Err(blocked)),
     };
-    if let Err(reason) = checker.check_url(target_url) {
-        return Ok(Err((target_url.clone(), reason)));
-    }
 
     match target_url.scheme() {
         "file" => {
@@ -467,6 +741,36 @@ fn fetch_http_bytes_checked(
     allow_download: bool,
     is_top_level: bool,
 ) -> Result<Result<BinaryResource, (Url, BlockReason)>, String> {
+    match fetch_http_bytes_with_range(
+        initial_url,
+        checker,
+        accept_header,
+        max_bytes,
+        jar_snapshot,
+        initial_same_site,
+        initial_post_body,
+        allow_download,
+        is_top_level,
+        None,
+    )? {
+        Ok(chunk) => Ok(Ok(chunk.resource)),
+        Err(blocked) => Ok(Err(blocked)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_http_bytes_with_range(
+    initial_url: &Url,
+    checker: &ShieldState,
+    accept_header: &str,
+    max_bytes: usize,
+    jar_snapshot: &CookieJar,
+    initial_same_site: bool,
+    initial_post_body: Option<&str>,
+    allow_download: bool,
+    is_top_level: bool,
+    range_header: Option<&str>,
+) -> Result<Result<HttpFetchedChunk, (Url, BlockReason)>, String> {
     let agent = build_agent();
     let mut current_url = initial_url.clone();
     let mut local_jar = jar_snapshot.clone();
@@ -484,7 +788,7 @@ fn fetch_http_bytes_checked(
         let mut resp = if let Some(body) = &post_body {
             let mut req = agent
                 .post(current_url.as_str())
-                .header("User-Agent", "Nihility/0.8 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.9 (Private; Rust)")
                 .header("Accept", accept_header)
                 .header("Content-Type", "application/x-www-form-urlencoded");
             if let Some(c) = &cookie_hdr {
@@ -495,8 +799,11 @@ fn fetch_http_bytes_checked(
         } else {
             let mut req = agent
                 .get(current_url.as_str())
-                .header("User-Agent", "Nihility/0.8 (Private; Rust)")
+                .header("User-Agent", "Nihility/0.9 (Private; Rust)")
                 .header("Accept", accept_header);
+            if let Some(range) = range_header {
+                req = req.header("Range", range);
+            }
             if let Some(c) = &cookie_hdr {
                 req = req.header("Cookie", c);
             }
@@ -586,6 +893,16 @@ fn fetch_http_bytes_checked(
             max_bytes
         };
 
+        let content_range = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = resp
             .body_mut()
             .with_config()
@@ -595,15 +912,19 @@ fn fetch_http_bytes_checked(
                 format!("Failed to read response body (max {effective_limit} bytes): {e}")
             })?;
 
-        return Ok(Ok(BinaryResource {
-            final_url: current_url,
-            status,
-            content_type,
-            content_disposition,
-            bytes,
-            set_cookies: collected_cookies,
-            access_control_allow_origin,
-            had_cross_origin_redirect,
+        return Ok(Ok(HttpFetchedChunk {
+            resource: BinaryResource {
+                final_url: current_url,
+                status,
+                content_type,
+                content_disposition,
+                bytes,
+                set_cookies: collected_cookies,
+                access_control_allow_origin,
+                had_cross_origin_redirect,
+            },
+            content_range,
+            etag,
         }));
     }
 
@@ -697,7 +1018,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v0.8 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v0.9 • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
 
@@ -820,5 +1141,24 @@ mod tests {
         ));
         assert!(check_cors(&origin, &other, Some("https://app.example")));
         assert!(check_cors(&origin, &other, Some("*")));
+    }
+
+    #[test]
+    fn content_range_parser_rejects_mismatch_and_oversized_spans() {
+        assert_eq!(
+            parse_content_range_strict("bytes 0-1023/4096", 0, MEDIA_RANGE_CHUNK_BYTES).unwrap(),
+            (0, 1023, Some(4096))
+        );
+        assert_eq!(
+            parse_content_range_strict("Bytes 4194304-8388607/*", 4_194_304, MEDIA_RANGE_CHUNK_BYTES)
+                .unwrap(),
+            (4_194_304, 8_388_607, None)
+        );
+        assert!(parse_content_range_strict("bytes */4096", 0, 4096).is_err());
+        assert!(parse_content_range_strict("bytes 10-20/100", 0, 4096).is_err());
+        assert!(parse_content_range_strict("bytes 20-10/100", 20, 4096).is_err());
+        assert!(parse_content_range_strict("bytes 0-5000/10000", 0, 4096).is_err());
+        assert!(parse_content_range_strict("bytes 0-99/50", 0, 4096).is_err());
+        assert!(parse_content_range_strict("bytes 0-99/999999999999", 0, 4096).is_err());
     }
 }
