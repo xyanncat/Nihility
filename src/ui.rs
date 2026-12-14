@@ -1089,6 +1089,10 @@ mod tests {
         assert!(tb.devtools.is_some());
         assert_eq!(
             tb.hit_test(10.0, CHROME_HEIGHT + tb.viewport.height + 10.0),
+            UiAction::DevToolsPanel(DevToolsAction::TogglePicker)
+        );
+        assert_eq!(
+            tb.hit_test(70.0, CHROME_HEIGHT + tb.viewport.height + 10.0),
             UiAction::DevToolsPanel(DevToolsAction::SwitchTab(crate::devtools::DevToolsTab::Elements))
         );
     }
