@@ -29,7 +29,7 @@ const SHIELD_OK: Color = Color::rgb(52, 211, 153);
 const SELECTION_BG: Color = Color::rgb(57, 44, 122);
 const PILL_BG: Color = Color::rgb(20, 23, 34);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
     SwitchTab(usize),
     CloseTab(usize),

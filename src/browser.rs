@@ -1914,7 +1914,7 @@ pub fn load_page_with_options(
                 match source {
                     ScriptSource::Inline(code) => scripts.push((code, false)),
                     ScriptSource::ModuleInline(code) => scripts.push((code, true)),
-                    ScriptSource::External(script_url) | ScriptSource::ModuleExternal(script_url) => {
+                    ScriptSource::External(ref script_url) | ScriptSource::ModuleExternal(ref script_url) => {
                         let is_module = matches!(source, ScriptSource::ModuleExternal(_));
                         match fetch_text_subresource(
                             &resp.final_url,

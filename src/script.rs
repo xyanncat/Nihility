@@ -139,7 +139,8 @@ impl TabScriptRuntime {
 
     pub fn eval_module_script(&mut self, source: &str) {
         let bundled = {
-            let mut h = self.host.borrow_mut();
+            let mut h_guard = self.host.borrow_mut();
+            let h = &mut *h_guard;
             let base = h.current_url.clone();
             let policy = h.policy.clone();
             let jar = h.cookie_jar.clone();
