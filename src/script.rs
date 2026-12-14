@@ -158,8 +158,15 @@ impl TabScriptRuntime {
             .insert(HostBridge(host.clone()));
 
         register_natives(&mut context);
-        let bootstrap = build_bootstrap_js(&current_url);
-        let _ = context.eval(Source::from_bytes(bootstrap.as_bytes()));
+        for chunk in [
+            BOOTSTRAP_JS_ENCODING,
+            BOOTSTRAP_JS_BOM,
+            BOOTSTRAP_JS_DOM,
+            &build_nav_bootstrap_js(&current_url),
+            BOOTSTRAP_JS_NET,
+        ] {
+            let _ = context.eval(Source::from_bytes(chunk.as_bytes()));
+        }
         let _ = context.run_jobs();
 
         Self { context, host }
@@ -1932,12 +1939,12 @@ fn native_wasm_call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     })
 }
 
-fn build_bootstrap_js(current_url: &Url) -> String {
+fn build_nav_bootstrap_js(current_url: &Url) -> String {
     let url_json = serde_json::to_string(current_url.as_str()).unwrap_or_else(|_| "\"\"".to_string());
-    BOOTSTRAP_JS_TEMPLATE.replace("__NIHILITY_INIT_URL__", &url_json)
+    BOOTSTRAP_JS_NAV.replace("__NIHILITY_INIT_URL__", &url_json)
 }
 
-const BOOTSTRAP_JS_TEMPLATE: &str = r##"
+const BOOTSTRAP_JS_ENCODING: &str = r##"
 (function() {
   function fmtArgs(a) {
     return Array.prototype.map.call(a, function(x) {
@@ -2032,6 +2039,76 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     };
   };
 
+  globalThis.queueMicrotask = function(fn) {
+    if (typeof fn === 'function') Promise.resolve().then(fn);
+  };
+  globalThis.structuredClone = function(val) {
+    return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+  };
+  globalThis.Blob = function(parts, opts) {
+    var text = Array.isArray(parts) ? parts.map(function(p) { return String(p === undefined ? '' : p); }).join('') : '';
+    var bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > 2 * 1024 * 1024) throw new Error('QuotaExceededError: Blob exceeds 2 MiB limit');
+    var rawMime = (opts && opts.type) ? String(opts.type).split(';')[0].trim().toLowerCase() : 'application/octet-stream';
+    this.type = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime) ? rawMime : 'application/octet-stream';
+    this.size = bytes.byteLength;
+    this.__raw = text;
+    this.__bytes = bytes;
+    this.text = function() { return Promise.resolve(text); };
+  };
+
+  function safeDecodeQ(s) {
+    try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_e) { return s; }
+  }
+  globalThis.URLSearchParams = function(init) {
+    var pairs = [];
+    var s = String(init || '');
+    if (s.charAt(0) === '?') s = s.slice(1);
+    if (s.length > 0) {
+      var parts = s.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        var eq = parts[i].indexOf('=');
+        if (eq >= 0) pairs.push([safeDecodeQ(parts[i].slice(0, eq)), safeDecodeQ(parts[i].slice(eq + 1))]);
+        else pairs.push([safeDecodeQ(parts[i]), '']);
+      }
+    }
+    this.get = function(k) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1]; return null; };
+    this.has = function(k) { return this.get(k) !== null; };
+    this.append = function(k, v) { pairs.push([String(k), String(v)]); };
+    this.set = function(k, v) { this.delete(k); pairs.push([String(k), String(v)]); };
+    this.delete = function(k) { pairs = pairs.filter(function(p) { return p[0] !== k; }); };
+    this.toString = function() {
+      return pairs.map(function(p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
+    };
+  };
+  globalThis.URL = function(raw, base) {
+    var parts = __nih_parse_url(String(raw), base === undefined ? null : String(base));
+    this.href = parts[0];
+    this.protocol = parts[1];
+    this.host = parts[2];
+    this.hostname = parts[3];
+    this.port = parts[4];
+    this.pathname = parts[5];
+    this.search = parts[6];
+    this.hash = parts[7];
+    this.origin = parts[8];
+    this.searchParams = new URLSearchParams(parts[6]);
+  };
+  var __blobMap = [];
+  globalThis.URL.createObjectURL = function(blob) {
+    var mime = (blob && blob.type) ? String(blob.type) : 'application/octet-stream';
+    var rawBytes = (blob && blob.__bytes) ? blob.__bytes : new TextEncoder().encode(blob && blob.__raw !== undefined ? blob.__raw : '');
+    var url = 'data:' + mime + ';base64,' + __b64FromBytes(rawBytes);
+    if (__blobMap.length >= 64) __blobMap.shift();
+    __blobMap.push(url);
+    return url;
+  };
+  globalThis.URL.revokeObjectURL = function(u) {
+    var s = String(u);
+    __blobMap = __blobMap.filter(function(item) { return item !== s; });
+  };
+
   globalThis.Event = function(type, init) {
     this.type = String(type);
     this.bubbles = Boolean(init && init.bubbles);
@@ -2091,10 +2168,13 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
       for (var i = 0; i < ctrl.signal._cbs.length; i++) ctrl.signal._cbs[i]({ type: 'abort' });
     };
   };
+})();
+"##;
 
+const BOOTSTRAP_JS_DOM: &str = r##"
+(function() {
   var __listeners = {};
   var __docListeners = {};
-  var __timerFns = {};
   var __cache = {};
   var __observers = [];
   function __notifyMutations() {
@@ -2324,24 +2404,20 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   globalThis.getSelection = function() {
     return { toString: function() { return ''; }, removeAllRanges: function() {} };
   };
-  globalThis.queueMicrotask = function(fn) {
-    if (typeof fn === 'function') Promise.resolve().then(fn);
+  globalThis.__nih_dispatch = function(nid, ev) {
+    var list = __listeners[nid] && __listeners[nid][ev];
+    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev, target: wrapEl(nid), preventDefault: function() {}, stopPropagation: function() {} });
   };
-  globalThis.structuredClone = function(val) {
-    return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+  globalThis.__nih_dispatch_doc = function(ev) {
+    var list = __docListeners[ev];
+    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev });
   };
-  globalThis.Blob = function(parts, opts) {
-    var text = Array.isArray(parts) ? parts.map(function(p) { return String(p === undefined ? '' : p); }).join('') : '';
-    var bytes = new TextEncoder().encode(text);
-    if (bytes.byteLength > 2 * 1024 * 1024) throw new Error('QuotaExceededError: Blob exceeds 2 MiB limit');
-    var rawMime = (opts && opts.type) ? String(opts.type).split(';')[0].trim().toLowerCase() : 'application/octet-stream';
-    this.type = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime) ? rawMime : 'application/octet-stream';
-    this.size = bytes.byteLength;
-    this.__raw = text;
-    this.__bytes = bytes;
-    this.text = function() { return Promise.resolve(text); };
-  };
-  var __parserScratchId = null;
+})();
+"##;
+
+const BOOTSTRAP_JS_NAV: &str = r##"
+(function() {
+  var __parserScratch = null;
   function __subtreeMatch(rootEl, pred, firstOnly) {
     var hits = [];
     function walk(node) {
@@ -2356,8 +2432,8 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   }
   globalThis.DOMParser = function() {
     this.parseFromString = function(html) {
-      if (__parserScratchId === null) __parserScratchId = __nih_create_el('div');
-      var root = wrapEl(__parserScratchId);
+      if (!__parserScratch) __parserScratch = document.createElement('div');
+      var root = __parserScratch;
       if (root) root.innerHTML = String(html || '');
       return {
         body: root,
@@ -2377,6 +2453,42 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
       };
     };
   };
+
+  var __locUrl = new URL(__NIHILITY_INIT_URL__);
+  globalThis.location = {
+    get href() { return __locUrl.href; },
+    set href(v) { __locUrl = new URL(__nih_history_state(false, String(v))); },
+    get origin() { return __locUrl.origin; },
+    get protocol() { return __locUrl.protocol; },
+    get host() { return __locUrl.host; },
+    get hostname() { return __locUrl.hostname; },
+    get port() { return __locUrl.port; },
+    get pathname() { return __locUrl.pathname; },
+    get search() { return __locUrl.search; },
+    get hash() { return __locUrl.hash; },
+    assign: function(u) { this.href = u; },
+    replace: function(u) { __locUrl = new URL(__nih_history_state(true, String(u))); },
+    reload: function() {},
+    toString: function() { return __locUrl.href; }
+  };
+  globalThis.history = {
+    state: null,
+    pushState: function(s, _t, u) {
+      this.state = s === undefined ? null : s;
+      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(false, String(u)));
+    },
+    replaceState: function(s, _t, u) {
+      this.state = s === undefined ? null : s;
+      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(true, String(u)));
+    },
+    back: function() {},
+    forward: function() {}
+  };
+})();
+"##;
+
+const BOOTSTRAP_JS_BOM: &str = r##"
+(function() {
   var __idbStores = {};
   globalThis.indexedDB = {
     open: function(dbName) {
@@ -2429,91 +2541,8 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     }
   };
 
-  function safeDecodeQ(s) {
-    try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_e) { return s; }
-  }
-  globalThis.URLSearchParams = function(init) {
-    var pairs = [];
-    var s = String(init || '');
-    if (s.charAt(0) === '?') s = s.slice(1);
-    if (s.length > 0) {
-      var parts = s.split('&');
-      for (var i = 0; i < parts.length; i++) {
-        if (!parts[i]) continue;
-        var eq = parts[i].indexOf('=');
-        if (eq >= 0) pairs.push([safeDecodeQ(parts[i].slice(0, eq)), safeDecodeQ(parts[i].slice(eq + 1))]);
-        else pairs.push([safeDecodeQ(parts[i]), '']);
-      }
-    }
-    this.get = function(k) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1]; return null; };
-    this.has = function(k) { return this.get(k) !== null; };
-    this.append = function(k, v) { pairs.push([String(k), String(v)]); };
-    this.set = function(k, v) { this.delete(k); pairs.push([String(k), String(v)]); };
-    this.delete = function(k) { pairs = pairs.filter(function(p) { return p[0] !== k; }); };
-    this.toString = function() {
-      return pairs.map(function(p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
-    };
-  };
-  globalThis.URL = function(raw, base) {
-    var parts = __nih_parse_url(String(raw), base === undefined ? null : String(base));
-    this.href = parts[0];
-    this.protocol = parts[1];
-    this.host = parts[2];
-    this.hostname = parts[3];
-    this.port = parts[4];
-    this.pathname = parts[5];
-    this.search = parts[6];
-    this.hash = parts[7];
-    this.origin = parts[8];
-    this.searchParams = new URLSearchParams(parts[6]);
-  };
-  var __blobMap = [];
-  globalThis.URL.createObjectURL = function(blob) {
-    var mime = (blob && blob.type) ? String(blob.type) : 'application/octet-stream';
-    var rawBytes = (blob && blob.__bytes) ? blob.__bytes : new TextEncoder().encode(blob && blob.__raw !== undefined ? blob.__raw : '');
-    var url = 'data:' + mime + ';base64,' + __b64FromBytes(rawBytes);
-    if (__blobMap.length >= 64) __blobMap.shift();
-    __blobMap.push(url);
-    return url;
-  };
-  globalThis.URL.revokeObjectURL = function(u) {
-    var s = String(u);
-    __blobMap = __blobMap.filter(function(item) { return item !== s; });
-  };
-
-  var __locUrl = new URL(__NIHILITY_INIT_URL__);
-  globalThis.location = {
-    get href() { return __locUrl.href; },
-    set href(v) { __locUrl = new URL(__nih_history_state(false, String(v))); },
-    get origin() { return __locUrl.origin; },
-    get protocol() { return __locUrl.protocol; },
-    get host() { return __locUrl.host; },
-    get hostname() { return __locUrl.hostname; },
-    get port() { return __locUrl.port; },
-    get pathname() { return __locUrl.pathname; },
-    get search() { return __locUrl.search; },
-    get hash() { return __locUrl.hash; },
-    assign: function(u) { this.href = u; },
-    replace: function(u) { __locUrl = new URL(__nih_history_state(true, String(u))); },
-    reload: function() {},
-    toString: function() { return __locUrl.href; }
-  };
-  globalThis.history = {
-    state: null,
-    pushState: function(s, _t, u) {
-      this.state = s === undefined ? null : s;
-      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(false, String(u)));
-    },
-    replaceState: function(s, _t, u) {
-      this.state = s === undefined ? null : s;
-      if (u !== undefined && u !== null) __locUrl = new URL(__nih_history_state(true, String(u)));
-    },
-    back: function() {},
-    forward: function() {}
-  };
-
   globalThis.navigator = {
-    userAgent: 'Nihility/0.10 (Private; Rust)',
+    userAgent: 'Nihility/0.11 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -2605,6 +2634,7 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     clear: function() { __nih_session_clear(); }
   };
 
+  var __timerFns = {};
   globalThis.setTimeout = function(fn, ms) {
     if (typeof fn !== 'function') return -1;
     var id = __nih_set_timer(Number(ms) || 16, false);
@@ -2623,7 +2653,16 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     return setTimeout(function() { fn(__nih_perf_now()); }, 16);
   };
   globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+  globalThis.__nih_fire_timer = function(id, oneShot) {
+    var fn = __timerFns[id];
+    if (oneShot) delete __timerFns[id];
+    if (fn) fn();
+  };
+})();
+"##;
 
+const BOOTSTRAP_JS_NET: &str = r##"
+(function() {
   var __pendingFetches = {};
   globalThis.__nih_notify_fetch = function(id, ok) {
     var slot = __pendingFetches[id];
@@ -2692,7 +2731,7 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   };
   function WebSocketCtor(rawUrl) {
     var self = this;
-    var u = new URL(String(rawUrl), __locUrl.href);
+    var u = new URL(String(rawUrl), globalThis.location.href);
     this.url = u.href;
     this.readyState = 0;
     this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
@@ -2749,19 +2788,6 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
         return Promise.reject(e);
       }
     }
-  };
-  globalThis.__nih_dispatch = function(nid, ev) {
-    var list = __listeners[nid] && __listeners[nid][ev];
-    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev, target: wrapEl(nid), preventDefault: function() {}, stopPropagation: function() {} });
-  };
-  globalThis.__nih_dispatch_doc = function(ev) {
-    var list = __docListeners[ev];
-    if (list) for (var i = 0; i < list.length; i++) list[i]({ type: ev });
-  };
-  globalThis.__nih_fire_timer = function(id, oneShot) {
-    var fn = __timerFns[id];
-    if (oneShot) delete __timerFns[id];
-    if (fn) fn();
   };
 })();
 "##;
