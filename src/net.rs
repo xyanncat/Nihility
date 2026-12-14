@@ -1314,8 +1314,9 @@ fn fetch_about(url: &Url) -> ResourceResponse {
 }
 
 const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
-<html>
+<html lang="en">
 <head>
+  <meta name="description" content="Nihility: lightweight pure-Rust zero-log private web browser with AV1 and VP9 media, sandboxed JavaScript and WebAssembly, CSS Grid and Flexbox, and DevTools.">
   <title>Nihility — Private Browser</title>
   <style>
     body {
@@ -1377,7 +1378,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
   </style>
 </head>
 <body>
-  <div class="shell">
+  <main class="shell">
     <svg width="44" height="44" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
       <circle cx="32" cy="32" r="28" fill="#171b26" stroke="#8b5cf6" stroke-width="3"/>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
@@ -1419,7 +1420,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
         <li><code>F5</code> / <code>Ctrl + R</code> — Reload</li>
       </ul>
     </div>
-  </div>
+  </main>
 </body>
 </html>
 "##;

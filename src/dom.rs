@@ -435,14 +435,14 @@ impl Document {
             return;
         };
         if let NodeData::Element(el) = &node.data {
-            if el.tag == "template" {
-                return;
-            }
             if selectors.iter().any(|s| Self::element_matches_simple(el, s)) && !out.contains(&node_id) {
                 out.push(node_id);
                 if out.len() >= limit {
                     return;
                 }
+            }
+            if el.tag == "template" {
+                return;
             }
         }
         for &ch in &node.children {
