@@ -2195,6 +2195,39 @@ const BOOTSTRAP_JS_DOM: &str = r##"
     this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {}; this.takeRecords = function() { return []; };
   };
 
+  function __mkCtx2d(id, el) {
+    var pathPts = [];
+    var arcCircle = null;
+    return {
+      canvas: el,
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: '16px sans-serif',
+      clearRect: function(x, y, w, h) { __nih_canvas_op(id, 'clearRect', x, y, w, h, '', 1); },
+      fillRect: function(x, y, w, h) { __nih_canvas_op(id, 'fillRect', x, y, w, h, String(this.fillStyle), Number(this.globalAlpha)); },
+      strokeRect: function(x, y, w, h) { __nih_canvas_op(id, 'strokeRect', x, y, w, h, String(this.strokeStyle), Number(this.globalAlpha)); },
+      fillText: function(txt, x, y) {
+        var w = Math.max(8, String(txt || '').length * 7);
+        __nih_canvas_op(id, 'fillRect', x, Number(y) - 10, w, 10, String(this.fillStyle), Number(this.globalAlpha));
+      },
+      beginPath: function() { pathPts = []; arcCircle = null; },
+      moveTo: function(x, y) { pathPts = [[Number(x), Number(y)]]; },
+      lineTo: function(x, y) { pathPts.push([Number(x), Number(y)]); },
+      closePath: function() { if (pathPts.length > 1) pathPts.push(pathPts[0]); },
+      arc: function(x, y, r) { arcCircle = [Number(x), Number(y), Number(r)]; },
+      stroke: function() {
+        for (var i = 1; i < pathPts.length; i++) {
+          __nih_canvas_op(id, 'line', pathPts[i - 1][0], pathPts[i - 1][1], pathPts[i][0], pathPts[i][1], String(this.strokeStyle), Number(this.globalAlpha));
+        }
+      },
+      fill: function() {
+        if (arcCircle) __nih_canvas_op(id, 'fillCircle', arcCircle[0], arcCircle[1], arcCircle[2], 0, String(this.fillStyle), Number(this.globalAlpha));
+      }
+    };
+  }
+
   function wrapEl(id) {
     if (id === null || id === undefined) return null;
     if (__cache[id]) return __cache[id];
@@ -2308,39 +2341,8 @@ const BOOTSTRAP_JS_DOM: &str = r##"
     });
     el.getContext = function(kind) {
       if (String(kind || '').toLowerCase() !== '2d') return null;
-      if (el.__ctx2d) return el.__ctx2d;
-      var pathPts = [];
-      var arcCircle = null;
-      var c2d = {
-        canvas: el,
-        fillStyle: '#000000',
-        strokeStyle: '#000000',
-        lineWidth: 1,
-        globalAlpha: 1,
-        font: '16px sans-serif',
-        clearRect: function(x, y, w, h) { __nih_canvas_op(id, 'clearRect', x, y, w, h, '', 1); },
-        fillRect: function(x, y, w, h) { __nih_canvas_op(id, 'fillRect', x, y, w, h, String(this.fillStyle), Number(this.globalAlpha)); },
-        strokeRect: function(x, y, w, h) { __nih_canvas_op(id, 'strokeRect', x, y, w, h, String(this.strokeStyle), Number(this.globalAlpha)); },
-        fillText: function(txt, x, y) {
-          var w = Math.max(8, String(txt || '').length * 7);
-          __nih_canvas_op(id, 'fillRect', x, Number(y) - 10, w, 10, String(this.fillStyle), Number(this.globalAlpha));
-        },
-        beginPath: function() { pathPts = []; arcCircle = null; },
-        moveTo: function(x, y) { pathPts = [[Number(x), Number(y)]]; },
-        lineTo: function(x, y) { pathPts.push([Number(x), Number(y)]); },
-        closePath: function() { if (pathPts.length > 1) pathPts.push(pathPts[0]); },
-        arc: function(x, y, r) { arcCircle = [Number(x), Number(y), Number(r)]; },
-        stroke: function() {
-          for (var i = 1; i < pathPts.length; i++) {
-            __nih_canvas_op(id, 'line', pathPts[i - 1][0], pathPts[i - 1][1], pathPts[i][0], pathPts[i][1], String(this.strokeStyle), Number(this.globalAlpha));
-          }
-        },
-        fill: function() {
-          if (arcCircle) __nih_canvas_op(id, 'fillCircle', arcCircle[0], arcCircle[1], arcCircle[2], 0, String(this.fillStyle), Number(this.globalAlpha));
-        }
-      };
-      el.__ctx2d = c2d;
-      return c2d;
+      if (!el.__ctx2d) el.__ctx2d = __mkCtx2d(id, el);
+      return el.__ctx2d;
     };
     el.focus = function() {};
     el.blur = function() {};
@@ -2430,28 +2432,32 @@ const BOOTSTRAP_JS_NAV: &str = r##"
     for (var i = 0; i < ch.length; i++) walk(ch[i]);
     return hits;
   }
-  globalThis.DOMParser = function() {
-    this.parseFromString = function(html) {
-      if (!__parserScratch) __parserScratch = document.createElement('div');
-      var root = __parserScratch;
-      if (root) root.innerHTML = String(html || '');
-      return {
-        body: root,
-        documentElement: root,
-        getElementById: function(targetId) {
-          var s = String(targetId);
-          return __subtreeMatch(root, function(n) { return n.id === s; }, true)[0] || null;
-        },
-        querySelector: function(sel) {
-          var s = String(sel);
-          return __subtreeMatch(root, function(n) { return n.matches(s); }, true)[0] || null;
-        },
-        querySelectorAll: function(sel) {
-          var s = String(sel);
-          return __subtreeMatch(root, function(n) { return n.matches(s); }, false);
-        }
-      };
+  function __dpMakeDoc(root) {
+    return {
+      body: root,
+      documentElement: root,
+      getElementById: function(targetId) {
+        var s = String(targetId);
+        return __subtreeMatch(root, function(n) { return n.id === s; }, true)[0] || null;
+      },
+      querySelector: function(sel) {
+        var s = String(sel);
+        return __subtreeMatch(root, function(n) { return n.matches(s); }, true)[0] || null;
+      },
+      querySelectorAll: function(sel) {
+        var s = String(sel);
+        return __subtreeMatch(root, function(n) { return n.matches(s); }, false);
+      }
     };
+  }
+  function __dpParse(html) {
+    if (!__parserScratch) __parserScratch = document.createElement('div');
+    var root = __parserScratch;
+    if (root) root.innerHTML = String(html || '');
+    return __dpMakeDoc(root);
+  }
+  globalThis.DOMParser = function() {
+    this.parseFromString = __dpParse;
   };
 
   var __locUrl = new URL(__NIHILITY_INIT_URL__);
@@ -2490,6 +2496,41 @@ const BOOTSTRAP_JS_NAV: &str = r##"
 const BOOTSTRAP_JS_BOM: &str = r##"
 (function() {
   var __idbStores = {};
+  function __idbMkReq(resVal) {
+    var r = { onsuccess: null, onerror: null, result: resVal };
+    queueMicrotask(function() { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
+    return r;
+  }
+  function __idbMakeStore(storeMap) {
+    return {
+      get: function(k) { return __idbMkReq(storeMap[String(k)]); },
+      put: function(val, k) {
+        var ks = String(k), enc = JSON.stringify(val);
+        if (ks.length + (enc ? enc.length : 0) <= 4096 && (Object.prototype.hasOwnProperty.call(storeMap, ks) || Object.keys(storeMap).length < 256)) {
+          storeMap[ks] = val;
+        }
+        return __idbMkReq(k);
+      },
+      delete: function(k) { delete storeMap[String(k)]; return __idbMkReq(undefined); },
+      clear: function() { Object.keys(storeMap).forEach(function(k) { delete storeMap[k]; }); return __idbMkReq(undefined); }
+    };
+  }
+  function __idbMakeDb(key) {
+    return {
+      objectStoreNames: { contains: function(s) { return Object.prototype.hasOwnProperty.call(__idbStores[key], String(s)); } },
+      createObjectStore: function(s) {
+        var sn = String(s);
+        if (!__idbStores[key][sn] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sn] = {};
+        return {};
+      },
+      transaction: function(stores) {
+        var sName = Array.isArray(stores) ? String(stores[0]) : String(stores);
+        if (!__idbStores[key][sName] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sName] = {};
+        var storeObj = __idbMakeStore(__idbStores[key][sName] || {});
+        return { objectStore: function() { return storeObj; } };
+      }
+    };
+  }
   globalThis.indexedDB = {
     open: function(dbName) {
       var key = String(dbName || 'default');
@@ -2497,42 +2538,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
         if (Object.keys(__idbStores).length >= 4) throw new Error('QuotaExceededError: too many IndexedDB databases');
         __idbStores[key] = {};
       }
-      var req = { onupgradeneeded: null, onsuccess: null, onerror: null, result: null };
-      var db = {
-        objectStoreNames: { contains: function(s) { return Object.prototype.hasOwnProperty.call(__idbStores[key], String(s)); } },
-        createObjectStore: function(s) {
-          var sn = String(s);
-          if (!__idbStores[key][sn] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sn] = {};
-          return {};
-        },
-        transaction: function(stores) {
-          var sName = Array.isArray(stores) ? String(stores[0]) : String(stores);
-          if (!__idbStores[key][sName] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sName] = {};
-          var storeMap = __idbStores[key][sName] || {};
-          function mkReq(resVal) {
-            var r = { onsuccess: null, onerror: null, result: resVal };
-            queueMicrotask(function() { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
-            return r;
-          }
-          return {
-            objectStore: function() {
-              return {
-                get: function(k) { return mkReq(storeMap[String(k)]); },
-                put: function(val, k) {
-                  var ks = String(k), enc = JSON.stringify(val);
-                  if (ks.length + (enc ? enc.length : 0) <= 4096 && (Object.prototype.hasOwnProperty.call(storeMap, ks) || Object.keys(storeMap).length < 256)) {
-                    storeMap[ks] = val;
-                  }
-                  return mkReq(k);
-                },
-                delete: function(k) { delete storeMap[String(k)]; return mkReq(undefined); },
-                clear: function() { Object.keys(storeMap).forEach(function(k) { delete storeMap[k]; }); return mkReq(undefined); }
-              };
-            }
-          };
-        }
-      };
-      req.result = db;
+      var req = { onupgradeneeded: null, onsuccess: null, onerror: null, result: __idbMakeDb(key) };
       queueMicrotask(function() {
         if (typeof req.onupgradeneeded === 'function') req.onupgradeneeded({ target: req });
         if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });

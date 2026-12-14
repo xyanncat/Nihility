@@ -20,21 +20,13 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/*microsoft* || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libasound2-dev nasm gdb
+          sudo apt-get install -y -qq pkg-config libasound2-dev nasm
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --features h264 --all-targets -- -D warnings
-      - run: |
-          if ! cargo test; then
-            echo "--- Test baseline script test ---"
-            cargo test js_mutates_dom || true
-            BIN=$(find target/debug -type f -executable -name 'nihility-*' | head -n 1)
-            echo "DIAG_BIN=$BIN"
-            [ -n "$BIN" ] && gdb -batch -ex "set pagination off" -ex "run canvas2d_blob_domparser_and_indexeddb_work_cleanly" -ex "bt 60" "$BIN" || true
-            exit 1
-          fi
+      - run: cargo test
       - run: cargo test --features h264 mp4
       - run: cargo run -- --headless-check about:nihility
       - run: cargo run -- --headless-check https://doubleclick.net/pixel
