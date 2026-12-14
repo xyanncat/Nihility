@@ -2,7 +2,7 @@ use crate::dom::{Document, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::paint::RgbaSprite;
 use matroska_demuxer::{Frame as MkvFrame, MatroskaFile, TrackType};
 #[cfg(feature = "h264")]
-use openh264::decoder::Decoder as H264Decoder;
+use openh264::decoder::{DecodedYUV, Decoder as H264Decoder};
 #[cfg(feature = "h264")]
 use openh264::formats::YUVSource;
 use opus_decoder::OpusDecoder;
@@ -1239,7 +1239,7 @@ fn find_mp4_video_track(bytes: &[u8]) -> Result<Option<Mp4VideoTrack>, String> {
 }
 
 #[cfg(feature = "h264")]
-fn h264_yuv_to_sprite(yuv: &(impl YUVSource + ?Sized)) -> Result<RgbaSprite, String> {
+fn h264_yuv_to_sprite(yuv: &DecodedYUV<'_>) -> Result<RgbaSprite, String> {
     let (w, h) = yuv.dimensions();
     if w == 0 || h == 0 || w > MAX_MEDIA_WIDTH as usize || h > MAX_MEDIA_HEIGHT as usize {
         return Err(format!("Unsupported H.264 dimensions: {w}x{h}"));
