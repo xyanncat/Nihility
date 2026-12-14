@@ -157,6 +157,9 @@ pub struct ComputedStyle {
     pub background_color: Color,
     pub border_color: Color,
     pub border_width: Edges,
+    pub border_radius: f32,
+    pub opacity: f32,
+    pub overflow_hidden: bool,
     pub margin: Edges,
     pub margin_auto_left: bool,
     pub margin_auto_right: bool,
@@ -201,6 +204,9 @@ impl Default for ComputedStyle {
             background_color: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
             border_width: Edges::default(),
+            border_radius: 0.0,
+            opacity: 1.0,
+            overflow_hidden: false,
             margin: Edges::default(),
             margin_auto_left: false,
             margin_auto_right: false,
@@ -1001,6 +1007,24 @@ fn apply_declaration_value(
                 style.border_width = edges;
             }
         }
+        "border-radius" => {
+            if let Some(px) = v
+                .split_whitespace()
+                .next()
+                .and_then(|p| parse_px(p, style.font_size))
+            {
+                style.border_radius = px.clamp(0.0, 500.0);
+            }
+        }
+        "opacity" => {
+            if let Some(alpha) = parse_finite_f32(v) {
+                style.opacity = alpha.clamp(0.0, 1.0);
+            }
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let lower = v.to_ascii_lowercase();
+            style.overflow_hidden = matches!(lower.as_str(), "hidden" | "clip" | "scroll" | "auto");
+        }
         "border-top" | "border-bottom" => {
             for part in v.split_whitespace() {
                 if let Some(px) = parse_px(part, style.font_size) {
@@ -1690,5 +1714,17 @@ mod tests {
         );
         assert_eq!(mobile_dark.get(box_id).width, Length::Px(320.0));
         assert_eq!(mobile_dark.get(box_id).color, Color::rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn parses_border_radius_opacity_and_overflow_clipping() {
+        let html = r#"<html><body><div id="card" style="border-radius: 12px; opacity: 0.5; overflow: hidden;">x</div></body></html>"#;
+        let doc = crate::dom::parse_html(html);
+        let card_id = doc.find_by_id("card").unwrap();
+        let styles = compute_styles(&doc, &[]);
+        let st = styles.get(card_id);
+        assert_eq!(st.border_radius, 12.0);
+        assert_eq!(st.opacity, 0.5);
+        assert!(st.overflow_hidden);
     }
 }

@@ -575,6 +575,23 @@ impl Document {
         true
     }
 
+    pub fn is_attached_to_root(&self, node_id: NodeId) -> bool {
+        let root_id = self.root();
+        let mut cur = Some(node_id);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            if id == root_id {
+                return true;
+            }
+            if steps > MAX_DOM_DEPTH {
+                return false;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+            steps += 1;
+        }
+        false
+    }
+
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
         if parent >= self.nodes.len()
             || child >= self.nodes.len()

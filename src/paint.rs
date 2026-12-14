@@ -653,11 +653,28 @@ pub fn paint_document(
             if box_frag.clip.is_some() {
                 canvas.set_clip(clip);
             }
-            if box_frag.background.a > 0 {
-                canvas.fill_rect(r, box_frag.background);
+            let alpha_scale = box_frag.opacity.clamp(0.0, 1.0);
+            let bg = Color::rgba(
+                box_frag.background.r,
+                box_frag.background.g,
+                box_frag.background.b,
+                ((box_frag.background.a as f32) * alpha_scale).round() as u8,
+            );
+            let bc = Color::rgba(
+                box_frag.border_color.r,
+                box_frag.border_color.g,
+                box_frag.border_color.b,
+                ((box_frag.border_color.a as f32) * alpha_scale).round() as u8,
+            );
+            if bg.a > 0 {
+                if box_frag.border_radius > 0.5 {
+                    canvas.fill_rounded_rect(r, box_frag.border_radius, bg);
+                } else {
+                    canvas.fill_rect(r, bg);
+                }
             }
             let bw = box_frag.border_width;
-            if box_frag.border_color.a > 0 {
+            if bc.a > 0 {
                 if bw.top > 0.0 {
                     canvas.fill_rect(
                         Rect {
@@ -666,7 +683,7 @@ pub fn paint_document(
                             width: r.width,
                             height: bw.top,
                         },
-                        box_frag.border_color,
+                        bc,
                     );
                 }
                 if bw.bottom > 0.0 {
@@ -677,7 +694,7 @@ pub fn paint_document(
                             width: r.width,
                             height: bw.bottom,
                         },
-                        box_frag.border_color,
+                        bc,
                     );
                 }
                 if bw.left > 0.0 {
@@ -688,7 +705,7 @@ pub fn paint_document(
                             width: bw.left,
                             height: r.height,
                         },
-                        box_frag.border_color,
+                        bc,
                     );
                 }
                 if bw.right > 0.0 {
@@ -699,7 +716,7 @@ pub fn paint_document(
                             width: bw.right,
                             height: r.height,
                         },
-                        box_frag.border_color,
+                        bc,
                     );
                 }
             }
@@ -788,7 +805,12 @@ pub fn paint_document(
                 let tw = fonts.measure(&ctrl.display_text, 13.0, true, false);
                 let tx = r.x + ((r.width - tw) * 0.5).max(4.0);
                 let ty = r.y + ((r.height - 14.0) * 0.5).max(3.0);
-                canvas.set_clip(r);
+                canvas.set_clip(intersect_viewport_clip(
+                    r,
+                    Some(clip),
+                    0.0,
+                    true,
+                ));
                 canvas.draw_text(
                     fonts,
                     &ctrl.display_text,
@@ -801,7 +823,7 @@ pub fn paint_document(
                         mono: false,
                     },
                 );
-                canvas.set_clip(viewport);
+                canvas.set_clip(clip);
             }
             FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
                 canvas.fill_rounded_rect(r, 5.0, Color::rgb(22, 26, 36));
@@ -814,12 +836,17 @@ pub fn paint_document(
                         Color::rgb(64, 72, 96)
                     },
                 );
-                canvas.set_clip(Rect {
-                    x: r.x + 6.0,
-                    y: r.y + 2.0,
-                    width: (r.width - 12.0).max(4.0),
-                    height: (r.height - 4.0).max(4.0),
-                });
+                canvas.set_clip(intersect_viewport_clip(
+                    Rect {
+                        x: r.x + 6.0,
+                        y: r.y + 2.0,
+                        width: (r.width - 12.0).max(4.0),
+                        height: (r.height - 4.0).max(4.0),
+                    },
+                    Some(clip),
+                    0.0,
+                    true,
+                ));
                 let fg = if ctrl.is_placeholder {
                     Color::rgb(120, 128, 152)
                 } else {
@@ -854,7 +881,7 @@ pub fn paint_document(
                         Color::rgb(167, 139, 250),
                     );
                 }
-                canvas.set_clip(viewport);
+                canvas.set_clip(clip);
             }
         }
         if ctrl.clip.is_some() {

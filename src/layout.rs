@@ -32,6 +32,8 @@ pub struct BoxFragment {
     pub background: Color,
     pub border_color: Color,
     pub border_width: Edges,
+    pub border_radius: f32,
+    pub opacity: f32,
     pub z_index: i32,
     pub fixed: bool,
     pub clip: Option<Rect>,
@@ -828,7 +830,10 @@ fn collect_children(
                     continue;
                 }
 
-                if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
+                if el.tag.eq_ignore_ascii_case("img")
+                    || el.tag.eq_ignore_ascii_case("svg")
+                    || el.tag.eq_ignore_ascii_case("canvas")
+                {
                     if let Some(atom) =
                         build_media_atom(doc, child_id, el, child_style, child_href, base_url, images)
                     {
@@ -1016,10 +1021,56 @@ fn build_media_atom(
         });
     }
 
+    if el.tag.eq_ignore_ascii_case("canvas") {
+        let key = format!("canvas:{node_id}");
+        let cw = parse_dim_attr(el.attr("width")).unwrap_or(300.0).clamp(1.0, 1920.0);
+        let ch = parse_dim_attr(el.attr("height")).unwrap_or(150.0).clamp(1.0, 1080.0);
+        let sprite = if let Some(cached) = images.get(&key) {
+            cached.clone()
+        } else {
+            Arc::new(RgbaSprite {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            })
+        };
+        let (w, h) = resolve_media_box(el, style, cw, ch);
+        return Some(InlineAtom::Image {
+            sprite,
+            width: w,
+            height: h,
+            style: style.clone(),
+            href: href.map(str::to_string),
+        });
+    }
+
     let src = el.attr("src").map(str::trim).unwrap_or("");
     let sprite = resolve_image_sprite(src, base_url, images);
     if let Some(sprite) = sprite {
         let (w, h) = resolve_media_box(el, style, sprite.width as f32, sprite.height as f32);
+        return Some(InlineAtom::Image {
+            sprite,
+            width: w,
+            height: h,
+            style: style.clone(),
+            href: href.map(str::to_string),
+        });
+    }
+
+    if el.tag.eq_ignore_ascii_case("canvas") {
+        let key = format!("canvas:{node_id}");
+        let cw = parse_dim_attr(el.attr("width")).unwrap_or(300.0).clamp(1.0, 1920.0);
+        let ch = parse_dim_attr(el.attr("height")).unwrap_or(150.0).clamp(1.0, 1080.0);
+        let sprite = if let Some(cached) = images.get(&key) {
+            cached.clone()
+        } else {
+            Arc::new(RgbaSprite {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            })
+        };
+        let (w, h) = resolve_media_box(el, style, cw, ch);
         return Some(InlineAtom::Image {
             sprite,
             width: w,
@@ -1373,6 +1424,7 @@ struct PaintMeta {
     z_index: i32,
     fixed: bool,
     layer_tier: u8,
+    clip: Option<Rect>,
 }
 
 struct EmitContext<'a> {
@@ -1525,6 +1577,17 @@ fn emit_taffy_fragments(
                 _ => None,
             };
             let is_positioned = style.position != PositionKind::Static;
+            let box_rect = Rect {
+                x: abs_x,
+                y: abs_y,
+                width: layout.size.width,
+                height: layout.size.height,
+            };
+            let child_clip = if style.overflow_hidden && style.display != Display::None {
+                merge_clip(parent_meta.clip, box_rect)
+            } else {
+                parent_meta.clip
+            };
             let meta = PaintMeta {
                 z_index: if is_positioned || style.z_index != 0 {
                     style.z_index
@@ -1537,17 +1600,13 @@ fn emit_taffy_fragments(
                 } else {
                     parent_meta.layer_tier
                 },
+                clip: child_clip,
             };
             let is_body = el_opt.map(|el| el.tag == "body").unwrap_or(false);
             if style.display != Display::None {
                 out.boxes.push(BoxFragment {
                     node_id: *dom_id,
-                    rect: Rect {
-                        x: abs_x,
-                        y: abs_y,
-                        width: layout.size.width,
-                        height: layout.size.height,
-                    },
+                    rect: box_rect,
                     background: if is_body {
                         Color::TRANSPARENT
                     } else {
@@ -1555,9 +1614,11 @@ fn emit_taffy_fragments(
                     },
                     border_color: style.border_color,
                     border_width: style.border_width,
+                    border_radius: style.border_radius,
+                    opacity: style.opacity,
                     z_index: meta.z_index,
                     fixed: meta.fixed,
-                    clip: None,
+                    clip: parent_meta.clip,
                     layer_tier: meta.layer_tier,
                 });
             }
@@ -1647,6 +1708,8 @@ fn emit_iframe_sublayout(
         background: child_out.page_bg,
         border_color: Color::TRANSPARENT,
         border_width: Edges::default(),
+        border_radius: 0.0,
+        opacity: 1.0,
         z_index: meta.z_index,
         fixed: meta.fixed,
         clip: Some(inner),
@@ -1693,7 +1756,15 @@ fn emit_iframe_sublayout(
         ctrl.z_index += meta.z_index;
         ctrl.fixed = meta.fixed;
         ctrl.layer_tier = frame_tier.saturating_add(ctrl.layer_tier).min(200);
-        ctrl.clip = merge_clip(ctrl.clip, inner);
+        ctrl.clip = merge_clip(
+            ctrl.clip.map(|c| Rect {
+                x: c.x + inner.x,
+                y: c.y + inner.y,
+                width: c.width,
+                height: c.height,
+            }),
+            inner,
+        );
         out.controls.push(ctrl);
     }
     for mut m in child_out.media_boxes {
@@ -1702,7 +1773,15 @@ fn emit_iframe_sublayout(
         m.z_index += meta.z_index;
         m.fixed = meta.fixed;
         m.layer_tier = frame_tier.saturating_add(m.layer_tier).min(200);
-        m.clip = merge_clip(m.clip, inner);
+        m.clip = merge_clip(
+            m.clip.map(|c| Rect {
+                x: c.x + inner.x,
+                y: c.y + inner.y,
+                width: c.width,
+                height: c.height,
+            }),
+            inner,
+        );
         out.media_boxes.push(m);
     }
     for mut txt in child_out.texts {
@@ -1847,16 +1926,25 @@ fn run_inline_pass(
             let x = origin_x + align_offset + item.x_rel;
             if let Some(href) = item.href {
                 out.links.push(LinkHitbox {
-                    rect: Rect {
-                        x,
-                        y: y_pos,
-                        width: item.width,
-                        height: line_h,
-                    },
-                    href,
-                    z_index: meta.z_index,
-                    fixed: meta.fixed,
-                });
+            if let Some(href) = item.href {
+                let raw_rect = Rect {
+                    x,
+                    y: y_pos,
+                    width: item.width,
+                    height: line_h,
+                };
+                let link_rect = match meta.clip {
+                    Some(c) => intersect_rect(raw_rect, c),
+                    None => raw_rect,
+                };
+                if link_rect.width > 0.0 && link_rect.height > 0.0 {
+                    out.links.push(LinkHitbox {
+                        rect: link_rect,
+                        href,
+                        z_index: meta.z_index,
+                        fixed: meta.fixed,
+                    });
+                }
             }
             match item.kind {
                 PendingKind::Word { text, style } => {
@@ -1873,7 +1961,7 @@ fn run_inline_pass(
                         mono: style.font_family == FontFamilyKind::Monospace,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                         layer_tier: meta.layer_tier,
                     });
                 }
@@ -1889,7 +1977,7 @@ fn run_inline_pass(
                         sprite,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                         layer_tier: meta.layer_tier,
                     });
                 }
@@ -1915,7 +2003,7 @@ fn run_inline_pass(
                         kind,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                     });
                     out.controls.push(ControlFragment {
                         rect,
@@ -1926,7 +2014,7 @@ fn run_inline_pass(
                         focused,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                         layer_tier: meta.layer_tier,
                     });
                 }
@@ -1951,14 +2039,14 @@ fn run_inline_pass(
                         mute_rect,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                     });
                     out.media_boxes.push(MediaFragment {
                         rect,
                         snapshot,
                         z_index: meta.z_index,
                         fixed: meta.fixed,
-                        clip: None,
+                        clip: meta.clip,
                         layer_tier: meta.layer_tier,
                     });
                 }

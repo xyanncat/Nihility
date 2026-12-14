@@ -225,6 +225,105 @@ fn extract_ext_hint(url_hint: Option<&str>) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum HlsPlaylist {
+    MasterVariants(Vec<(u32, Url)>),
+    MediaSegments {
+        init_url: Option<Url>,
+        segments: Vec<Url>,
+    },
+}
+
+/// Detect whether payload/URL/Content-Type looks like an HLS `.m3u8` playlist.
+pub fn is_hls_playlist(bytes: &[u8], content_type: Option<&str>, url_hint: Option<&str>) -> bool {
+    let ct = content_type.unwrap_or("").to_ascii_lowercase();
+    let ext = extract_ext_hint(url_hint);
+    ct.contains("mpegurl")
+        || ext.as_deref() == Some("m3u8")
+        || bytes.starts_with(b"#EXTM3U")
+}
+
+/// Parse an HLS `.m3u8` master or media playlist (rejects `#EXT-X-KEY` encrypted streams).
+pub fn parse_hls_m3u8(base_url: &Url, text: &str) -> Result<HlsPlaylist, String> {
+    if !text.trim_start().starts_with("#EXTM3U") {
+        return Err("Invalid HLS playlist missing #EXTM3U header".to_string());
+    }
+    let mut variants: Vec<(u32, Url)> = Vec::new();
+    let mut segments: Vec<Url> = Vec::new();
+    let mut init_url: Option<Url> = None;
+    let mut pending_bw: Option<u32> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("#EXT-X-KEY:")
+            .or_else(|| line.strip_prefix("#EXT-X-SESSION-KEY:"))
+        {
+            let method = rest
+                .split(',')
+                .filter_map(|kv| kv.trim().split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("METHOD"))
+                .map(|(_, v)| v.trim().trim_matches('"').to_ascii_uppercase());
+            if method.as_deref() != Some("NONE") {
+                return Err("Encrypted HLS DRM stream not supported".to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri_start) = rest.find("URI=\"") {
+                let after = &rest[uri_start + 5..];
+                if let Some(uri_end) = after.find('"') {
+                    if let Ok(resolved) = base_url.join(&after[..uri_end]) {
+                        if matches!(resolved.scheme(), "http" | "https") {
+                            init_url = Some(resolved);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let mut bw = 100_000u32;
+            for part in rest.split(',') {
+                if let Some(val) = part.trim().strip_prefix("BANDWIDTH=") {
+                    if let Ok(parsed) = val.trim().parse::<u32>() {
+                        bw = parsed;
+                    }
+                }
+            }
+            pending_bw = Some(bw);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Ok(resolved) = base_url.join(line) {
+            if !matches!(resolved.scheme(), "http" | "https") {
+                continue;
+            }
+            if let Some(bw) = pending_bw.take() {
+                if variants.len() < 16 {
+                    variants.push((bw, resolved));
+                }
+            } else if segments.len() < 16 {
+                segments.push(resolved);
+            }
+        }
+    }
+
+    if !variants.is_empty() {
+        variants.sort_by_key(|(bw, _)| *bw);
+        return Ok(HlsPlaylist::MasterVariants(variants));
+    }
+    if segments.is_empty() {
+        return Err("HLS playlist contains no playable http(s) segments".to_string());
+    }
+    Ok(HlsPlaylist::MediaSegments { init_url, segments })
+}
+
 fn decode_ivf_av1(bytes: &[u8]) -> Result<DecodedMedia, String> {
     if bytes.len() < 32 || &bytes[0..4] != b"DKIF" {
         return Err("Invalid IVF header".to_string());
@@ -540,6 +639,13 @@ struct Mp4VideoTrack {
 }
 
 fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> {
+    Ok(iter_mp4_boxes_with_starts(slice)?
+        .into_iter()
+        .map(|(kind, _box_start, body_start, end)| (kind, body_start, end))
+        .collect())
+}
+
+fn iter_mp4_boxes_with_starts(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize, usize)>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= slice.len() {
@@ -579,7 +685,7 @@ fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> 
         if end < body_start {
             return Err("Invalid MP4 box bounds".to_string());
         }
-        out.push((kind, body_start, end));
+        out.push((kind, pos, body_start, end));
         pos = end;
     }
     Ok(out)
@@ -709,7 +815,8 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
         return Ok(None);
     }
     let entry_boxes = iter_mp4_boxes(&stsd_data[8..])?;
-    let Some((codec_fourcc, _entry_s, _entry_e)) = entry_boxes.first().copied() else {
+    #[allow(unused_variables)]
+    let Some((codec_fourcc, entry_s, entry_e)) = entry_boxes.first().copied() else {
         return Ok(None);
     };
 
@@ -717,7 +824,7 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
     let (codec, nal_length_size, avcc_sps_pps) = match &codec_fourcc {
         b"av01" => (Mp4VideoCodec::Av1, 4usize, Vec::new()),
         b"avc1" | b"avc3" => {
-            let entry_slice = &stsd_data[8 + _entry_s..8 + _entry_e];
+            let entry_slice = &stsd_data[8 + entry_s..8 + entry_e];
             let mut found = (4usize, Vec::new());
             if entry_slice.len() > 78 {
                 if let Ok(sub_boxes) = iter_mp4_boxes(&entry_slice[78..]) {
@@ -749,7 +856,14 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
     let total_samples = read_be_u32(stsz_data, 8).unwrap_or(0) as usize;
     let sample_cap = total_samples.min(MAX_VIDEO_FRAMES);
     if sample_cap == 0 {
-        return Ok(None);
+        return Ok(Some(Mp4VideoTrack {
+            codec,
+            samples: Vec::new(),
+            #[cfg(feature = "h264")]
+            avcc_sps_pps,
+            #[cfg(feature = "h264")]
+            nal_length_size,
+        }));
     }
 
     let mut sample_sizes = Vec::with_capacity(sample_cap);
@@ -864,51 +978,259 @@ fn parse_mp4_stbl(stbl: &[u8], timescale: u32, total_len: usize) -> Result<Optio
     }))
 }
 
+fn parse_mp4_tkhd_id(tkhd: &[u8]) -> Option<u32> {
+    let version = *tkhd.first()?;
+    if version == 1 {
+        read_be_u32(tkhd, 20)
+    } else {
+        read_be_u32(tkhd, 12)
+    }
+}
+
+fn parse_mp4_moof_samples(
+    bytes: &[u8],
+    video_track_id: u32,
+    timescale: u32,
+    trex_dur: u32,
+    trex_size: u32,
+) -> Result<Vec<Mp4SampleLocation>, String> {
+    let mut samples = Vec::new();
+    for (kind, box_start, body_start, end) in iter_mp4_boxes_with_starts(bytes)? {
+        if &kind != b"moof" {
+            continue;
+        }
+        if samples.len() >= MAX_VIDEO_FRAMES {
+            break;
+        }
+        let moof = &bytes[body_start..end];
+        for (tk, ts, te) in iter_mp4_boxes(moof)? {
+            if &tk != b"traf" {
+                continue;
+            }
+            let traf = &moof[ts..te];
+            let mut tfhd_track = 0u32;
+            let mut base_data_offset = box_start as u64;
+            let mut def_dur = trex_dur.max(1);
+            let mut def_size = trex_size;
+            let mut base_decode_time = 0u64;
+            let mut truns: Vec<&[u8]> = Vec::new();
+
+            for (fk, fs, fe) in iter_mp4_boxes(traf)? {
+                let fdata = &traf[fs..fe];
+                match &fk {
+                    b"tfhd" if fdata.len() >= 8 => {
+                        let flags = u32::from_be_bytes([0, fdata[1], fdata[2], fdata[3]]);
+                        tfhd_track = read_be_u32(fdata, 4).unwrap_or(0);
+                        let mut off = 8usize;
+                        if flags & 0x01 != 0 {
+                            if let Some(bdo) = read_be_u64(fdata, off) {
+                                base_data_offset = bdo;
+                            }
+                            off += 8;
+                        }
+                        if flags & 0x02 != 0 {
+                            off += 4;
+                        }
+                        if flags & 0x08 != 0 {
+                            if let Some(d) = read_be_u32(fdata, off) {
+                                def_dur = d.max(1);
+                            }
+                            off += 4;
+                        }
+                        if flags & 0x10 != 0 {
+                            if let Some(sz) = read_be_u32(fdata, off) {
+                                def_size = sz;
+                            }
+                        }
+                    }
+                    b"tfdt" if fdata.len() >= 8 => {
+                        let version = fdata[0];
+                        base_decode_time = if version == 1 {
+                            read_be_u64(fdata, 4).unwrap_or(0)
+                        } else {
+                            read_be_u32(fdata, 4).unwrap_or(0) as u64
+                        };
+                    }
+                    b"trun" if fdata.len() >= 8 => truns.push(fdata),
+                    _ => {}
+                }
+            }
+            if tfhd_track != video_track_id {
+                continue;
+            }
+            let mut cur_tick = base_decode_time;
+            let mut cursor_u64 = base_data_offset;
+            for trun in truns {
+                let flags = u32::from_be_u32_partial(trun);
+                let count = read_be_u32(trun, 4).unwrap_or(0) as usize;
+                let mut off = 8usize;
+                if flags & 0x01 != 0 {
+                    let Some(doff_raw) = read_be_u32(trun, off) else {
+                        break;
+                    };
+                    let doff = doff_raw as i32 as i64;
+                    let resolved_i128 = i128::from(base_data_offset) + i128::from(doff);
+                    let Ok(resolved) = u64::try_from(resolved_i128) else {
+                        return Err("Negative/overflow fragmented MP4 trun offset".to_string());
+                    };
+                    cursor_u64 = resolved;
+                    off += 4;
+                }
+                if flags & 0x04 != 0 {
+                    off += 4;
+                }
+                for _ in 0..count {
+                    if samples.len() >= MAX_VIDEO_FRAMES {
+                        break;
+                    }
+                    let dur = if flags & 0x100 != 0 {
+                        let Some(d) = read_be_u32(trun, off) else {
+                            break;
+                        };
+                        off += 4;
+                        d
+                    } else {
+                        def_dur
+                    };
+                    let sz = if flags & 0x200 != 0 {
+                        let Some(s) = read_be_u32(trun, off) else {
+                            break;
+                        };
+                        off += 4;
+                        s
+                    } else {
+                        def_size
+                    };
+                    if flags & 0x400 != 0 {
+                        off += 4;
+                    }
+                    let cts_off: i64 = if flags & 0x800 != 0 {
+                        let Some(c) = read_be_u32(trun, off) else {
+                            break;
+                        };
+                        off += 4;
+                        c as i32 as i64
+                    } else {
+                        0
+                    };
+                    let Some(offset_usize) = usize::try_from(cursor_u64).ok() else {
+                        return Err("Fragmented MP4 offset overflow".to_string());
+                    };
+                    let len = sz as usize;
+                    let end = offset_usize
+                        .checked_add(len)
+                        .ok_or_else(|| "Fragmented MP4 sample overflow".to_string())?;
+                    if end > bytes.len() {
+                        return Err("Fragmented MP4 sample points past EOF".to_string());
+                    }
+                    let pts_ticks = (cur_tick as i64).saturating_add(cts_off).max(0) as f64;
+                    samples.push(Mp4SampleLocation {
+                        offset: offset_usize,
+                        len,
+                        pts_secs: (pts_ticks / timescale.max(1) as f64) as f32,
+                    });
+                    cursor_u64 = cursor_u64.saturating_add(len as u64);
+                    cur_tick = cur_tick.saturating_add(dur as u64);
+                }
+            }
+        }
+    }
+    Ok(samples)
+}
+
+trait BeU32FlagsExt {
+    fn from_be_u32_partial(trun: &[u8]) -> u32;
+}
+
+impl BeU32FlagsExt for u32 {
+    fn from_be_u32_partial(trun: &[u8]) -> u32 {
+        u32::from_be_bytes([0, trun[1], trun[2], trun[3]])
+    }
+}
+
 fn find_mp4_video_track(bytes: &[u8]) -> Result<Option<Mp4VideoTrack>, String> {
+    let mut trex_defaults: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut candidate: Option<(Mp4VideoTrack, u32, u32)> = None;
     for (kind, s, e) in iter_mp4_boxes(bytes)? {
         if &kind != b"moov" {
             continue;
         }
         let moov = &bytes[s..e];
         for (tk, ts, te) in iter_mp4_boxes(moov)? {
+            if &tk == b"mvex" {
+                let mvex = &moov[ts..te];
+                for (ek, es, ee) in iter_mp4_boxes(mvex)? {
+                    if &ek == b"trex" {
+                        let trex = &mvex[es..ee];
+                        if let (Some(tid), Some(dur), Some(sz)) = (
+                            read_be_u32(trex, 4),
+                            read_be_u32(trex, 12),
+                            read_be_u32(trex, 16),
+                        ) {
+                            trex_defaults.insert(tid, (dur, sz));
+                        }
+                    }
+                }
+            }
+        }
+        for (tk, ts, te) in iter_mp4_boxes(moov)? {
             if &tk != b"trak" {
                 continue;
             }
             let trak = &moov[ts..te];
+            let mut track_id = 1u32;
+            let mut timescale = 1000u32;
+            let mut is_video = false;
+            let mut minf_slice: Option<&[u8]> = None;
             for (mk, ms, me) in iter_mp4_boxes(trak)? {
-                if &mk != b"mdia" {
-                    continue;
-                }
-                let mdia = &trak[ms..me];
-                let mut timescale = 1000u32;
-                let mut is_video = false;
-                let mut minf_slice: Option<&[u8]> = None;
-                for (dk, ds, de) in iter_mp4_boxes(mdia)? {
-                    match &dk {
-                        b"mdhd" => timescale = parse_mp4_mdhd_timescale(&mdia[ds..de]),
-                        b"hdlr" => {
-                            let hdlr = &mdia[ds..de];
-                            if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
-                                is_video = true;
+                match &mk {
+                    b"tkhd" => {
+                        if let Some(id) = parse_mp4_tkhd_id(&trak[ms..me]) {
+                            track_id = id;
+                        }
+                    }
+                    b"mdia" => {
+                        let mdia = &trak[ms..me];
+                        for (dk, ds, de) in iter_mp4_boxes(mdia)? {
+                            match &dk {
+                                b"mdhd" => timescale = parse_mp4_mdhd_timescale(&mdia[ds..de]),
+                                b"hdlr" => {
+                                    let hdlr = &mdia[ds..de];
+                                    if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
+                                        is_video = true;
+                                    }
+                                }
+                                b"minf" => minf_slice = Some(&mdia[ds..de]),
+                                _ => {}
                             }
                         }
-                        b"minf" => minf_slice = Some(&mdia[ds..de]),
-                        _ => {}
                     }
+                    _ => {}
                 }
-                if !is_video {
-                    continue;
-                }
-                if let Some(minf) = minf_slice {
-                    for (sk, ss, se) in iter_mp4_boxes(minf)? {
-                        if &sk == b"stbl" {
-                            if let Some(track) = parse_mp4_stbl(&minf[ss..se], timescale, bytes.len())? {
+            }
+            if !is_video {
+                continue;
+            }
+            if let Some(minf) = minf_slice {
+                for (sk, ss, se) in iter_mp4_boxes(minf)? {
+                    if &sk == b"stbl" {
+                        if let Some(track) = parse_mp4_stbl(&minf[ss..se], timescale, bytes.len())? {
+                            if !track.samples.is_empty() {
                                 return Ok(Some(track));
                             }
+                            candidate = Some((track, track_id, timescale));
                         }
                     }
                 }
             }
+        }
+    }
+    if let Some((mut track, tid, ts)) = candidate {
+        let (trex_dur, trex_sz) = trex_defaults.get(&tid).copied().unwrap_or((1, 0));
+        let moof_samples = parse_mp4_moof_samples(bytes, tid, ts, trex_dur, trex_sz)?;
+        if !moof_samples.is_empty() {
+            track.samples = moof_samples;
+            return Ok(Some(track));
         }
     }
     Ok(None)
@@ -1848,5 +2170,76 @@ mod tests {
         assert_eq!(track.samples.len(), 1);
         assert_eq!(track.samples[0].offset, 0);
         assert_eq!(track.samples[0].len, 4);
+    }
+
+    #[test]
+    fn hls_m3u8_and_fragmented_moof_traf_parse_cleanly() {
+        let base = Url::parse("https://cdn.example/live/master.m3u8").unwrap();
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000\nhigh/index.m3u8\n";
+        let HlsPlaylist::MasterVariants(vars) = parse_hls_m3u8(&base, master).unwrap() else {
+            panic!("expected master playlist");
+        };
+        assert_eq!(vars.last().unwrap().1.as_str(), "https://cdn.example/live/high/index.m3u8");
+
+        let drm = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://drm.example/k\"\nseg0.m4s\n";
+        assert!(parse_hls_m3u8(&base, drm).is_err());
+
+        let media_pl = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg1.m4s\nseg2.m4s\n";
+        let HlsPlaylist::MediaSegments { init_url, segments } =
+            parse_hls_m3u8(&vars.last().unwrap().1, media_pl).unwrap()
+        else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(init_url.unwrap().as_str(), "https://cdn.example/live/high/init.mp4");
+        assert_eq!(segments.len(), 2);
+
+        // Fragmented MP4: stsz has 0 samples, mvex/trex defaults + moof/traf/tfhd/tfdt/trun
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&mp4_box(b"av01", &[0u8; 78]));
+        let stsz_empty = vec![0u8; 12];
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&mp4_box(b"stsd", &stsd_payload));
+        stbl_body.extend_from_slice(&mp4_box(b"stsz", &stsz_empty));
+
+        let mut hdlr_payload = vec![0u8; 16];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let mut mdhd_payload = vec![0u8; 24];
+        mdhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mp4_box(b"mdhd", &mdhd_payload));
+        mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr_payload));
+        mdia_body.extend_from_slice(&mp4_box(b"minf", &mp4_box(b"stbl", &stbl_body)));
+
+        let mut tkhd_payload = vec![0u8; 24];
+        tkhd_payload[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&mp4_box(b"tkhd", &tkhd_payload));
+        trak_body.extend_from_slice(&mp4_box(b"mdia", &mdia_body));
+
+        let mut tfhd_payload = vec![0u8; 8];
+        tfhd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut tfdt_payload = vec![0u8; 8];
+        tfdt_payload[4..8].copy_from_slice(&2000u32.to_be_bytes());
+        let mut trun_payload = vec![0u8; 16];
+        trun_payload[2] = 0x02; // sample-size-present
+        trun_payload[3] = 0x01; // data-offset-present
+        trun_payload[4..8].copy_from_slice(&1u32.to_be_bytes()); // 1 sample
+        trun_payload[8..12].copy_from_slice(&0i32.to_be_bytes()); // offset relative to moof start = 0 (points cleanly inside file)
+        trun_payload[12..16].copy_from_slice(&4u32.to_be_bytes()); // sample size = 4
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&mp4_box(b"tfhd", &tfhd_payload));
+        traf_body.extend_from_slice(&mp4_box(b"tfdt", &tfdt_payload));
+        traf_body.extend_from_slice(&mp4_box(b"trun", &trun_payload));
+
+        let mut file = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00");
+        file.extend_from_slice(&mp4_box(b"moov", &mp4_box(b"trak", &trak_body)));
+        file.extend_from_slice(&mp4_box(b"moof", &mp4_box(b"traf", &traf_body)));
+
+        let track = find_mp4_video_track(&file).unwrap().unwrap();
+        assert_eq!(track.samples.len(), 1);
+        assert_eq!(track.samples[0].len, 4);
+        assert!((track.samples[0].pts_secs - 2.0).abs() < 0.01);
     }
 }

@@ -16,8 +16,8 @@ use crate::layout::{
     layout_document_with_frames, EmbeddedFrame, LayoutOutput, MediaHitAction,
 };
 use crate::media::{
-    decode_media_bytes, discover_media_sources, DecodedMedia, MediaKind, PlaybackInit,
-    TabMediaState, MAX_MEDIA_BYTES,
+    decode_media_bytes, discover_media_sources, is_hls_playlist, parse_hls_m3u8, DecodedMedia,
+    HlsPlaylist, MediaKind, PlaybackInit, TabMediaState, MAX_MEDIA_BYTES,
 };
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
@@ -1548,26 +1548,7 @@ impl BrowserState {
                     let p_clone = policy.clone();
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
-                        let out = match fetch_media_range_progressive(
-                            &base_url,
-                            &target_url,
-                            &p_clone,
-                            MAX_MEDIA_BYTES,
-                        ) {
-                            Ok(Ok(bin)) => {
-                                let hint = target_url.as_str().to_string();
-                                match decode_media_bytes(
-                                    &bin.bytes,
-                                    bin.content_type.as_deref(),
-                                    Some(&hint),
-                                ) {
-                                    Ok(dec) => Ok(Ok((target_url, dec))),
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Ok(Err((bu, reason))) => Ok(Err((bu, reason))),
-                            Err(e) => Err(e),
-                        };
+                        let out = fetch_and_decode_media_url(&base_url, &target_url, &p_clone);
                         ACTIVE_MEDIA_WORKERS.fetch_sub(1, Ordering::Relaxed);
                         let _ = tx.send(out);
                     });
@@ -1770,12 +1751,19 @@ impl BrowserState {
         self.apply_js_media_cmds(tab_idx, media_cmds, true);
         let shared_jar = self.cookie_jar.clone();
         let status_map = self.tabs[tab_idx].media.status_map();
-        if let Some(rt) = &self.tabs[tab_idx].script {
+        let canvas_updates = if let Some(rt) = &self.tabs[tab_idx].script {
             let mut h = rt.host().borrow_mut();
             h.media_status = status_map;
             h.cookie_jar = shared_jar;
-        }
+            h.canvas_sprites.clone()
+        } else {
+            HashMap::new()
+        };
         let tab = &mut self.tabs[tab_idx];
+        tab.page_images.retain(|k, _| !k.starts_with("canvas:"));
+        for (nid, sprite) in canvas_updates {
+            tab.page_images.insert(format!("canvas:{nid}"), sprite);
+        }
         tab.console_logs.extend(logs);
         tab.network_log.extend(nets);
         for (replace, new_url) in hist_list {
@@ -1919,8 +1907,15 @@ impl BrowserState {
                 tab.doc = final_doc;
                 tab.styles = final_styles;
                 tab.external_css = external_css;
+                let init_canvases = active_script
+                    .as_ref()
+                    .map(|rt| rt.host().borrow().canvas_sprites.clone())
+                    .unwrap_or_default();
                 tab.script = active_script;
                 tab.page_images = images;
+                for (nid, sprite) in init_canvases {
+                    tab.page_images.insert(format!("canvas:{nid}"), sprite);
+                }
                 tab.animated_images = animated_images;
                 tab.page_frames = frames;
                 tab.last_anim_tick = Instant::now();
@@ -2247,37 +2242,16 @@ pub fn load_page_with_options(
             let mut media = HashMap::new();
             let mut media_errors = HashMap::new();
             for spec in discover_media_sources(&doc, &resp.final_url) {
-                match fetch_media_range_progressive(&resp.final_url, &spec.url, policy, MAX_MEDIA_BYTES) {
-                    Ok(Ok(bin)) => {
+                match fetch_and_decode_media_url(&resp.final_url, &spec.url, policy) {
+                    Ok(Ok((resolved_url, decoded))) => {
                         let key = spec.url.as_str().to_string();
-                        match decode_media_bytes(
-                            &bin.bytes,
-                            bin.content_type.as_deref(),
-                            Some(&key),
-                        ) {
-                            Ok(decoded) => {
-                                network_log.push(NetworkEntry {
-                                    kind: "MEDIA",
-                                    status: bin.status.to_string(),
-                                    blocked: false,
-                                    url: key.clone(),
-                                });
-                                media.insert(key, decoded);
-                            }
-                            Err(err) => {
-                                network_log.push(NetworkEntry {
-                                    kind: "MEDIA",
-                                    status: "MEDIA_ERR".to_string(),
-                                    blocked: false,
-                                    url: key.clone(),
-                                });
-                                console_logs.push(ConsoleEntry {
-                                    level: ConsoleLevel::Warn,
-                                    message: format!("Media decode failed ({key}): {err}"),
-                                });
-                                media_errors.insert(key, err);
-                            }
-                        }
+                        network_log.push(NetworkEntry {
+                            kind: "MEDIA",
+                            status: "200".to_string(),
+                            blocked: false,
+                            url: resolved_url.as_str().to_string(),
+                        });
+                        media.insert(key, decoded);
                     }
                     Ok(Err((blocked_url, reason))) => {
                         let req_key = spec.url.as_str().to_string();
@@ -2403,6 +2377,76 @@ pub fn load_page_with_options(
             url: blocked_url,
             reason,
         }),
+    }
+}
+
+fn fetch_and_decode_media_url(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+) -> Result<Result<(Url, DecodedMedia), (Url, BlockReason)>, String> {
+    let bin = match fetch_media_range_progressive(base_url, target_url, policy, MAX_MEDIA_BYTES)? {
+        Ok(b) => b,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    let final_url = bin.final_url.clone();
+    if !is_hls_playlist(&bin.bytes, bin.content_type.as_deref(), Some(final_url.as_str())) {
+        let hint = target_url.as_str().to_string();
+        return match decode_media_bytes(&bin.bytes, bin.content_type.as_deref(), Some(&hint)) {
+            Ok(dec) => Ok(Ok((final_url, dec))),
+            Err(e) => Err(e),
+        };
+    }
+
+    let text = String::from_utf8_lossy(&bin.bytes);
+    let mut playlist = parse_hls_m3u8(&final_url, &text)?;
+    let mut playlist_base = final_url.clone();
+    if let HlsPlaylist::MasterVariants(variants) = playlist {
+        let Some((_, best_url)) = variants.last().cloned() else {
+            return Err("HLS master playlist contains no variants".to_string());
+        };
+        let sub_bin =
+            match fetch_media_range_progressive(&playlist_base, &best_url, policy, MAX_MEDIA_BYTES)?
+            {
+                Ok(b) => b,
+                Err(blocked) => return Ok(Err(blocked)),
+            };
+        playlist_base = sub_bin.final_url.clone();
+        let sub_text = String::from_utf8_lossy(&sub_bin.bytes);
+        playlist = parse_hls_m3u8(&playlist_base, &sub_text)?;
+    }
+
+    let HlsPlaylist::MediaSegments { init_url, segments } = playlist else {
+        return Err("Nested HLS master playlists not permitted".to_string());
+    };
+    let mut assembled = Vec::new();
+    if let Some(init) = init_url {
+        let init_bin =
+            match fetch_media_range_progressive(&playlist_base, &init, policy, MAX_MEDIA_BYTES)? {
+                Ok(b) => b,
+                Err(blocked) => return Ok(Err(blocked)),
+            };
+        assembled.extend_from_slice(&init_bin.bytes);
+    }
+    let first_hint = segments
+        .first()
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_else(|| "stream.mp4".to_string());
+    for seg in segments.iter().take(6) {
+        if assembled.len() >= MAX_MEDIA_BYTES {
+            break;
+        }
+        let remaining = MAX_MEDIA_BYTES - assembled.len();
+        let seg_bin = match fetch_media_range_progressive(&playlist_base, seg, policy, remaining)?
+        {
+            Ok(b) => b,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+        assembled.extend_from_slice(&seg_bin.bytes);
+    }
+    match decode_media_bytes(&assembled, None, Some(&first_hint)) {
+        Ok(dec) => Ok(Ok((playlist_base, dec))),
+        Err(e) => Err(e),
     }
 }
 

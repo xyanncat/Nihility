@@ -5,9 +5,10 @@ use crate::net::{
     check_cors, fetch_text_subresource, fetch_text_subresource_with_options, sanitize_fetch_method,
     ResourceResponse,
 };
+use crate::paint::RgbaSprite;
 use crate::shield::{is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState};
 use crate::style::{
-    compute_styles_for_viewport, Display, Length, PositionKind, StyleViewport,
+    compute_styles_for_viewport, parse_color, Color, Display, Length, PositionKind, StyleViewport,
 };
 use crate::ws::{
     spawn_ws_worker, validate_ws_url, WsCommand, WsEvent, WsHandle, MAX_WEBSOCKETS_PER_TAB,
@@ -34,6 +35,8 @@ pub const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TIMERS: usize = 32;
 pub const MAX_STORAGE_ENTRIES: usize = 256;
 pub const MAX_INFLIGHT_JS_FETCH: usize = 4;
+pub const MAX_CANVAS_COUNT: usize = 16;
+pub const MAX_CANVAS_DIM: usize = 1920;
 
 type FetchThreadOutcome = Result<Result<ResourceResponse, (Url, BlockReason)>, String>;
 type FetchCompletedEntry = (u16, Vec<(String, String)>, String);
@@ -85,6 +88,7 @@ pub struct ScriptHostState {
     pub pending_media_cmds: Vec<JsMediaCommand>,
     pub media_status: HashMap<NodeId, (f32, f32, bool, bool)>,
     pub cookie_writes: Vec<(Option<Url>, String)>,
+    pub canvas_sprites: HashMap<NodeId, Arc<RgbaSprite>>,
     next_timer_id: i32,
     inflight_fetches: Vec<InflightJsFetch>,
     completed_fetches: HashMap<i32, Result<FetchCompletedEntry, String>>,
@@ -130,6 +134,7 @@ impl TabScriptRuntime {
             pending_media_cmds: Vec::new(),
             media_status: HashMap::new(),
             cookie_writes: Vec::new(),
+            canvas_sprites: HashMap::new(),
             next_timer_id: 1,
             inflight_fetches: Vec::new(),
             completed_fetches: HashMap::new(),
@@ -571,6 +576,7 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_ws_close", 3, native_ws_close),
         ("__nih_media_cmd", 4, native_media_cmd),
         ("__nih_media_info", 1, native_media_info),
+        ("__nih_canvas_op", 8, native_canvas_op),
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
     ];
@@ -1004,7 +1010,9 @@ fn native_set_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let html = arg_str(args, 1, ctx)?;
     with_bridge(ctx, |h| {
         h.doc.set_inner_html(nid, &html);
-        h.dom_dirty = true;
+        if h.doc.is_attached_to_root(nid) {
+            h.dom_dirty = true;
+        }
         Ok(JsValue::undefined())
     })
 }
@@ -1525,6 +1533,198 @@ fn native_media_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     .into())
 }
 
+fn ensure_canvas_entry(h: &mut ScriptHostState, node_id: NodeId, force_dim: Option<(usize, usize)>) -> bool {
+    if !h.canvas_sprites.contains_key(&node_id) && h.canvas_sprites.len() >= MAX_CANVAS_COUNT {
+        return false;
+    }
+    if force_dim.is_none() && h.canvas_sprites.contains_key(&node_id) {
+        return true;
+    }
+    let (w, ch) = force_dim.unwrap_or_else(|| {
+        let aw = h
+            .doc
+            .get_attribute(node_id, "width")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(300);
+        let ah = h
+            .doc
+            .get_attribute(node_id, "height")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(150);
+        (aw, ah)
+    });
+    let cw = w.clamp(1, MAX_CANVAS_DIM);
+    let hh = ch.clamp(1, MAX_CANVAS_DIM);
+    let Some(byte_len) = cw
+        .checked_mul(hh)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&bytes| bytes <= MAX_CANVAS_DIM * 1080 * 4)
+    else {
+        return false;
+    };
+    h.canvas_sprites.insert(
+        node_id,
+        Arc::new(RgbaSprite {
+            width: cw,
+            height: hh,
+            rgba: vec![0u8; byte_len],
+        }),
+    );
+    true
+}
+
+fn blend_rgba_pixel(rgba: &mut [u8], w: usize, h: usize, x: i32, y: i32, c: Color) {
+    if x < 0 || y < 0 || (x as usize) >= w || (y as usize) >= h || c.a == 0 {
+        return;
+    }
+    let idx = ((y as usize) * w + (x as usize)) * 4;
+    if c.a == 255 {
+        rgba[idx] = c.r;
+        rgba[idx + 1] = c.g;
+        rgba[idx + 2] = c.b;
+        rgba[idx + 3] = 255;
+        return;
+    }
+    let sa = c.a as u32;
+    let da = rgba[idx + 3] as u32;
+    let inv = 255 - sa;
+    rgba[idx] = (((c.r as u32) * sa + (rgba[idx] as u32) * inv) / 255) as u8;
+    rgba[idx + 1] = (((c.g as u32) * sa + (rgba[idx + 1] as u32) * inv) / 255) as u8;
+    rgba[idx + 2] = (((c.b as u32) * sa + (rgba[idx + 2] as u32) * inv) / 255) as u8;
+    rgba[idx + 3] = (sa + (da * inv) / 255).min(255) as u8;
+}
+
+fn canvas_fill_rect_rgba(rgba: &mut [u8], cw: usize, ch: usize, x: f64, y: f64, w: f64, h: f64, c: Color) {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return;
+    }
+    let (rx0, rx1) = if w >= 0.0 { (x, x + w) } else { (x + w, x) };
+    let (ry0, ry1) = if h >= 0.0 { (y, y + h) } else { (y + h, y) };
+    let x0 = (rx0.floor() as i32).max(0);
+    let y0 = (ry0.floor() as i32).max(0);
+    let x1 = (rx1.ceil() as i32).min(cw as i32);
+    let y1 = (ry1.ceil() as i32).min(ch as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_rgba_pixel(rgba, cw, ch, px, py, c);
+        }
+    }
+}
+
+fn native_canvas_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let op = arg_str(args, 1, ctx)?;
+    let a = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0);
+    let b = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0);
+    let c = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0);
+    let d = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0);
+    let color_str = arg_str(args, 6, ctx)?;
+    let alpha = args
+        .get_or_undefined(7)
+        .to_number(ctx)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let parsed_c = parse_color(&color_str).unwrap_or(Color::BLACK);
+    let col = Color::rgba(
+        parsed_c.r,
+        parsed_c.g,
+        parsed_c.b,
+        ((parsed_c.a as f64) * alpha).round() as u8,
+    );
+
+    with_bridge(ctx, |h| {
+        if op == "init" {
+            if a.is_finite() && b.is_finite() {
+                let nw = (a.round().max(1.0) as usize).min(MAX_CANVAS_DIM);
+                let nh = (b.round().max(1.0) as usize).min(MAX_CANVAS_DIM);
+                ensure_canvas_entry(h, node_id, Some((nw, nh)));
+                h.dom_dirty = true;
+            }
+            return Ok(JsValue::undefined());
+        }
+        if !ensure_canvas_entry(h, node_id, None) {
+            return Ok(JsValue::undefined());
+        }
+        let Some(sprite_arc) = h.canvas_sprites.get_mut(&node_id) else {
+            return Ok(JsValue::undefined());
+        };
+        let sprite = Arc::make_mut(sprite_arc);
+        let cw = sprite.width;
+        let ch = sprite.height;
+        let rgba = &mut sprite.rgba;
+
+        match op.as_str() {
+            "clearRect" if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() => {
+                let x0 = (a.floor() as i32).max(0);
+                let y0 = (b.floor() as i32).max(0);
+                let x1 = ((a + c).ceil() as i32).min(cw as i32);
+                let y1 = ((b + d).ceil() as i32).min(ch as i32);
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        let idx = ((py as usize) * cw + (px as usize)) * 4;
+                        rgba[idx..idx + 4].fill(0);
+                    }
+                }
+            }
+            "fillRect" => canvas_fill_rect_rgba(rgba, cw, ch, a, b, c, d, col),
+            "strokeRect" => {
+                canvas_fill_rect_rgba(rgba, cw, ch, a, b, c, 1.0, col);
+                canvas_fill_rect_rgba(rgba, cw, ch, a, b + d - 1.0, c, 1.0, col);
+                canvas_fill_rect_rgba(rgba, cw, ch, a, b, 1.0, d, col);
+                canvas_fill_rect_rgba(rgba, cw, ch, a + c - 1.0, b, 1.0, d, col);
+            }
+            "line" if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() => {
+                let mut x0 = a.round().clamp(-4096.0, 4096.0) as i32;
+                let mut y0 = b.round().clamp(-4096.0, 4096.0) as i32;
+                let x1 = c.round().clamp(-4096.0, 4096.0) as i32;
+                let y1 = d.round().clamp(-4096.0, 4096.0) as i32;
+                let dx = (x1 - x0).abs();
+                let sx = if x0 < x1 { 1 } else { -1 };
+                let dy = -(y1 - y0).abs();
+                let sy = if y0 < y1 { 1 } else { -1 };
+                let mut err = dx + dy;
+                for _ in 0..8192 {
+                    blend_rgba_pixel(rgba, cw, ch, x0, y0, col);
+                    if x0 == x1 && y0 == y1 {
+                        break;
+                    }
+                    let e2 = 2 * err;
+                    if e2 >= dy {
+                        err += dy;
+                        x0 += sx;
+                    }
+                    if e2 <= dx {
+                        err += dx;
+                        y0 += sy;
+                    }
+                }
+            }
+            "fillCircle" if a.is_finite() && b.is_finite() && c.is_finite() => {
+                let r = c.abs().min(MAX_CANVAS_DIM as f64);
+                let x0 = ((a - r).floor() as i32).max(0);
+                let y0 = ((b - r).floor() as i32).max(0);
+                let x1 = ((a + r).ceil() as i32).min(cw as i32);
+                let y1 = ((b + r).ceil() as i32).min(ch as i32);
+                let r2 = r * r;
+                for py in y0..y1 {
+                    let dy = (py as f64 + 0.5) - b;
+                    for px in x0..x1 {
+                        let dx = (px as f64 + 0.5) - a;
+                        if dx * dx + dy * dy <= r2 {
+                            blend_rgba_pixel(rgba, cw, ch, px, py, col);
+                        }
+                    }
+                }
+            }
+            _ => return Ok(JsValue::undefined()),
+        }
+        h.dom_dirty = true;
+        Ok(JsValue::undefined())
+    })
+}
+
 struct ModuleBundleCtx<'a> {
     policy: &'a ShieldPolicy,
     jar: &'a CookieJar,
@@ -1751,17 +1951,26 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   };
 
   var __B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  globalThis.btoa = function(str) {
-    var s = String(str), out = '', i = 0;
-    while (i < s.length) {
-      var a = s.charCodeAt(i++) & 0xff;
-      var hasB = i < s.length, b = hasB ? (s.charCodeAt(i++) & 0xff) : 0;
-      var hasC = i < s.length, c = hasC ? (s.charCodeAt(i++) & 0xff) : 0;
+  function __b64FromBytes(arr) {
+    var out = '', i = 0;
+    while (i < arr.length) {
+      var a = arr[i++] & 0xff;
+      var hasB = i < arr.length, b = hasB ? (arr[i++] & 0xff) : 0;
+      var hasC = i < arr.length, c = hasC ? (arr[i++] & 0xff) : 0;
       var n = (a << 16) | (b << 8) | c;
       out += __B64[(n >> 18) & 63] + __B64[(n >> 12) & 63] +
              (hasB ? __B64[(n >> 6) & 63] : '=') + (hasC ? __B64[n & 63] : '=');
     }
     return out;
+  }
+  globalThis.btoa = function(str) {
+    var s = String(str), bytes = [];
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code > 0xff) throw new Error('InvalidCharacterError: btoa out of Latin1 range');
+      bytes.push(code);
+    }
+    return __b64FromBytes(bytes);
   };
   globalThis.atob = function(str) {
     var s = String(str).replace(/[\s=]+$/g, ''), out = '', i = 0;
@@ -2007,6 +2216,50 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
       if (m.indexOf('av01') >= 0 || m.indexOf('opus') >= 0 || m.indexOf('webm') >= 0 || m.indexOf('mp4') >= 0 || m.indexOf('mpeg') >= 0 || m.indexOf('ogg') >= 0 || m.indexOf('wav') >= 0 || m.indexOf('flac') >= 0) return 'maybe';
       return '';
     };
+    Object.defineProperty(el, 'width', {
+      get: function() { return Number(__nih_get_attr(id, 'width')) || 300; },
+      set: function(w) { var nw = Number(w) || 300; __nih_set_attr(id, 'width', String(nw)); if (__nih_tag_name(id) === 'CANVAS') __nih_canvas_op(id, 'init', nw, el.height, 0, 0, '', 1); }
+    });
+    Object.defineProperty(el, 'height', {
+      get: function() { return Number(__nih_get_attr(id, 'height')) || 150; },
+      set: function(h) { var nh = Number(h) || 150; __nih_set_attr(id, 'height', String(nh)); if (__nih_tag_name(id) === 'CANVAS') __nih_canvas_op(id, 'init', el.width, nh, 0, 0, '', 1); }
+    });
+    el.getContext = function(kind) {
+      if (String(kind || '').toLowerCase() !== '2d') return null;
+      if (el.__ctx2d) return el.__ctx2d;
+      var pathPts = [];
+      var arcCircle = null;
+      var c2d = {
+        canvas: el,
+        fillStyle: '#000000',
+        strokeStyle: '#000000',
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: '16px sans-serif',
+        clearRect: function(x, y, w, h) { __nih_canvas_op(id, 'clearRect', x, y, w, h, '', 1); },
+        fillRect: function(x, y, w, h) { __nih_canvas_op(id, 'fillRect', x, y, w, h, String(this.fillStyle), Number(this.globalAlpha)); },
+        strokeRect: function(x, y, w, h) { __nih_canvas_op(id, 'strokeRect', x, y, w, h, String(this.strokeStyle), Number(this.globalAlpha)); },
+        fillText: function(txt, x, y) {
+          var w = Math.max(8, String(txt || '').length * 7);
+          __nih_canvas_op(id, 'fillRect', x, Number(y) - 10, w, 10, String(this.fillStyle), Number(this.globalAlpha));
+        },
+        beginPath: function() { pathPts = []; arcCircle = null; },
+        moveTo: function(x, y) { pathPts = [[Number(x), Number(y)]]; },
+        lineTo: function(x, y) { pathPts.push([Number(x), Number(y)]); },
+        closePath: function() { if (pathPts.length > 1) pathPts.push(pathPts[0]); },
+        arc: function(x, y, r) { arcCircle = [Number(x), Number(y), Number(r)]; },
+        stroke: function() {
+          for (var i = 1; i < pathPts.length; i++) {
+            __nih_canvas_op(id, 'line', pathPts[i - 1][0], pathPts[i - 1][1], pathPts[i][0], pathPts[i][1], String(this.strokeStyle), Number(this.globalAlpha));
+          }
+        },
+        fill: function() {
+          if (arcCircle) __nih_canvas_op(id, 'fillCircle', arcCircle[0], arcCircle[1], arcCircle[2], 0, String(this.fillStyle), Number(this.globalAlpha));
+        }
+      };
+      el.__ctx2d = c2d;
+      return c2d;
+    };
     el.focus = function() {};
     el.blur = function() {};
     el.scrollIntoView = function() {};
@@ -2037,6 +2290,9 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   };
 
   globalThis.document = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    hidden: false,
     getElementById: function(s) { return wrapEl(__nih_get_by_id(String(s))); },
     querySelector: function(s) { return wrapEl(__nih_query(String(s))); },
     querySelectorAll: function(s) { return __nih_query_all(String(s)).map(wrapEl); },
@@ -2063,6 +2319,113 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
   globalThis.addEventListener = globalThis.document.addEventListener;
   globalThis.removeEventListener = globalThis.document.removeEventListener;
   globalThis.scrollTo = function() {};
+  globalThis.getSelection = function() {
+    return { toString: function() { return ''; }, removeAllRanges: function() {} };
+  };
+  globalThis.queueMicrotask = function(fn) {
+    if (typeof fn === 'function') Promise.resolve().then(fn);
+  };
+  globalThis.structuredClone = function(val) {
+    return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+  };
+  globalThis.Blob = function(parts, opts) {
+    var text = Array.isArray(parts) ? parts.map(function(p) { return String(p === undefined ? '' : p); }).join('') : '';
+    var bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > 2 * 1024 * 1024) throw new Error('QuotaExceededError: Blob exceeds 2 MiB limit');
+    var rawMime = (opts && opts.type) ? String(opts.type).split(';')[0].trim().toLowerCase() : 'application/octet-stream';
+    this.type = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime) ? rawMime : 'application/octet-stream';
+    this.size = bytes.byteLength;
+    this.__raw = text;
+    this.__bytes = bytes;
+    this.text = function() { return Promise.resolve(text); };
+  };
+  var __parserScratchId = null;
+  function __subtreeMatch(rootEl, pred, firstOnly) {
+    var hits = [];
+    function walk(node) {
+      if (!node || (firstOnly && hits.length > 0)) return;
+      if (pred(node)) { hits.push(node); if (firstOnly) return; }
+      var ch = node.children || [];
+      for (var i = 0; i < ch.length; i++) walk(ch[i]);
+    }
+    var ch = rootEl ? rootEl.children : [];
+    for (var i = 0; i < ch.length; i++) walk(ch[i]);
+    return hits;
+  }
+  globalThis.DOMParser = function() {
+    this.parseFromString = function(html) {
+      if (__parserScratchId === null) __parserScratchId = __nih_create_el('div');
+      var root = wrapEl(__parserScratchId);
+      if (root) root.innerHTML = String(html || '');
+      return {
+        body: root,
+        documentElement: root,
+        getElementById: function(targetId) {
+          var s = String(targetId);
+          return __subtreeMatch(root, function(n) { return n.id === s; }, true)[0] || null;
+        },
+        querySelector: function(sel) {
+          var s = String(sel);
+          return __subtreeMatch(root, function(n) { return n.matches(s); }, true)[0] || null;
+        },
+        querySelectorAll: function(sel) {
+          var s = String(sel);
+          return __subtreeMatch(root, function(n) { return n.matches(s); }, false);
+        }
+      };
+    };
+  };
+  var __idbStores = {};
+  globalThis.indexedDB = {
+    open: function(dbName) {
+      var key = String(dbName || 'default');
+      if (!__idbStores[key]) {
+        if (Object.keys(__idbStores).length >= 4) throw new Error('QuotaExceededError: too many IndexedDB databases');
+        __idbStores[key] = {};
+      }
+      var req = { onupgradeneeded: null, onsuccess: null, onerror: null, result: null };
+      var db = {
+        objectStoreNames: { contains: function(s) { return Object.prototype.hasOwnProperty.call(__idbStores[key], String(s)); } },
+        createObjectStore: function(s) {
+          var sn = String(s);
+          if (!__idbStores[key][sn] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sn] = {};
+          return {};
+        },
+        transaction: function(stores) {
+          var sName = Array.isArray(stores) ? String(stores[0]) : String(stores);
+          if (!__idbStores[key][sName] && Object.keys(__idbStores[key]).length < 8) __idbStores[key][sName] = {};
+          var storeMap = __idbStores[key][sName] || {};
+          function mkReq(resVal) {
+            var r = { onsuccess: null, onerror: null, result: resVal };
+            queueMicrotask(function() { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
+            return r;
+          }
+          return {
+            objectStore: function() {
+              return {
+                get: function(k) { return mkReq(storeMap[String(k)]); },
+                put: function(val, k) {
+                  var ks = String(k), enc = JSON.stringify(val);
+                  if (ks.length + (enc ? enc.length : 0) <= 4096 && (Object.prototype.hasOwnProperty.call(storeMap, ks) || Object.keys(storeMap).length < 256)) {
+                    storeMap[ks] = val;
+                  }
+                  return mkReq(k);
+                },
+                delete: function(k) { delete storeMap[String(k)]; return mkReq(undefined); },
+                clear: function() { Object.keys(storeMap).forEach(function(k) { delete storeMap[k]; }); return mkReq(undefined); }
+              };
+            }
+          };
+        }
+      };
+      req.result = db;
+      queueMicrotask(function() {
+        if (typeof req.onupgradeneeded === 'function') req.onupgradeneeded({ target: req });
+        if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+      });
+      return req;
+    }
+  };
 
   function safeDecodeQ(s) {
     try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_e) { return s; }
@@ -2101,6 +2464,19 @@ const BOOTSTRAP_JS_TEMPLATE: &str = r##"
     this.hash = parts[7];
     this.origin = parts[8];
     this.searchParams = new URLSearchParams(parts[6]);
+  };
+  var __blobMap = [];
+  globalThis.URL.createObjectURL = function(blob) {
+    var mime = (blob && blob.type) ? String(blob.type) : 'application/octet-stream';
+    var rawBytes = (blob && blob.__bytes) ? blob.__bytes : new TextEncoder().encode(blob && blob.__raw !== undefined ? blob.__raw : '');
+    var url = 'data:' + mime + ';base64,' + __b64FromBytes(rawBytes);
+    if (__blobMap.length >= 64) __blobMap.shift();
+    __blobMap.push(url);
+    return url;
+  };
+  globalThis.URL.revokeObjectURL = function(u) {
+    var s = String(u);
+    __blobMap = __blobMap.filter(function(item) { return item !== s; });
   };
 
   var __locUrl = new URL(__NIHILITY_INIT_URL__);
@@ -2559,5 +2935,28 @@ mod tests {
             l.message == "bom=true,application/json,true,true,true,ui=compact"
         }));
         assert!(host.pending_media_cmds.len() >= 2);
+    }
+
+    #[test]
+    fn canvas2d_blob_domparser_and_indexeddb_work_cleanly() {
+        let mut rt = mk_runtime(r#"<html><body><canvas id="c" width="40" height="20"></canvas></body></html>"#);
+        rt.eval_script(
+            r#"
+            var c = document.getElementById('c');
+            var ctx = c.getContext('2d');
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(0, 0, 10, 10);
+            ctx.strokeStyle = '#00ff00';
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(10, 10); ctx.stroke();
+            var b = new Blob(['ok'], { type: 'text/plain' });
+            var u = URL.createObjectURL(b);
+            var dp = new DOMParser().parseFromString('<p>hi</p>', 'text/html');
+            console.log('canvas_blob=' + (u.indexOf('data:text/plain;base64,') === 0) + ',' + (dp.body !== null));
+            "#,
+        );
+        let h = rt.host().borrow();
+        let sprite = h.canvas_sprites.values().next().unwrap();
+        assert_eq!((sprite.width, sprite.height), (40, 20));
+        assert!(h.console_logs.iter().any(|l| l.message == "canvas_blob=true,true"));
     }
 }

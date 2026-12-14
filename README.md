@@ -22,7 +22,7 @@ Nihility is built from the ground up in pure Rust to stay **minimal, transparent
 
 - **Zero Disk Logs & Zero Telemetry** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, imported bookmarks, and logins stay strictly in RAM and vanish on exit or `nihility://clear-session`.
 - **Built-In Privacy Shield** — Pre-dial and post-redirect blocking of ads, trackers, malware/cryptojacking, plaintext `http://`, and unsafe cross-origin leaks (`fetch()`, `<img>`, `<script>`, `<video>`/`<audio>`).
-- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`, `--*` vars, `@media`, clipped `<iframe>`), animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits, multi-method `fetch()`, `WebSocket`, BOM/`crypto`/`Observables`), and progressive `Range` AV1/Opus/MP4/`Audio()` media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
+- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning/Rounded Corners/Opacity (`taffy`, `--*` vars, `@media`, `overflow` clipping, clipped `<iframe>`), `<canvas>` 2D rasterizer, animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits, multi-method `fetch()`, `WebSocket`, BOM/`crypto`/`Blob`/`DOMParser`/`indexedDB`), and progressive `Range` / HLS `.m3u8` / fragmented `MP4` / AV1/Opus/`Audio()` media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
 - **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
 - **Chrome & Brave Import** — One-click RAM import for Chromium `Bookmarks` JSON and RFC-4180 exported `Passwords.csv` vaults.
 
@@ -55,7 +55,7 @@ flowchart LR
 | [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement, origin isolation |
 | [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe discovery |
 | [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`), ES `<script type="module">`, `wasmi`, async `fetch()`, `WebSocket`, `Audio()`, `crypto`/`URL`/`history`, `sessionStorage`/`document.cookie`, DOM/observers |
-| [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1, `opus-decoder` Opus, `matroska-demuxer`, ISO-BMFF `MP4` demuxer, `symphonia`, `rodio`, opt-in `--features h264` |
+| [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1, `opus-decoder` Opus, `matroska-demuxer`, ISO-BMFF & fragmented `MP4` (`moof`/`traf`), HLS `.m3u8`, `symphonia`, `rodio`, CI-verified `--features h264` |
 | [`src/style.rs`](src/style.rs) | UA stylesheet, `--*`/`var()` custom properties, `@media` queries, selector specificity, Flexbox/Grid/position/table cascade |
 | [`src/layout.rs`](src/layout.rs) | `taffy` Flexbox/Grid, `relative`/`absolute`/`fixed` positioning, `z-index`, `<table>` layout, clipped sandboxed `<iframe>`, hitboxes |
 | [`src/image_cache.rs`](src/image_cache.rs) | Bounded RAM decoder/cache for PNG, JPEG, animated GIF/WebP sprites, and pure-Rust SVG (`resvg`) |
@@ -143,21 +143,21 @@ Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipy
 ## Releases & Packaging
 
 - **GitHub Releases:** Prebuilt Linux (`nihility-linux-x86_64`) and Windows (`nihility-windows-x86_64.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.10.0`, `MIT` license).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v0.11.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`0.10.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`0.11.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 
 ## Current Scope & Codec Policy
 
-- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position`/`z-index`, sandboxed `<iframe>`), animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()`, Element Picker + Console REPL DevTools, and bounded progressive AV1 + Opus + WebM/MKV/MP4/Symphonia audio/video playback.
-- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` to opt into OpenH264 MP4 `avc1`/`avc3` decoding.
-- **Not Yet Implemented:** Hardware GPU shaders (`wgpu`), WebRTC/Service Workers, full ACID/WHATWG dynamic `XMLHttpRequest`, and browser extensions.
+- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position`/`z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), `<canvas>` 2D rasterizer, animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()` + `WebSocket` (`wss://`) + `Blob`/`DOMParser`/`indexedDB`/`crypto`, Element Picker + Console REPL DevTools, and bounded progressive / HLS `.m3u8` / fragmented `MP4` AV1 + Opus + WebM/MKV/MP4/Symphonia audio/video playback.
+- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4 `avc1`/`avc3` decoding.
+- **Not Yet Implemented:** Hardware GPU shaders (`wgpu` / WebGL), MPEG-TS `.ts` HLS / DRM EME / WebRTC / Service Workers, and browser extensions.
 
 ---
 
