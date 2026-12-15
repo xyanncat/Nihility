@@ -892,7 +892,9 @@ pub fn encode_h264_ipcm_baseline(sprite: &RgbaSprite) -> Vec<u8> {
 /// Persistent video encoder session avoiding per-frame re-initialization.
 pub struct H264EncoderSession {
     #[cfg(feature = "h264")]
-    encoder: Option<openh264::encoder::Encoder>,
+    encoder: Option<Box<openh264::encoder::Encoder>>,
+    #[cfg(feature = "h264")]
+    init_attempted: bool,
 }
 
 impl Default for H264EncoderSession {
@@ -905,22 +907,30 @@ impl H264EncoderSession {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "h264")]
-            encoder: openh264::encoder::Encoder::new().ok(),
+            encoder: None,
+            #[cfg(feature = "h264")]
+            init_attempted: false,
         }
     }
 
     pub fn encode(&mut self, sprite: &RgbaSprite) -> Vec<u8> {
         #[cfg(feature = "h264")]
-        if let Some(enc) = self.encoder.as_mut() {
-            let padded = pad_sprite_to_macroblocks(sprite);
-            let (y, u, v) = rgba_to_yuv420p(&padded);
-            let yuv = openh264::formats::YUVSlices::new(
-                (&y, &u, &v),
-                (padded.width, padded.height),
-                (padded.width, padded.width / 2, padded.width / 2),
-            );
-            if let Ok(bs) = enc.encode(&yuv) {
-                return bs.to_vec();
+        {
+            if !self.init_attempted {
+                self.init_attempted = true;
+                self.encoder = openh264::encoder::Encoder::new().ok().map(Box::new);
+            }
+            if let Some(enc) = self.encoder.as_deref_mut() {
+                let padded = pad_sprite_to_macroblocks(sprite);
+                let (y, u, v) = rgba_to_yuv420p(&padded);
+                let yuv = openh264::formats::YUVSlices::new(
+                    (&y, &u, &v),
+                    (padded.width, padded.height),
+                    (padded.width, padded.width / 2, padded.width / 2),
+                );
+                if let Ok(bs) = enc.encode(&yuv) {
+                    return bs.to_vec();
+                }
             }
         }
         encode_h264_ipcm_baseline(sprite)

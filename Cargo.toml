@@ -69,6 +69,9 @@ opt-level = 2
 [profile.dev.package.html5ever]
 opt-level = 2
 
+[profile.dev.package.openh264]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 strip = "symbols"
