@@ -455,9 +455,8 @@ impl ExtensionRegistry {
 fn sanitize_popup_html_body(raw: &str) -> String {
     let doc = parse_html(raw);
     let mut out = String::new();
-    if let Some(body) = doc.body_id() {
-        serialize_safe_popup_node(&doc, body, true, 0, &mut out);
-    }
+    let root = doc.query_selector("body").unwrap_or_else(|| doc.root());
+    serialize_safe_popup_node(&doc, root, true, 0, &mut out);
     out
 }
 
@@ -479,7 +478,17 @@ fn serialize_safe_popup_node(
         NodeData::Element(el) => {
             if matches!(
                 el.tag.as_str(),
-                "script" | "style" | "form" | "iframe" | "object" | "embed" | "meta" | "link" | "base"
+                "script"
+                    | "style"
+                    | "form"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+                    | "meta"
+                    | "link"
+                    | "base"
+                    | "head"
+                    | "title"
             ) {
                 return;
             }
@@ -521,7 +530,7 @@ fn serialize_safe_popup_node(
             out.push_str(safe_tag);
             out.push('>');
         }
-        NodeData::Document => {
+        NodeData::Document | NodeData::Comment => {
             for &ch in &node.children {
                 serialize_safe_popup_node(doc, ch, false, depth + 1, out);
             }
@@ -815,7 +824,7 @@ fn read_unpacked_extension_dir(root: &Path) -> Result<HashMap<String, Vec<u8>>, 
                 format!("{rel_prefix}/{fname}")
             };
             if meta.is_dir() {
-                if depth + 1 <= MAX_EXTENSION_DIR_DEPTH {
+                if depth < MAX_EXTENSION_DIR_DEPTH {
                     let canon_sub = std::fs::canonicalize(ent.path())
                         .map_err(|e| format!("Subdir canonicalize error: {e}"))?;
                     if canon_sub.starts_with(&canon_root) {
