@@ -542,7 +542,7 @@ mod tests {
         // Merge deduplicates
         let mut target_bm = Vec::new();
         let mut target_vault = Vec::new();
-        let (ab, al) = merge_synced_items(&mut target_bm, &mut target_vault, pulled_bm, pulled_logins.drain(..).collect());
+        let (ab, al) = merge_synced_items(&mut target_bm, &mut target_vault, pulled_bm, std::mem::take(&mut pulled_logins));
         assert_eq!((ab, al), (1, 1));
         for e in &mut target_vault {
             e.wipe_secret();
