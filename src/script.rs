@@ -3018,6 +3018,7 @@ fn native_rtc_close(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
     with_bridge(ctx, |h| {
         h.rtc_manager.close_peer(peer_id);
+        h.rtc_video_nodes.remove(&peer_id);
         Ok(JsValue::undefined())
     })
 }
@@ -6791,7 +6792,8 @@ mod tests {
             .console_logs
             .iter()
             .any(|l| l.message == "yt_mse=true:true"));
-        let distilled = crate::dom::distill_reader_html(&crate::dom::parse_html(vid_html), "Watch");
+        let watch_url = Url::parse("https://example.com/watch").unwrap();
+        let distilled = crate::dom::distill_reader_html(&crate::dom::parse_html(vid_html), &watch_url, true);
         assert!(distilled.contains("Clean daily driver content"));
     }
 }

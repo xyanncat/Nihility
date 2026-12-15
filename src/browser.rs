@@ -647,6 +647,11 @@ impl BrowserState {
                         if el.tag == "input"
                             && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
                         {
+                            for (k, v) in &mut el.attrs {
+                                if k.eq_ignore_ascii_case("value") {
+                                    v.zeroize();
+                                }
+                            }
                             el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("value"));
                         }
                     }
@@ -962,8 +967,8 @@ impl BrowserState {
                 match crate::sync::start_lan_sync_host(false, &pass, &self.bookmarks, &self.vault) {
                     Ok(handle) => {
                         let msg = format!(
-                            "LAN E2EE Sync Host listening on port {} with one-time pairing token: {}",
-                            handle.port, handle.pair_token
+                            "LAN E2EE Sync Host listening on http://{}:{} with one-time pairing token: {}",
+                            handle.bind_ip, handle.port, handle.pair_token
                         );
                         self.lan_sync = Some(handle);
                         self.import_notes = vec![msg];
@@ -1122,8 +1127,15 @@ impl BrowserState {
                         }
                     }
                     "vault-save" | "vault-unlock" => {
-                        let pass = extract_form_query_param(url.query(), "passphrase");
-                        self.perform_vault_action(tab_idx, action, pass, fonts, viewport_w);
+                        self.import_notes = vec![
+                            "Vault passphrase actions require POST submission from the about:vault form."
+                                .to_string(),
+                        ];
+                        let target = Url::parse("about:vault").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
                     }
                     "vault-lock" => {
                         if let Some(h) = self.lan_sync.take() {
@@ -1133,20 +1145,39 @@ impl BrowserState {
                             entry.wipe_secret();
                         }
                         self.vault.clear();
-                        if let Some(h) = self.lan_sync.take() {
-                            h.stop();
-                        }
                         self.bookmarks.clear();
+                        for tab in &mut self.tabs {
+                            tab.forms.wipe_sensitive();
+                            for node in &mut tab.doc.nodes {
+                                if let crate::dom::NodeData::Element(el) = &mut node.data {
+                                    if el.tag == "input"
+                                        && el
+                                            .attr("type")
+                                            .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                                    {
+                                        for (k, v) in &mut el.attrs {
+                                            if k.eq_ignore_ascii_case("value") {
+                                                v.zeroize();
+                                            }
+                                        }
+                                        el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("value"));
+                                    }
+                                }
+                            }
+                        }
                         self.vault_reveal_passwords = false;
                         self.vault_disk_enabled = false;
                         self.import_notes = vec![
                             "RAM vault locked and zeroized. Encrypted disk file untouched."
                                 .to_string(),
                         ];
-                        let target = Url::parse("about:vault").unwrap();
-                        self.tabs[tab_idx].current_url = target.clone();
-                        if let Some(outcome) = self.render_internal_about(&target) {
-                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        for idx in 0..self.tabs.len() {
+                            if self.tabs[idx].current_url.as_str() == "about:vault" {
+                                let target = Url::parse("about:vault").unwrap();
+                                if let Some(outcome) = self.render_internal_about(&target) {
+                                    self.apply_outcome_to_tab(idx, Ok(outcome), false, None, fonts, viewport_w);
+                                }
+                            }
                         }
                     }
                     "vault-wipe" => {
@@ -1408,6 +1439,8 @@ impl BrowserState {
                         for tab in &mut self.tabs {
                             tab.history.clear();
                             tab.history_index = None;
+                            tab.page_title = "Nihility".to_string();
+                            tab.status_text.clear();
                             tab.network_log.clear();
                             tab.console_logs.clear();
                             tab.page_images.clear();
@@ -1422,8 +1455,11 @@ impl BrowserState {
                             tab.raw_doc = None;
                             tab.reader_mode = false;
                             tab.forms.reset();
+                            tab.hovered_link = None;
                             tab.focused_link = None;
                             tab.pending_download = None;
+                            tab.script_sources.clear();
+                            tab.opener_tab_id = None;
                         }
                         if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
                             reg.storage.clear();
@@ -1435,6 +1471,8 @@ impl BrowserState {
                         self.image_cache.clear();
                         self.cookie_jar.clear();
                         self.local_storage.clear();
+                        self.pending_window_opens.clear();
+                        self.pending_clipboard_writes.clear();
                         if let Some(h) = self.lan_sync.take() {
                             h.stop();
                         }
@@ -1444,10 +1482,14 @@ impl BrowserState {
                         }
                         self.vault.clear();
                         self.vault_reveal_passwords = false;
+                        self.vault_disk_enabled = false;
                         self.import_notes = vec![
                             "Session cleared: RAM history, bookmarks, image cache, cookies, and logins wiped."
                                 .to_string(),
                         ];
+                        self.shield.blocked_ads = 0;
+                        self.shield.blocked_malware = 0;
+                        self.shield.blocked_http = 0;
                         self.shield.recent_blocked.clear();
                         crate::doh::clear_doh_cache();
                         crate::transport::clear_alt_svc_cache();
@@ -2281,7 +2323,23 @@ impl BrowserState {
             return;
         }
         if let Some(ref txt) = val {
-            self.active_mut().doc.set_attribute(node_id, "value", txt);
+            let is_password = self.active().doc.nodes.get(node_id).is_some_and(|n| {
+                matches!(&n.data, crate::dom::NodeData::Element(el) if el.tag == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password")))
+            });
+            if is_password {
+                if let Some(crate::dom::NodeData::Element(el)) =
+                    self.active_mut().doc.nodes.get_mut(node_id).map(|n| &mut n.data)
+                {
+                    for (k, v) in &mut el.attrs {
+                        if k.eq_ignore_ascii_case("value") {
+                            v.zeroize();
+                        }
+                    }
+                    el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("value"));
+                }
+            } else {
+                self.active_mut().doc.set_attribute(node_id, "value", txt);
+            }
         }
         self.sync_form_node_to_script(node_id, val, None, "input", fonts, viewport_w, viewport_h);
     }

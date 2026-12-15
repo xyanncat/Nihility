@@ -2,6 +2,7 @@ use crate::dom::{Document, ElementData, NodeData, NodeId, MAX_DOM_DEPTH};
 use crate::importer::VaultEntry;
 use std::collections::HashMap;
 use url::Url;
+use zeroize::Zeroize;
 
 pub const MAX_FORM_INPUT_BYTES: usize = 16 * 1024;
 
@@ -25,12 +26,26 @@ pub struct FormControlValue {
     pub uploaded_file: Option<(String, Vec<u8>)>,
 }
 
+impl Drop for FormControlValue {
+    fn drop(&mut self) {
+        if self.kind == FormControlKind::Password {
+            self.text.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AutofillCandidate {
     pub username_node: Option<NodeId>,
     pub password_node: Option<NodeId>,
     pub username: String,
     pub password: String,
+}
+
+impl Drop for AutofillCandidate {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,10 +69,21 @@ pub struct FormState {
 }
 
 impl FormState {
+    pub fn wipe_sensitive(&mut self) {
+        for ctrl in self.controls.values_mut() {
+            if ctrl.kind == FormControlKind::Password {
+                ctrl.text.zeroize();
+            }
+        }
+        if let Some(mut cand) = self.autofill.take() {
+            cand.password.zeroize();
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.wipe_sensitive();
         self.controls.clear();
         self.focused = None;
-        self.autofill = None;
     }
 
     /// Populate controls from `doc`, syncing latest DOM values/checked state across layout passes.
@@ -270,17 +296,17 @@ impl FormState {
 
     /// Explicitly fill username + password into DOM controls only after user clicks Autofill.
     pub fn apply_autofill(&mut self) -> bool {
-        let Some(cand) = self.autofill.take() else {
+        let Some(mut cand) = self.autofill.take() else {
             return false;
         };
         if let Some(uid) = cand.username_node {
             if let Some(c) = self.controls.get_mut(&uid) {
-                c.text = cand.username;
+                c.text = std::mem::take(&mut cand.username);
             }
         }
         if let Some(pid) = cand.password_node {
             if let Some(c) = self.controls.get_mut(&pid) {
-                c.text = cand.password;
+                c.text = std::mem::take(&mut cand.password);
             }
         }
         true

@@ -1,20 +1,23 @@
-use crate::doh::{get_net_policy, resolve_ips_checked, ProxyMode};
+use crate::doh::{get_net_policy, resolve_ips_checked, PinningDohResolver, ProxyMode};
 use crate::importer::{Bookmark, VaultEntry};
 use crate::shield::is_private_or_loopback_host;
 use crate::vault_crypto::{decrypt_vault_payload, encrypt_vault_payload};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 use zeroize::Zeroizing;
 
 pub const MAX_SYNC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LAN_REQ_BYTES: usize = 8 * 1024;
+const MAX_LAN_WORKERS: usize = 4;
 const VAULT_MAGIC: &[u8; 8] = b"NIHVLT01";
 
 #[derive(Debug)]
 pub struct LanSyncHandle {
+    pub bind_ip: IpAddr,
     pub port: u16,
     pub pair_token: String,
     stop: Arc<AtomicBool>,
@@ -79,69 +82,125 @@ fn is_forbidden_sync_ip(ip: IpAddr) -> bool {
                 || (o[0] == 100 && (o[1] & 0xC0) == 64)
         }
         IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
             v6.is_unspecified()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
+                || nat64
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_forbidden_sync_ip(IpAddr::V4(v4)))
         }
     }
 }
 
+fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_private();
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn probe_lan_bind_ip() -> IpAddr {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("198.51.100.1:443").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip();
+                if !is_forbidden_sync_ip(ip) && is_private_lan_ip(ip) {
+                    return ip;
+                }
+            }
+        }
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 pub fn validate_sync_url(raw: &str, allow_lan_http: bool) -> Result<Url, String> {
     let url = Url::parse(raw.trim()).map_err(|e| format!("Invalid sync URL: {e}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Sync URL must not embed credentials in URL".to_string());
+    }
     let host = url
         .host_str()
         .ok_or_else(|| "Sync URL missing host".to_string())?;
-    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let clean_host = host.trim_matches(['[', ']']);
+    let parsed_ip = clean_host.parse::<IpAddr>().ok();
+    let is_loopback = matches!(clean_host, "localhost" | "127.0.0.1" | "::1")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
+
+    if let Some(ip) = parsed_ip {
+        if is_forbidden_sync_ip(ip) {
+            return Err("Sync URL targets forbidden link-local, NAT64, or unspecified IP".to_string());
+        }
+    }
+
     match url.scheme() {
         "https" => {}
         "http" if is_loopback => {}
         "http" if allow_lan_http => {
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                if is_forbidden_sync_ip(ip) {
-                    return Err("Sync URL targets forbidden link-local or unspecified IP".to_string());
-                }
-            } else {
+            let Some(ip) = parsed_ip else {
                 return Err("Plain HTTP LAN sync requires an explicit LAN IPv4/IPv6 literal".to_string());
+            };
+            if !is_private_lan_ip(ip) {
+                return Err("Plain HTTP LAN sync requires a private LAN IPv4/IPv6 literal".to_string());
             }
         }
-        "http" => return Err("Remote WebDAV sync requires https:// (plain http only allowed on localhost)".to_string()),
+        "http" => {
+            return Err(
+                "Remote WebDAV sync requires https:// (plain http only allowed on localhost)"
+                    .to_string(),
+            )
+        }
         other => return Err(format!("Unsupported sync URL scheme: {other}")),
     }
 
-    if !is_loopback && !allow_lan_http {
-        if is_private_or_loopback_host(Some(host)) {
-            return Err("Blocked private/loopback WebDAV endpoint".to_string());
+    if !is_loopback && !allow_lan_http && is_private_or_loopback_host(Some(clean_host)) {
+        return Err("Blocked private/loopback WebDAV endpoint".to_string());
+    }
+
+    if parsed_ip.is_none() && !is_loopback {
+        if !allow_lan_http && is_private_or_loopback_host(Some(clean_host)) {
+            return Err("Blocked private/loopback WebDAV hostname".to_string());
         }
         let port = url.port_or_known_default().unwrap_or(443);
         let policy = get_net_policy();
         if policy.proxy == ProxyMode::Direct {
-            let ips = resolve_ips_checked(policy.doh, host, port, false)?;
-            if ips.is_empty() {
-                return Err("DNS returned no public IPs for WebDAV host".to_string());
-            }
-        }
-    } else if is_loopback {
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            if is_forbidden_sync_ip(ip) {
-                return Err("Forbidden loopback/metadata IP".to_string());
+            let ips = resolve_ips_checked(policy.doh, clean_host, port, allow_lan_http)?;
+            if ips.is_empty()
+                || ips.iter().any(|&ip| {
+                    is_forbidden_sync_ip(ip) || (!allow_lan_http && is_private_lan_ip(ip))
+                })
+            {
+                return Err("DNS returned forbidden or private IPs for sync host".to_string());
             }
         }
     }
     Ok(url)
 }
 
-fn build_sync_agent() -> Result<ureq::Agent, String> {
+fn build_sync_agent(allow_private: bool, is_lan_peer: bool) -> Result<ureq::Agent, String> {
     let policy = get_net_policy();
-    let mut cfg = ureq::Agent::config_builder()
+    let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
-        .max_redirects(0);
-    if let Some(proxy_uri) = policy.proxy.ureq_proxy_uri() {
+        .max_redirects(0)
+        .http_status_as_error(false);
+    if let Some(proxy_uri) = policy.proxy.socks_uri() {
+        if is_lan_peer {
+            return Err("LAN peer sync disabled while Tor/SOCKS5h proxy mode is active".to_string());
+        }
         let proxy = ureq::Proxy::new(&proxy_uri)
             .map_err(|e| format!("Invalid sync proxy URI: {e}"))?;
-        cfg = cfg.proxy(Some(proxy));
+        return Ok(cfg.proxy(Some(proxy)).build().into());
     }
-    Ok(cfg.build().into())
+    Ok(ureq::Agent::with_parts(
+        cfg.build(),
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PinningDohResolver::new(policy.doh, allow_private),
+    ))
 }
 
 fn build_basic_auth(user: &str, pass: &Zeroizing<String>) -> Option<Zeroizing<String>> {
@@ -167,7 +226,7 @@ pub fn sync_webdav_push(
     if blob.len() > MAX_SYNC_BYTES {
         return Err("Encrypted sync payload exceeds 16 MiB cap".to_string());
     }
-    let agent = build_sync_agent()?;
+    let agent = build_sync_agent(false, false)?;
     let mut req = agent
         .put(url.as_str())
         .header("Content-Type", "application/octet-stream")
@@ -194,7 +253,7 @@ pub fn sync_webdav_pull(
     vault_passphrase: &str,
 ) -> Result<(Vec<Bookmark>, Vec<VaultEntry>), String> {
     let url = validate_sync_url(endpoint, false)?;
-    let agent = build_sync_agent()?;
+    let agent = build_sync_agent(false, false)?;
     let mut req = agent
         .get(url.as_str())
         .header("Accept", "application/octet-stream")
@@ -232,12 +291,16 @@ pub fn start_lan_sync_host(
     if !blob.starts_with(VAULT_MAGIC) {
         return Err("Encrypted sync payload missing NIHVLT01 header".to_string());
     }
-    let mut tok_bytes = [0u8; 8];
+    let mut tok_bytes = [0u8; 16];
     getrandom::fill(&mut tok_bytes).map_err(|e| format!("CSPRNG failed: {e}"))?;
     let pair_token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-    let bind_ip = if bind_loopback_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
-    let listener = TcpListener::bind(bind_ip)
+    let bind_ip = if bind_loopback_only {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        probe_lan_bind_ip()
+    };
+    let listener = TcpListener::bind((bind_ip, 0))
         .map_err(|e| format!("Failed binding LAN sync listener: {e}"))?;
     let port = listener
         .local_addr()
@@ -247,18 +310,44 @@ pub fn start_lan_sync_host(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
-    let tok_bg = pair_token.clone();
+    let tok_bg = Arc::new(pair_token.clone());
 
     std::thread::Builder::new()
         .name("nihility-lan-sync".to_string())
         .spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(600);
-            let mut served = 0usize;
-            while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline && served < 16 {
+            let served = Arc::new(AtomicUsize::new(0));
+            let failures = Arc::new(AtomicUsize::new(0));
+            let active_workers = Arc::new(AtomicUsize::new(0));
+            while !stop_bg.load(Ordering::Relaxed)
+                && Instant::now() < deadline
+                && served.load(Ordering::Relaxed) < 16
+                && failures.load(Ordering::Relaxed) < 128
+            {
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
-                        served += 1;
-                        handle_lan_sync_conn(&mut stream, &tok_bg, &blob);
+                        if active_workers.load(Ordering::Relaxed) >= MAX_LAN_WORKERS {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        }
+                        active_workers.fetch_add(1, Ordering::Relaxed);
+                        let w_ctr = Arc::clone(&active_workers);
+                        let s_ctr = Arc::clone(&served);
+                        let f_ctr = Arc::clone(&failures);
+                        let tok = Arc::clone(&tok_bg);
+                        let payload = Arc::clone(&blob);
+                        let _ = std::thread::Builder::new()
+                            .name("nihility-lan-conn".to_string())
+                            .spawn(move || {
+                                if handle_lan_sync_conn(&mut stream, &tok, &payload) {
+                                    s_ctr.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    f_ctr.fetch_add(1, Ordering::Relaxed);
+                                }
+                                w_ctr.fetch_sub(1, Ordering::Relaxed);
+                            });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -270,21 +359,47 @@ pub fn start_lan_sync_host(
         .map_err(|e| format!("Failed spawning LAN sync thread: {e}"))?;
 
     Ok(LanSyncHandle {
+        bind_ip,
         port,
         pair_token,
         stop,
     })
 }
 
-fn handle_lan_sync_conn(stream: &mut TcpStream, expected_token: &str, blob: &[u8]) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+fn handle_lan_sync_conn(stream: &mut TcpStream, expected_token: &str, blob: &[u8]) -> bool {
+    let conn_deadline = Instant::now() + Duration::from_secs(5);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let req_txt = String::from_utf8_lossy(&buf[..n]);
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if Instant::now() >= conn_deadline || raw.len() >= MAX_LAN_REQ_BYTES {
+            return false;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_LAN_REQ_BYTES - raw.len());
+                raw.extend_from_slice(&chunk[..take]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let req_txt = String::from_utf8_lossy(&raw);
     let mut lines = req_txt.lines();
     let first = lines.next().unwrap_or("");
     let is_get = first.starts_with("GET /nihility-sync/vault.nih ");
@@ -302,15 +417,13 @@ fn handle_lan_sync_conn(stream: &mut TcpStream, expected_token: &str, blob: &[u8
     let authed = got_token.is_some_and(|t| ct_eq(t.as_bytes(), expected_token.as_bytes()));
     if !is_get || !authed {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return;
+        return false;
     }
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         blob.len()
     );
-    if stream.write_all(hdr.as_bytes()).is_ok() {
-        let _ = stream.write_all(blob);
-    }
+    stream.write_all(hdr.as_bytes()).is_ok() && stream.write_all(blob).is_ok()
 }
 
 /// Pull encrypted ciphertext directly from a paired LAN/loopback Nihility peer and decrypt with Argon2id + AES-256-GCM.
@@ -323,7 +436,7 @@ pub fn sync_lan_peer_pull(
     if url.path().is_empty() || url.path() == "/" {
         url.set_path("/nihility-sync/vault.nih");
     }
-    let agent = build_sync_agent()?;
+    let agent = build_sync_agent(true, true)?;
     let resp = agent
         .get(url.as_str())
         .header("X-Nihility-Pair", pair_token.trim())
@@ -389,6 +502,10 @@ mod tests {
     #[test]
     fn lan_e2ee_sync_roundtrips_ciphertext_rejects_bad_token_and_blocks_ssrf() {
         assert!(validate_sync_url("http://169.254.169.254/latest", true).is_err());
+        assert!(validate_sync_url("https://169.254.169.254/latest", true).is_err());
+        assert!(validate_sync_url("https://[::ffff:169.254.169.254]/latest", true).is_err());
+        assert!(validate_sync_url("http://8.8.8.8:8080/dav", true).is_err());
+        assert!(validate_sync_url("http://192.168.1.20:8080/", true).is_ok());
         assert!(validate_sync_url("http://192.168.1.20/dav", false).is_err());
         assert!(validate_sync_url("http://example.com/dav", false).is_err());
         assert!(validate_sync_url("http://127.0.0.1:8080/dav", false).is_ok());
@@ -409,7 +526,8 @@ mod tests {
         }];
 
         let handle = start_lan_sync_host(true, "sync-pass-123!", &bms, &logins).unwrap();
-        let peer_url = format!("http://127.0.0.1:{}", handle.port);
+        assert_eq!(handle.pair_token.len(), 32);
+        let peer_url = format!("http://{}:{}", handle.bind_ip, handle.port);
 
         // Wrong pairing token fails with HTTP 403
         assert!(sync_lan_peer_pull(&peer_url, "wrongtoken", "sync-pass-123!").is_err());

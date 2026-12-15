@@ -73,7 +73,7 @@ flowchart LR
 1. **No Disk Persistence (`RAM-only`)** — Nihility writes zero history files, zero media/image cache files, zero cookies, zero `localStorage`, and zero crash/analytics logs to disk. Clicking **Clear All Session Data** (`nihility://clear-session`) immediately wipes in-memory state across all tabs.
 2. **Pre-Dial & Post-Redirect Filtering** — Documents, stylesheets, images, scripts, JS `fetch()`, and media streams are checked against the ad/tracker and malware blocklists before opening a socket and after HTTP redirects resolve.
 3. **Sandboxed Script & Media Caps** — JS execution is bounded (`MAX_JS_LOOP_ITERATIONS`, `MAX_JS_STACK_SIZE`), WebAssembly is fuel-metered (`wasmi`), and images/media frames enforce strict byte and resolution bounds. Autoplay is disabled by default.
-4. **HTTPS-Only & No `Referer` Leakage** — Plaintext `http://` connections are blocked outside local loopback hosts, and outgoing requests omit `Referer` headers.
+4. **HTTPS-Only & No `Referer` Leakage** — Plaintext `http://` navigations are blocked outside local loopback hosts by default (explicitly opt-in via the `about:shield` HTTPS-Only toggle or explicit E2EE LAN peer sync to RFC1918/ULA IPs), and outgoing requests omit `Referer` headers.
 
 ---
 
@@ -157,7 +157,7 @@ See [`SECURITY.md`](SECURITY.md) for supported versions (`3.0.x`), threat bounda
 
 ## Current Scope & Codec Policy
 
-- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position: static/relative/absolute/fixed/sticky`, `@font-face` WOFF/WOFF2/TTF, `@keyframes`, `z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), HTTP/3 (`quinn`/`h3`) & HTTP/2 (`h2`) transport, `wgpu` + `naga` WebGPU & WebGL & 2D `<canvas>`, animated GIF/WebP & SVG, sandboxed JS + ES Module DAG + Shadow DOM `<slot>` + WASM + `ReadableStream` + Web `Worker`s + `str0m` WebRTC (Opus/VP9/AV1 + All-I H.264 + STUN/TURN), EasyList/uBlock `FilterEngine`, MV2/MV3 WebExtensions (`.zip`/`.xpi`/`.crx`/unpacked), `*.user.js` userscripts, Auto Dark Mode, Reader Mode, E2EE LAN/WebDAV Sync, and DevTools.
+- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position: static/relative/absolute/fixed/sticky`, `@font-face` WOFF/WOFF2/TTF, `@keyframes`, `z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), HTTP/3 (`quinn`/`h3`) & HTTP/2 (`h2`) transport, `wgpu` + `naga` WebGPU & WebGL & 2D `<canvas>`, animated GIF/WebP & SVG, sandboxed JS + ES Module DAG + Shadow DOM `<slot>` + WASM + `ReadableStream` + Web `Worker`s + `str0m` WebRTC (Opus/VP9/AV1 + All-I H.264 + STUN reflexive gathering & unauthenticated RFC 5766 TURN Allocate/CreatePermission/Send-Data indication UDP relay; long-term `MESSAGE-INTEGRITY` auth planned post-v3.0.0), EasyList/uBlock `FilterEngine`, MV2/MV3 WebExtensions (`.zip`/`.xpi`/`.crx`/unpacked), `*.user.js` userscripts, Auto Dark Mode, Reader Mode, E2EE LAN/WebDAV Sync, and DevTools.
 - **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4/MPEG-TS decoding and WebRTC hardware video TX.
 - **Not Implemented (Proprietary Boundary):** DRM Content Decryption Modules (Widevine/PlayReady/FairPlay) and closed-source cloud sync accounts.
 

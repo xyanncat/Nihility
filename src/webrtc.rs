@@ -8,7 +8,7 @@ use opus_decoder::OpusDecoder;
 use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use rusty_opus::{Application, OpusEncoder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -231,16 +231,23 @@ pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(IceScheme, St
         return Err(format!("Unsupported ICE server scheme: {trimmed}"));
     };
     let host_port = rest.split(['?', ';']).next().unwrap_or(rest).trim();
-    let (host, port) = if let Some(bracket_end) = host_port
-        .strip_prefix('[')
-        .and_then(|s| s.find(']').map(|i| (&s[..i], &s[i + 1..])))
-    {
-        let p = bracket_end
-            .1
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        (bracket_end.0.to_string(), p)
+    let (host, port) = if host_port.starts_with('[') {
+        let Some((h, suffix)) = host_port
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+        else {
+            return Err("Invalid IPv6 bracketed ICE server host".to_string());
+        };
+        let p = if suffix.is_empty() {
+            default_port
+        } else if let Some(p_str) = suffix.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| "Invalid IPv6 ICE server port".to_string())?
+        } else {
+            return Err("Invalid trailing suffix after IPv6 ICE host".to_string());
+        };
+        (h.to_string(), p)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
         let p = p_str.parse::<u16>().map_err(|_| "Invalid ICE server port".to_string())?;
         (h.to_string(), p)
@@ -249,6 +256,9 @@ pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(IceScheme, St
     };
     if host.is_empty() || host.len() > 253 {
         return Err("Empty or oversized ICE server hostname".to_string());
+    }
+    if port < 1024 {
+        return Err("ICE server port must be >= 1024".to_string());
     }
     let origin_local = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"));
     if !origin_local && is_private_or_loopback_host(Some(&host)) {
@@ -328,7 +338,10 @@ pub fn parse_turn_allocate_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opt
         return None;
     }
     let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    let end = (20 + declared_len).min(pkt.len());
+    if (declared_len & 3) != 0 || 20 + declared_len > pkt.len() {
+        return None;
+    }
+    let end = 20 + declared_len;
     let mut tx_arr = [0u8; 12];
     tx_arr.copy_from_slice(&pkt[8..20]);
     let mut off = 20usize;
@@ -337,7 +350,7 @@ pub fn parse_turn_allocate_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opt
         let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
         off += 4;
         if off + attr_len > end {
-            break;
+            return None;
         }
         if attr_type == 0x0016 {
             if let Some(addr) = decode_stun_xor_addr(&pkt[off..off + attr_len], &tx_arr) {
@@ -349,10 +362,37 @@ pub fn parse_turn_allocate_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opt
     None
 }
 
-pub fn build_turn_send_indication(tx_id: &[u8; 12], peer: SocketAddr, payload: &[u8]) -> Vec<u8> {
+pub fn build_turn_create_permission_request(tx_id: &[u8; 12], peer: SocketAddr) -> Vec<u8> {
     let xpeer = encode_stun_xor_addr(peer, tx_id);
-    let padded_data_len = (payload.len() + 3) & !3;
-    let attr_total = (4 + xpeer.len()) + (4 + padded_data_len);
+    let attr_total = 4 + xpeer.len();
+    let mut pkt = Vec::with_capacity(20 + attr_total);
+    pkt.extend_from_slice(&0x0008u16.to_be_bytes()); // CreatePermission Request
+    pkt.extend_from_slice(&(attr_total as u16).to_be_bytes());
+    pkt.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+    pkt.extend_from_slice(tx_id);
+    pkt.extend_from_slice(&0x0012u16.to_be_bytes()); // XOR-PEER-ADDRESS
+    pkt.extend_from_slice(&(xpeer.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&xpeer);
+    pkt
+}
+
+pub fn build_turn_send_indication(
+    tx_id: &[u8; 12],
+    peer: SocketAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let xpeer = encode_stun_xor_addr(peer, tx_id);
+    let padded_data_len = payload
+        .len()
+        .checked_add(3)
+        .map(|n| n & !3)
+        .ok_or_else(|| "TURN payload length overflow".to_string())?;
+    let attr_total = (4 + xpeer.len())
+        .checked_add(4 + padded_data_len)
+        .ok_or_else(|| "TURN packet length overflow".to_string())?;
+    if payload.len() > u16::MAX as usize || attr_total > u16::MAX as usize {
+        return Err("TURN Send Indication exceeds 64 KiB STUN limit".to_string());
+    }
     let mut pkt = Vec::with_capacity(20 + attr_total);
     pkt.extend_from_slice(&0x0016u16.to_be_bytes()); // Send Indication
     pkt.extend_from_slice(&(attr_total as u16).to_be_bytes());
@@ -367,7 +407,7 @@ pub fn build_turn_send_indication(tx_id: &[u8; 12], peer: SocketAddr, payload: &
     while pkt.len() < 20 + attr_total {
         pkt.push(0);
     }
-    pkt
+    Ok(pkt)
 }
 
 pub fn parse_turn_data_indication(pkt: &[u8]) -> Option<(SocketAddr, &[u8])> {
@@ -380,7 +420,10 @@ pub fn parse_turn_data_indication(pkt: &[u8]) -> Option<(SocketAddr, &[u8])> {
         return None;
     }
     let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    let end = (20 + declared_len).min(pkt.len());
+    if (declared_len & 3) != 0 || 20 + declared_len > pkt.len() {
+        return None;
+    }
+    let end = 20 + declared_len;
     let mut tx_id = [0u8; 12];
     tx_id.copy_from_slice(&pkt[8..20]);
     let mut off = 20usize;
@@ -391,7 +434,7 @@ pub fn parse_turn_data_indication(pkt: &[u8]) -> Option<(SocketAddr, &[u8])> {
         let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
         off += 4;
         if off + attr_len > end {
-            break;
+            return None;
         }
         let val = &pkt[off..off + attr_len];
         if attr_type == 0x0012 {
@@ -414,7 +457,10 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opti
         return None;
     }
     let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    let end = (20 + declared_len).min(pkt.len());
+    if (declared_len & 3) != 0 || 20 + declared_len > pkt.len() {
+        return None;
+    }
+    let end = 20 + declared_len;
     let mut off = 20usize;
     let mut mapped_fallback: Option<SocketAddr> = None;
     while off + 4 <= end {
@@ -422,7 +468,7 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opti
         let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
         off += 4;
         if off + attr_len > end {
-            break;
+            return None;
         }
         let val = &pkt[off..off + attr_len];
         if attr_type == 0x0020 && val.len() >= 8 {
@@ -480,7 +526,10 @@ fn gather_stun_srflx(
         sock.recv_from(&mut buf)
             .ok()
             .and_then(|(n, _)| parse_stun_binding_response(&buf[..n], &tx_id))
-            .filter(|addr| allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+            .filter(|addr| {
+                addr.port() >= 1024
+                    && (allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+            })
     } else {
         None
     };
@@ -512,7 +561,10 @@ fn gather_turn_relayed(
         sock.recv_from(&mut buf)
             .ok()
             .and_then(|(n, _)| parse_turn_allocate_response(&buf[..n], &tx_id))
-            .filter(|addr| allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+            .filter(|addr| {
+                addr.port() >= 1024
+                    && (allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+            })
     } else {
         None
     };
@@ -525,6 +577,8 @@ pub struct RtcPeer {
     pub socket: Option<UdpSocket>,
     pub local_addr: Option<SocketAddr>,
     pub turn_server: Option<SocketAddr>,
+    pub turn_relayed: Option<SocketAddr>,
+    pub turn_permitted_peers: HashSet<SocketAddr>,
     pub allow_private_ice: bool,
     pub pending_offer: Option<SdpPendingOffer>,
     pub queued_channels: Vec<(i32, String)>,
@@ -552,6 +606,7 @@ impl RtcPeer {
         );
         let mut local_addr = None;
         let mut turn_server = None;
+        let mut turn_relayed = None;
         let mut queued_candidates = Vec::new();
         if let Some(sock) = &socket {
             let _ = sock.set_nonblocking(true);
@@ -587,6 +642,7 @@ impl RtcPeer {
                                 if let Some((srv, relayed)) = gather_turn_relayed(sock, host, *port, false) {
                                     if let Ok(cand) = Candidate::relayed(relayed, addr, "udp") {
                                         turn_server = Some(srv);
+                                        turn_relayed = Some(relayed);
                                         rtc.add_local_candidate(cand.clone());
                                         queued_candidates.push(cand.to_sdp_string());
                                         break;
@@ -603,6 +659,8 @@ impl RtcPeer {
             socket,
             local_addr,
             turn_server,
+            turn_relayed,
+            turn_permitted_peers: HashSet::new(),
             allow_private_ice: is_local_origin,
             pending_offer: None,
             queued_channels: Vec::new(),
@@ -641,16 +699,21 @@ impl RtcPeer {
                 match sock.recv_from(&mut rx_buf) {
                     Ok((len, src)) => {
                         let pkt = &rx_buf[..len];
-                        let (eff_src, eff_bytes) = if self.turn_server == Some(src) {
-                            if let Some((peer, inner)) = parse_turn_data_indication(pkt) {
-                                (peer, inner)
-                            } else {
-                                (src, pkt)
+                        let (eff_src, eff_dst, eff_bytes) = if self.turn_server == Some(src) {
+                            let Some((peer, inner)) = parse_turn_data_indication(pkt) else {
+                                continue;
+                            };
+                            let peer_allowed = self.allow_private_ice
+                                || (!is_private_or_loopback_host(Some(&peer.ip().to_string()))
+                                    && peer.port() >= 1024);
+                            if !peer_allowed {
+                                continue;
                             }
+                            (peer, self.turn_relayed.unwrap_or(local), inner)
                         } else {
-                            (src, pkt)
+                            (src, local, pkt)
                         };
-                        if let Ok(recv) = Receive::new(str0m::net::Protocol::Udp, eff_src, local, eff_bytes) {
+                        if let Ok(recv) = Receive::new(str0m::net::Protocol::Udp, eff_src, eff_dst, eff_bytes) {
                             let _ = self.rtc.handle_input(Input::Receive(now, recv));
                         }
                     }
@@ -714,6 +777,21 @@ impl RtcPeer {
                             && tx.destination.port() >= 1024);
                     if allowed {
                         if let Some(sock) = &self.socket {
+                            if let (Some(turn_srv), Some(relayed)) = (self.turn_server, self.turn_relayed) {
+                                if tx.source == relayed && tx.destination != turn_srv {
+                                    let mut tx_id = [0u8; 12];
+                                    if getrandom::fill(&mut tx_id).is_ok() {
+                                        if self.turn_permitted_peers.insert(tx.destination) {
+                                            let perm = build_turn_create_permission_request(&tx_id, tx.destination);
+                                            let _ = sock.send_to(&perm, turn_srv);
+                                        }
+                                        if let Ok(ind) = build_turn_send_indication(&tx_id, tx.destination, &tx.contents) {
+                                            let _ = sock.send_to(&ind, turn_srv);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                             let _ = sock.send_to(&tx.contents, tx.destination);
                         }
                     }
@@ -1162,10 +1240,12 @@ mod tests {
         assert!(validate_ice_server_url(&public, "stun:stun.l.google.com:19302").is_ok());
         assert!(validate_ice_server_url(&public, "turn:relay.metered.ca:3478").is_ok());
         assert!(validate_ice_server_url(&public, "turns:relay.metered.ca:5349").is_ok());
+        assert!(validate_ice_server_url(&public, "stun:[2001:4860:4860::8888]:bad").is_err());
+        assert!(validate_ice_server_url(&public, "stun:stun.l.google.com:80").is_err());
         assert!(validate_ice_server_url(&public, "stun:127.0.0.1:3478").is_err());
         assert!(validate_ice_server_url(&public, "turn:10.0.0.5:3478").is_err());
 
-        // RFC 5766 TURN Allocate + XOR-RELAYED-ADDRESS + Send/Data Indication roundtrip
+        // RFC 5766 TURN Allocate + XOR-RELAYED-ADDRESS + CreatePermission + Send/Data Indication roundtrip
         let txid = [7u8; 12];
         let alloc_req = build_turn_allocate_request(&txid);
         assert_eq!(&alloc_req[0..2], &0x0003u16.to_be_bytes());
@@ -1182,9 +1262,13 @@ mod tests {
         alloc_resp[28..32].copy_from_slice(&relay_xip.to_be_bytes());
         let rel_addr = parse_turn_allocate_response(&alloc_resp, &txid).unwrap();
         assert_eq!(rel_addr, "198.51.100.42:60000".parse::<SocketAddr>().unwrap());
+        assert!(parse_turn_allocate_response(&alloc_resp[..28], &txid).is_none());
 
         let peer_sock: SocketAddr = "203.0.113.9:40000".parse().unwrap();
-        let mut send_ind = build_turn_send_indication(&txid, peer_sock, b"hello-turn");
+        let perm = build_turn_create_permission_request(&txid, peer_sock);
+        assert_eq!(&perm[0..2], &0x0008u16.to_be_bytes());
+        assert!(build_turn_send_indication(&txid, peer_sock, &vec![0xAA; 65_530]).is_err());
+        let mut send_ind = build_turn_send_indication(&txid, peer_sock, b"hello-turn").unwrap();
         assert_eq!(&send_ind[0..2], &0x0016u16.to_be_bytes());
         send_ind[0..2].copy_from_slice(&0x0017u16.to_be_bytes()); // convert to Data Indication
         let (parsed_peer, parsed_data) = parse_turn_data_indication(&send_ind).unwrap();
