@@ -6698,9 +6698,9 @@ mod tests {
             &ext_id,
             &["storage".to_string()],
             r#"
-            chrome.storage.local.set({ theme: 'purple', '__proto__': 'safe' });
+            chrome.storage.local.set(JSON.parse('{"theme":"purple","__proto__":"safe"}'));
             chrome.storage.local.get(['theme', '__proto__']).then(function(got) {
-              console.log('got=' + got.theme + ',' + got['__proto__']);
+              console.log('got=' + got.theme + ',' + got['__proto__'] + ',' + (typeof Object.prototype.theme));
             });
             chrome.runtime.sendMessage({ v: 21 }).then(function(r) { console.log('bg=' + r.pong); });
             chrome.tabs.query({}, function(){}).catch(function(e) { console.log('tabs_denied=' + (String(e).indexOf('Permission') >= 0)); });
@@ -6709,7 +6709,11 @@ mod tests {
         );
         rt.eval_script("console.log('leak=' + typeof globalThis.__nih_ext_storage_set);");
         let h = rt.host().borrow();
-        assert!(h.console_logs.iter().any(|l| l.message == "got=purple,safe"));
+        assert!(
+            h.console_logs.iter().any(|l| l.message == "got=purple,safe,undefined"),
+            "unexpected logs: {:?}",
+            h.console_logs
+        );
         assert!(h.console_logs.iter().any(|l| l.message == "bg=42"));
         assert!(h.console_logs.iter().any(|l| l.message == "tabs_denied=true"));
         assert!(h.console_logs.iter().any(|l| l.message == "leak=undefined"));
