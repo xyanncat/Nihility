@@ -272,6 +272,12 @@ fn query_doh_wire(provider: DohProvider, host: &str, qtype: u16) -> Result<(Vec<
         return Err("System DNS active".to_string());
     };
     let wire_req = encode_dns_query(host, qtype)?;
+    // Prefer multiplexed HTTP/2 (RFC 8484 Section 5.2, required by Quad9) before HTTP/1.1 fallback.
+    if let Ok((status, h2_body)) = crate::transport::fetch_doh_h2(bootstrap_ip, endpoint_url, &wire_req) {
+        if status == 200 {
+            return parse_dns_response(&h2_body);
+        }
+    }
     let cfg = Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(4)))
         .http_status_as_error(false)
@@ -283,9 +289,6 @@ fn query_doh_wire(provider: DohProvider, host: &str, qtype: u16) -> Result<(Vec<
         .header("Content-Type", "application/dns-message")
         .send(&wire_req[..])
         .map_err(|e| format!("DoH HTTP error: {e}"))?;
-    if resp.status().as_u16() == 505 && provider != DohProvider::Cloudflare {
-        return query_doh_wire(DohProvider::Cloudflare, host, qtype);
-    }
     if resp.status().as_u16() != 200 {
         return Err(format!("DoH HTTP status {}", resp.status().as_u16()));
     }

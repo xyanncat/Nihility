@@ -16,6 +16,7 @@ mod paint;
 mod script;
 mod shield;
 mod style;
+mod transport;
 mod ui;
 mod userscripts;
 mod vault_crypto;

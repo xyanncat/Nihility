@@ -120,6 +120,7 @@ pub struct ScriptHostState {
     pub cookie_writes: Vec<(Option<Url>, String)>,
     pub canvas_sprites: HashMap<NodeId, Arc<RgbaSprite>>,
     pub webgl_states: HashMap<NodeId, WebGlContextState>,
+    pub webgpu_states: HashMap<NodeId, crate::gpu::WebGpuState>,
     pub pending_window_opens: Vec<Url>,
     pub pending_opener_msgs: Vec<(String, String)>,
     pub pending_clipboard_write: Option<String>,
@@ -136,6 +137,7 @@ pub struct ScriptHostState {
     pub mic_permission: MicPermissionState,
     pub cam_permission: MicPermissionState,
     pub screen_permission: MicPermissionState,
+    pub clipboard_read_permission: MicPermissionState,
     capture_cap_token: String,
     rtc_track_tokens: HashMap<String, CapturePromptKind>,
     gm_cap_tokens: HashMap<String, crate::userscripts::Userscript>,
@@ -198,6 +200,7 @@ impl TabScriptRuntime {
             cookie_writes: Vec::new(),
             canvas_sprites: HashMap::new(),
             webgl_states: HashMap::new(),
+            webgpu_states: HashMap::new(),
             pending_window_opens: Vec::new(),
             pending_opener_msgs: Vec::new(),
             pending_clipboard_write: None,
@@ -214,6 +217,7 @@ impl TabScriptRuntime {
             mic_permission: MicPermissionState::Idle,
             cam_permission: MicPermissionState::Idle,
             screen_permission: MicPermissionState::Idle,
+            clipboard_read_permission: MicPermissionState::Idle,
             capture_cap_token: capture_cap_token.clone(),
             rtc_track_tokens: HashMap::new(),
             gm_cap_tokens: HashMap::new(),
@@ -338,11 +342,12 @@ impl TabScriptRuntime {
                 policy: &policy,
                 jar: &jar,
                 seen: HashSet::new(),
+                total_bytes: source.len(),
+                defs: Vec::new(),
                 network_log: &mut h.network_log,
                 blocked: &mut h.blocked_subresources,
             };
-            let code = preprocess_module_source(source, &base, &mut mod_ctx, 0);
-            format!("(function(){{\n{code}\n}})();")
+            bundle_module_graph(source, &base, &mut mod_ctx)
         };
         self.eval_script(&bundled);
     }
@@ -475,6 +480,9 @@ impl TabScriptRuntime {
         if let MicPermissionState::PromptPending(orig) = &h.screen_permission {
             return Some((CapturePromptKind::Screen, orig.clone()));
         }
+        if let MicPermissionState::PromptPending(orig) = &h.clipboard_read_permission {
+            return Some((CapturePromptKind::ClipboardRead, orig.clone()));
+        }
         None
     }
 
@@ -507,6 +515,7 @@ impl TabScriptRuntime {
                 CapturePromptKind::Microphone => &mut h.mic_permission,
                 CapturePromptKind::Camera => &mut h.cam_permission,
                 CapturePromptKind::Screen => &mut h.screen_permission,
+                CapturePromptKind::ClipboardRead => &mut h.clipboard_read_permission,
             };
             let o = match slot {
                 MicPermissionState::PromptPending(orig) => orig.clone(),
@@ -527,6 +536,7 @@ impl TabScriptRuntime {
                     CapturePromptKind::Camera | CapturePromptKind::Screen => {
                         h.rtc_manager.video_source = Some(kind);
                     }
+                    CapturePromptKind::ClipboardRead => {}
                 }
             }
             (true, cap)
@@ -538,6 +548,7 @@ impl TabScriptRuntime {
             CapturePromptKind::Microphone => "mic",
             CapturePromptKind::Camera => "cam",
             CapturePromptKind::Screen => "screen",
+            CapturePromptKind::ClipboardRead => "clipread",
         };
         let flag = if allow { "true" } else { "false" };
         let cap_json = serde_json::to_string(&cap_tok).unwrap_or_else(|_| "\"\"".to_string());
@@ -895,6 +906,9 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_window_open", 1, native_window_open),
         ("__nih_post_opener", 2, native_post_opener),
         ("__nih_clipboard_write", 1, native_clipboard_write),
+        ("__nih_clipboard_read", 1, native_clipboard_read),
+        ("__nih_gpu_op", 7, native_gpu_op),
+        ("__nih_dyn_import", 1, native_dyn_import),
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
         ("__nih_mic_request", 0, native_mic_request),
@@ -2347,7 +2361,17 @@ fn check_or_prompt_capture(ctx: &mut Context, kind: CapturePromptKind) -> JsResu
             CapturePromptKind::Microphone => &mut h.mic_permission,
             CapturePromptKind::Camera => &mut h.cam_permission,
             CapturePromptKind::Screen => &mut h.screen_permission,
+            CapturePromptKind::ClipboardRead => &mut h.clipboard_read_permission,
         };
+        if kind == CapturePromptKind::ClipboardRead {
+            let active = h
+                .user_activation_until
+                .map(|until| Instant::now() <= until)
+                .unwrap_or(false);
+            if !active {
+                return Ok(js_string!("denied").into());
+            }
+        }
         match slot {
             MicPermissionState::Granted(o) if o == &origin => Ok(js_string!("granted").into()),
             MicPermissionState::Denied(o) if o == &origin => Ok(js_string!("denied").into()),
@@ -2367,8 +2391,191 @@ fn parse_capture_kind_str(raw: &str) -> CapturePromptKind {
     match raw {
         "cam" | "camera" | "video" => CapturePromptKind::Camera,
         "screen" | "display" => CapturePromptKind::Screen,
+        "clipread" | "clipboard" => CapturePromptKind::ClipboardRead,
         _ => CapturePromptKind::Microphone,
     }
+}
+
+fn native_clipboard_read(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    with_bridge(ctx, |h| {
+        if cap_tok != h.capture_cap_token {
+            return Err(JsNativeError::error()
+                .with_message("NotAllowedError: Invalid clipboard read token")
+                .into());
+        }
+        let active = h
+            .user_activation_until
+            .map(|until| Instant::now() <= until)
+            .unwrap_or(false);
+        if !active {
+            return Err(JsNativeError::error()
+                .with_message("NotAllowedError: Clipboard read requires active user gesture")
+                .into());
+        }
+        h.user_activation_until = None;
+        let origin = h.current_url.origin().ascii_serialization();
+        if !matches!(&h.clipboard_read_permission, MicPermissionState::Granted(o) if o == &origin) {
+            return Err(JsNativeError::error()
+                .with_message("NotAllowedError: Clipboard read permission not granted")
+                .into());
+        }
+        let raw = arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .unwrap_or_default();
+        let mut clean = String::new();
+        for ch in raw.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t') {
+            if clean.len() + ch.len_utf8() > MAX_CLIPBOARD_JS_BYTES {
+                break;
+            }
+            clean.push(ch);
+        }
+        Ok(js_string!(clean.as_str()).into())
+    })
+}
+
+fn canvas_dimensions(doc: &Document, node_id: NodeId) -> (usize, usize) {
+    let aw = doc
+        .get_attribute(node_id, "width")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(300);
+    let ah = doc
+        .get_attribute(node_id, "height")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(150);
+    (aw, ah)
+}
+
+fn native_gpu_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let op = arg_str(args, 1, ctx)?;
+    let a = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0) as f32;
+    let b = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0) as f32;
+    let c = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let d = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let extra_v = args.get_or_undefined(6);
+    let extra_owned = if extra_v.is_null_or_undefined() {
+        String::new()
+    } else {
+        extra_v.to_string(ctx)?.to_std_string_escaped()
+    };
+    let extra = extra_owned.as_str();
+    with_bridge(ctx, |h| {
+        if !h.webgpu_states.contains_key(&node_id) && h.webgpu_states.len() >= MAX_CANVAS_COUNT {
+            return Err(JsNativeError::error()
+                .with_message("RangeError: WebGPU canvas context limit (16) exceeded")
+                .into());
+        }
+        let (cw, ch) = canvas_dimensions(&h.doc, node_id);
+        let gpu = h
+            .webgpu_states
+            .entry(node_id)
+            .or_insert_with(|| crate::gpu::WebGpuState::new(cw, ch));
+        match op.as_str() {
+            "createShaderModule" => {
+                let (id, log) = gpu.create_shader_module(extra);
+                if log.is_empty() {
+                    return Ok(JsValue::new(id));
+                }
+                return Err(JsNativeError::error().with_message(log).into());
+            }
+            "createBuffer" => {
+                let floats: Vec<f32> = extra
+                    .split(',')
+                    .take(crate::gpu::MAX_GPU_BUFFER_FLOATS)
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                return Ok(JsValue::new(gpu.create_buffer(floats)));
+            }
+            "createPipeline" => {
+                let pid = gpu
+                    .create_render_pipeline(a as i32, b as i32)
+                    .map_err(|e| JsNativeError::error().with_message(e))?;
+                return Ok(JsValue::new(pid));
+            }
+            "submit" => {
+                let parts: Vec<f32> = extra
+                    .split(',')
+                    .take(8)
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                let clear = [
+                    *parts.first().unwrap_or(&0.0),
+                    *parts.get(1).unwrap_or(&0.0),
+                    *parts.get(2).unwrap_or(&0.0),
+                    *parts.get(3).unwrap_or(&1.0),
+                ];
+                let tint = [
+                    *parts.get(4).unwrap_or(&0.5),
+                    *parts.get(5).unwrap_or(&0.3),
+                    *parts.get(6).unwrap_or(&1.0),
+                    *parts.get(7).unwrap_or(&1.0),
+                ];
+                gpu.execute_pass(clear, a as i32, b as i32, (c.max(0.0)) as usize, tint);
+                let _ = d;
+                h.canvas_sprites.insert(node_id, Arc::new(gpu.to_sprite()));
+                h.dom_dirty = true;
+            }
+            _ => {}
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_dyn_import(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let spec = arg_str(args, 0, ctx)?;
+    let bundled = with_bridge(ctx, |h| {
+        let base = h.current_url.clone();
+        let resolved = base
+            .join(spec.trim())
+            .map_err(|e| JsNativeError::syntax().with_message(format!("Invalid module specifier: {e}")))?;
+        if resolved.scheme() == "file" {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: dynamic import from file:// disabled")
+                .into());
+        }
+        if matches!(base.scheme(), "http" | "https")
+            && is_private_or_loopback_host(resolved.host_str())
+            && !is_private_or_loopback_host(base.host_str())
+        {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: dynamic import blocked by SSRF policy")
+                .into());
+        }
+        let policy = h.policy.clone();
+        let same_origin = base.origin() == resolved.origin();
+        let mod_jar = if same_origin { h.cookie_jar.clone() } else { CookieJar::new() };
+        match fetch_text_subresource(&base, &resolved, &policy, &mod_jar, "module") {
+            Ok(Ok(res)) => {
+                if res.final_url.origin() != base.origin()
+                    && !check_cors(&base, &res.final_url, res.access_control_allow_origin.as_deref())
+                {
+                    return Err(JsNativeError::error()
+                        .with_message("TypeError: CORS blocked cross-origin module import")
+                        .into());
+                }
+                let mut mod_ctx = ModuleBundleCtx {
+                    policy: &policy,
+                    jar: &mod_jar,
+                    seen: HashSet::new(),
+                    total_bytes: res.body.len(),
+                    defs: Vec::new(),
+                    network_log: &mut h.network_log,
+                    blocked: &mut h.blocked_subresources,
+                };
+                Ok(bundle_module_graph(&res.body, &res.final_url, &mut mod_ctx))
+            }
+            Ok(Err((u, reason))) => {
+                let msg = reason.to_string();
+                h.blocked_subresources.push((u, reason));
+                Err(JsNativeError::error().with_message(msg).into())
+            }
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })?;
+    ctx.eval(Source::from_bytes(bundled.as_bytes()))
 }
 
 fn native_capture_request(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -2389,6 +2596,7 @@ fn native_claim_track(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
             CapturePromptKind::Microphone => matches!(&h.mic_permission, MicPermissionState::Granted(o) if o == &origin),
             CapturePromptKind::Camera => matches!(&h.cam_permission, MicPermissionState::Granted(o) if o == &origin),
             CapturePromptKind::Screen => matches!(&h.screen_permission, MicPermissionState::Granted(o) if o == &origin),
+            CapturePromptKind::ClipboardRead => matches!(&h.clipboard_read_permission, MicPermissionState::Granted(o) if o == &origin),
         };
         if !granted {
             return Ok(js_string!("").into());
@@ -2428,6 +2636,7 @@ fn native_cancel_capture(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
                 CapturePromptKind::Microphone => &mut h.mic_permission,
                 CapturePromptKind::Camera => &mut h.cam_permission,
                 CapturePromptKind::Screen => &mut h.screen_permission,
+                CapturePromptKind::ClipboardRead => &mut h.clipboard_read_permission,
             };
             if matches!(slot, MicPermissionState::PromptPending(_)) {
                 *slot = MicPermissionState::Idle;
@@ -2653,16 +2862,7 @@ fn native_gl_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
             if h.webgl_states.len() >= MAX_CANVAS_COUNT {
                 return Ok(JsValue::undefined());
             }
-            let aw = h
-                .doc
-                .get_attribute(node_id, "width")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(300);
-            let ah = h
-                .doc
-                .get_attribute(node_id, "height")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(150);
+            let (aw, ah) = canvas_dimensions(&h.doc, node_id);
             h.webgl_states
                 .insert(node_id, WebGlContextState::new(aw, ah));
         }
@@ -2830,96 +3030,322 @@ fn native_file_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     })
 }
 
+const MAX_MODULE_COUNT: usize = 128;
+const MAX_MODULE_DEPTH: usize = 32;
+const MAX_MODULE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 struct ModuleBundleCtx<'a> {
     policy: &'a ShieldPolicy,
     jar: &'a CookieJar,
     seen: HashSet<String>,
+    total_bytes: usize,
+    defs: Vec<String>,
     network_log: &'a mut Vec<NetworkEntry>,
     blocked: &'a mut Vec<(Url, BlockReason)>,
 }
 
-fn preprocess_module_source(
-    source: &str,
-    base_url: &Url,
-    mctx: &mut ModuleBundleCtx<'_>,
-    depth: usize,
-) -> String {
-    if depth > 2 || mctx.seen.len() >= 8 {
-        return String::new();
+fn bundle_module_graph(entry_source: &str, entry_url: &Url, mctx: &mut ModuleBundleCtx<'_>) -> String {
+    let entry_id = entry_url.as_str().to_string();
+    mctx.seen.insert(entry_id.clone());
+    compile_module_recursive(&entry_id, entry_source, entry_url, mctx, 0);
+    let mut defs_js = String::new();
+    for d in &mctx.defs {
+        defs_js.push_str(d);
+        defs_js.push('\n');
     }
-    let mut out = String::with_capacity(source.len());
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") {
-            if let Some(spec) = extract_import_specifier(trimmed) {
-                if let Ok(resolved) = base_url.join(&spec) {
-                    if resolved.scheme() == "file" {
-                        continue;
-                    }
-                    let key = resolved.as_str().to_string();
-                    if mctx.seen.insert(key.clone()) && mctx.seen.len() <= 8 {
-                        match fetch_text_subresource(base_url, &resolved, mctx.policy, mctx.jar, "module") {
-                            Ok(Ok(res)) => {
-                                if mctx.network_log.len() < 256 {
-                                    mctx.network_log.push(NetworkEntry {
-                                        kind: "JS ",
-                                        status: res.status.to_string(),
-                                        blocked: false,
-                                        url: key,
-                                    });
-                                }
-                                let nested = preprocess_module_source(
-                                    &res.body,
-                                    &res.final_url,
-                                    mctx,
-                                    depth + 1,
-                                );
-                                out.push_str(&nested);
-                                out.push('\n');
-                            }
-                            Ok(Err((bu, reason))) => {
-                                if mctx.network_log.len() < 256 {
-                                    mctx.network_log.push(NetworkEntry {
-                                        kind: "JS ",
-                                        status: "BLOCKED".to_string(),
-                                        blocked: true,
-                                        url: bu.as_str().to_string(),
-                                    });
-                                }
-                                if mctx.blocked.len() < 256 {
-                                    mctx.blocked.push((bu, reason));
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
+    let entry_json = serde_json::to_string(&entry_id).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+  var __mods = Object.create(null);
+  var __fns = Object.create(null);
+  function __def(id, fn) {{ if (!__fns[id]) __fns[id] = fn; }}
+  function __req(id) {{
+    if (String(id).indexOf('__NIH_ERR__:') === 0) throw new Error(String(id).slice(12));
+    if (__mods[id]) return __mods[id].exports;
+    var m = {{ exports: {{}} }};
+    __mods[id] = m;
+    if (__fns[id]) __fns[id](m, m.exports, __req, {{ url: id }});
+    return m.exports;
+  }}
+  {defs_js}
+  return __req({entry_json});
+}})();"#
+    )
+}
+
+fn is_valid_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn resolve_and_fetch_module(spec: &str, base_url: &Url, mctx: &mut ModuleBundleCtx<'_>, depth: usize) -> Result<String, String> {
+    if depth >= MAX_MODULE_DEPTH || mctx.seen.len() >= MAX_MODULE_COUNT {
+        return Err("RangeError: Module graph depth or count cap exceeded".to_string());
+    }
+    let resolved = base_url.join(spec).map_err(|e| format!("SyntaxError: Invalid import URL: {e}"))?;
+    if resolved.scheme() == "file" {
+        return Err("SecurityError: module import from file:// disabled".to_string());
+    }
+    let key = resolved.as_str().to_string();
+    if mctx.seen.insert(key.clone()) {
+        let same_origin = base_url.origin() == resolved.origin();
+        let empty_jar = CookieJar::new();
+        let jar = if same_origin { mctx.jar } else { &empty_jar };
+        match fetch_text_subresource(base_url, &resolved, mctx.policy, jar, "module") {
+            Ok(Ok(res)) => {
+                if !same_origin
+                    && !check_cors(base_url, &res.final_url, res.access_control_allow_origin.as_deref())
+                {
+                    return Err("TypeError: CORS blocked cross-origin module".to_string());
+                }
+                if mctx.network_log.len() < 256 {
+                    mctx.network_log.push(NetworkEntry {
+                        kind: "JS ",
+                        status: res.status.to_string(),
+                        blocked: false,
+                        url: key.clone(),
+                    });
+                }
+                if mctx.total_bytes.saturating_add(res.body.len()) > MAX_MODULE_TOTAL_BYTES {
+                    return Err("RangeError: Module bundle exceeds 16 MiB cap".to_string());
+                }
+                mctx.total_bytes += res.body.len();
+                let final_id = res.final_url.as_str().to_string();
+                compile_module_recursive(&key, &res.body, &res.final_url, mctx, depth + 1);
+                if final_id != key && mctx.seen.insert(final_id.clone()) {
+                    let k_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                    let f_json = serde_json::to_string(&final_id).unwrap_or_else(|_| "\"\"".to_string());
+                    mctx.defs.push(format!(
+                        "__def({f_json}, function(m, e, req) {{ Object.assign(e, req({k_json})); }});"
+                    ));
+                }
+            }
+            Ok(Err((bu, reason))) => {
+                let msg = reason.to_string();
+                if mctx.network_log.len() < 256 {
+                    mctx.network_log.push(NetworkEntry {
+                        kind: "JS ",
+                        status: "BLOCKED".to_string(),
+                        blocked: true,
+                        url: bu.as_str().to_string(),
+                    });
+                }
+                if mctx.blocked.len() < 256 {
+                    mctx.blocked.push((bu, reason));
+                }
+                return Err(format!("SecurityError: {msg}"));
+            }
+            Err(e) => return Err(format!("TypeError: {e}")),
+        }
+    }
+    Ok(key)
+}
+
+fn coalesce_esm_lines(source: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut acc = String::new();
+    let mut in_multiline_esm = false;
+    for raw in source.lines() {
+        let trimmed = raw.trim_start();
+        if !in_multiline_esm
+            && (trimmed.starts_with("import {") || trimmed.starts_with("export {"))
+            && !raw.contains(" from ")
+            && !raw.contains('}')
+        {
+            acc = raw.to_string();
+            in_multiline_esm = true;
+            continue;
+        }
+        if in_multiline_esm {
+            acc.push(' ');
+            acc.push_str(raw.trim());
+            if raw.contains(" from ") || raw.contains(';') || raw.contains('}') {
+                if !raw.contains(" from ") && raw.contains('}') {
+                    lines.push(std::mem::take(&mut acc));
+                    in_multiline_esm = false;
+                } else if raw.contains(" from ") {
+                    lines.push(std::mem::take(&mut acc));
+                    in_multiline_esm = false;
                 }
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("export default ") {
-            out.push_str(rest);
-            out.push('\n');
-        } else if let Some(rest) = trimmed.strip_prefix("export ") {
-            out.push_str(rest);
-            out.push('\n');
+        lines.push(raw.to_string());
+    }
+    if !acc.is_empty() {
+        lines.push(acc);
+    }
+    lines
+}
+
+fn compile_module_recursive(
+    mod_id: &str,
+    source: &str,
+    base_url: &Url,
+    mctx: &mut ModuleBundleCtx<'_>,
+    depth: usize,
+) {
+    let mut body = String::with_capacity(source.len() + 64);
+    let mut tmp_idx = 0usize;
+    for raw_line in coalesce_esm_lines(source) {
+        let line = if raw_line.contains("import.meta.url") {
+            raw_line.replace("import.meta.url", "__meta.url")
         } else {
-            out.push_str(line);
-            out.push('\n');
+            raw_line
+        };
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("import ") {
+            if let Some(spec) = extract_import_specifier(trimmed) {
+                let dep_id = match resolve_and_fetch_module(&spec, base_url, mctx, depth) {
+                    Ok(k) => k,
+                    Err(e) => format!("__NIH_ERR__:{e}"),
+                };
+                let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
+                let clause = trimmed["import ".len()..].split(" from ").next().unwrap_or("").trim();
+                if clause.is_empty() || trimmed.starts_with("import '") || trimmed.starts_with("import \"") {
+                    body.push_str(&format!("__req({dep_json});\n"));
+                } else if let Some(ns_name) = clause.strip_prefix("* as ") {
+                    let ns = ns_name.trim();
+                    if is_valid_js_ident(ns) {
+                        body.push_str(&format!("var {ns} = __req({dep_json});\n"));
+                    }
+                } else if clause.starts_with('{') {
+                    let inner = clause.trim_matches(['{', '}']);
+                    tmp_idx += 1;
+                    body.push_str(&format!("var __m{tmp_idx} = __req({dep_json});\n"));
+                    for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some((orig, alias)) = part.split_once(" as ") {
+                            let (o, a) = (orig.trim(), alias.trim());
+                            if is_valid_js_ident(o) && is_valid_js_ident(a) {
+                                body.push_str(&format!("var {a} = __m{tmp_idx}.{o};\n"));
+                            }
+                        } else if is_valid_js_ident(part) {
+                            body.push_str(&format!("var {part} = __m{tmp_idx}.{part};\n"));
+                        }
+                    }
+                } else if let Some((def_part, named_part)) = clause.split_once(',') {
+                    tmp_idx += 1;
+                    body.push_str(&format!("var __m{tmp_idx} = __req({dep_json});\n"));
+                    let def_id = def_part.trim();
+                    if is_valid_js_ident(def_id) {
+                        body.push_str(&format!("var {def_id} = __m{tmp_idx}.default;\n"));
+                    }
+                    let inner = named_part.trim().trim_matches(['{', '}']);
+                    for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some((orig, alias)) = part.split_once(" as ") {
+                            let (o, a) = (orig.trim(), alias.trim());
+                            if is_valid_js_ident(o) && is_valid_js_ident(a) {
+                                body.push_str(&format!("var {a} = __m{tmp_idx}.{o};\n"));
+                            }
+                        } else if is_valid_js_ident(part) {
+                            body.push_str(&format!("var {part} = __m{tmp_idx}.{part};\n"));
+                        }
+                    }
+                } else if is_valid_js_ident(clause) {
+                    body.push_str(&format!("var {clause} = __req({dep_json}).default;\n"));
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("export default ") {
+            body.push_str("exports.default = ");
+            body.push_str(rest);
+            body.push('\n');
+        } else if let Some(rest) = trimmed.strip_prefix("export * from ") {
+            if let Some(spec) = extract_quoted_string(rest) {
+                let dep_id = match resolve_and_fetch_module(&spec, base_url, mctx, depth) {
+                    Ok(k) => k,
+                    Err(e) => format!("__NIH_ERR__:{e}"),
+                };
+                let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
+                body.push_str(&format!("Object.assign(exports, __req({dep_json}));\n"));
+            }
+        } else if trimmed.starts_with("export {") {
+            if let Some(spec) = extract_import_specifier(trimmed) {
+                let dep_id = match resolve_and_fetch_module(&spec, base_url, mctx, depth) {
+                    Ok(k) => k,
+                    Err(e) => format!("__NIH_ERR__:{e}"),
+                };
+                let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
+                let inner = trimmed["export {".len()..].split('}').next().unwrap_or("");
+                tmp_idx += 1;
+                body.push_str(&format!("var __re{tmp_idx} = __req({dep_json});\n"));
+                for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((orig, alias)) = part.split_once(" as ") {
+                        let (o, a) = (orig.trim(), alias.trim());
+                        if is_valid_js_ident(o) && is_valid_js_ident(a) {
+                            body.push_str(&format!("exports.{a} = __re{tmp_idx}.{o};\n"));
+                        }
+                    } else if is_valid_js_ident(part) {
+                        body.push_str(&format!("exports.{part} = __re{tmp_idx}.{part};\n"));
+                    }
+                }
+            } else {
+                let inner = trimmed.trim_start_matches("export {").trim_end_matches(['}', ';', ' ']);
+                for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((orig, alias)) = part.split_once(" as ") {
+                        let (o, a) = (orig.trim(), alias.trim());
+                        if is_valid_js_ident(o) && is_valid_js_ident(a) {
+                            body.push_str(&format!("exports.{a} = {o};\n"));
+                        }
+                    } else if is_valid_js_ident(part) {
+                        body.push_str(&format!("exports.{part} = {part};\n"));
+                    }
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("export ") {
+            body.push_str(rest);
+            body.push('\n');
+            if let Some(sym) = extract_exported_decl_name(rest).filter(|s| is_valid_js_ident(s)) {
+                body.push_str(&format!("exports.{sym} = {sym};\n"));
+            }
+        } else {
+            body.push_str(&line);
+            body.push('\n');
         }
     }
-    out
+    let id_json = serde_json::to_string(mod_id).unwrap_or_else(|_| "\"\"".to_string());
+    mctx.defs.push(format!(
+        "__def({id_json}, function(module, exports, __req, __meta) {{\n{body}\n}});"
+    ));
+}
+
+fn extract_quoted_string(s: &str) -> Option<String> {
+    let trim = s.trim();
+    let q = trim.chars().next()?;
+    if q != '\'' && q != '"' {
+        return None;
+    }
+    let rest = &trim[1..];
+    let end = rest.find(q)?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_exported_decl_name(rest: &str) -> Option<&str> {
+    for kw in ["const ", "let ", "var ", "function ", "class "] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            return after
+                .split(['=', '(', '{', ';', ':', ' '])
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        }
+    }
+    None
 }
 
 fn extract_import_specifier(line: &str) -> Option<String> {
-    let after_from = line.split_once(" from ")?.1.trim();
-    let quote = after_from.chars().next()?;
-    if quote != '\'' && quote != '"' {
-        return None;
+    if let Some((_, after_from)) = line.split_once(" from ") {
+        return extract_quoted_string(after_from);
     }
-    let rest = &after_from[1..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
+    if let Some(after_imp) = line.strip_prefix("import ") {
+        return extract_quoted_string(after_imp);
+    }
+    None
 }
 
 fn native_wasm_instantiate(
@@ -3543,6 +3969,17 @@ const BOOTSTRAP_JS_DOM: &str = r##"
         if (!el.__ctx2d) el.__ctx2d = __mkCtx2d(id, el);
         return el.__ctx2d;
       }
+      if (k === 'webgpu') {
+        if (!el.__ctxGpu) {
+          el.__ctxGpu = {
+            _nid: id,
+            _clear: [0, 0, 0, 1],
+            configure: function(cfg) { el.__gpuDevice = cfg && cfg.device; },
+            getCurrentTexture: function() { return { createView: function() { return { _nid: id }; } }; }
+          };
+        }
+        return el.__ctxGpu;
+      }
       if (k === 'webgl' || k === 'webgl2' || k === 'experimental-webgl') {
         if (!el.__ctxGl) {
           el.__ctxGl = {
@@ -3827,7 +4264,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   };
 
   globalThis.navigator = {
-    userAgent: 'Nihility/2.2 (Private; Rust)',
+    userAgent: 'Nihility/2.3 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -3840,7 +4277,73 @@ const BOOTSTRAP_JS_BOM: &str = r##"
         try { __nih_clipboard_write(String(txt === undefined ? '' : txt)); return Promise.resolve(); }
         catch (e) { return Promise.reject(e); }
       },
-      readText: function() { return Promise.reject(new Error('NotAllowedError: clipboard read disabled for privacy')); }
+      readText: function() { return Promise.reject(new Error('NotAllowedError: clipboard read requires user permission')); }
+    },
+    gpu: {
+      getPreferredCanvasFormat: function() { return 'rgba8unorm'; },
+      requestAdapter: function() {
+        return Promise.resolve({
+          name: 'Nihility wgpu Adapter',
+          requestDevice: function() {
+            return Promise.resolve({
+              createShaderModule: function(desc) {
+                var code = (desc && desc.code) ? String(desc.code) : '';
+                return { _code: code };
+              },
+              createBuffer: function(desc) {
+                var buf = { _data: [], size: Number(desc && desc.size) || 0 };
+                return buf;
+              },
+              createRenderPipeline: function(desc) {
+                return {
+                  _vsCode: (desc && desc.vertex && desc.vertex.module) ? String(desc.vertex.module._code || '') : '',
+                  _fsCode: (desc && desc.fragment && desc.fragment.module) ? String(desc.fragment.module._code || '') : ''
+                };
+              },
+              createCommandEncoder: function() {
+                var passOp = null;
+                return {
+                  beginRenderPass: function(rDesc) {
+                    var ca = (rDesc && rDesc.colorAttachments && rDesc.colorAttachments[0]) || {};
+                    var nid = (ca.view && ca.view._nid) ? ca.view._nid : 0;
+                    var cv = ca.clearValue || { r: 0, g: 0, b: 0, a: 1 };
+                    passOp = {
+                      nid: nid,
+                      clear: [Number(cv.r) || 0, Number(cv.g) || 0, Number(cv.b) || 0, Number(cv.a === undefined ? 1 : cv.a)],
+                      pipeline: null,
+                      verts: [],
+                      vcount: 0
+                    };
+                    return {
+                      setPipeline: function(p) { if (passOp) passOp.pipeline = p; },
+                      setVertexBuffer: function(_slot, buf) { if (passOp && buf && Array.isArray(buf._data)) passOp.verts = buf._data; },
+                      draw: function(vc) { if (passOp) passOp.vcount = Number(vc) || 0; },
+                      end: function() {}
+                    };
+                  },
+                  finish: function() { return passOp; }
+                };
+              },
+              queue: {
+                writeBuffer: function(buf, _off, arr) { if (buf) buf._data = Array.prototype.slice.call(arr || []); },
+                submit: function(cmds) {
+                  var list = Array.isArray(cmds) ? cmds : [];
+                  for (var i = 0; i < list.length; i++) {
+                    var p = list[i];
+                    if (!p || !p.nid) continue;
+                    var vsId = p.pipeline && p.pipeline._vsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._vsCode) : 0;
+                    var fsId = p.pipeline && p.pipeline._fsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._fsCode) : 0;
+                    var pipeId = __nih_gpu_op(p.nid, 'createPipeline', vsId, fsId, 0, 0, '');
+                    var bufId = __nih_gpu_op(p.nid, 'createBuffer', 0, 0, 0, 0, (p.verts || []).slice(0, 3072).join(','));
+                    var cfg = p.clear.concat([0.6, 0.25, 1.0, 1.0]).join(',');
+                    __nih_gpu_op(p.nid, 'submit', pipeId, bufId, p.vcount, 0, cfg);
+                  }
+                }
+              }
+            });
+          }
+        });
+      }
     }
   };
   globalThis.screen = {
@@ -4350,7 +4853,7 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
 (function() {
   var __cap = globalThis.__nih_init_cap || '';
   try { delete globalThis.__nih_init_cap; } catch (_e) {}
-  var __pendingWaiters = { mic: [], cam: [], screen: [] };
+  var __pendingWaiters = { mic: [], cam: [], screen: [], clipread: [] };
   var __peers = {};
 
   function __makeSingleTrack(jsKind, capKind) {
@@ -4381,32 +4884,54 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
     this.getVideoTracks = function() { return this._tracks.filter(function(t) { return t.kind === 'video'; }); };
   };
 
-  globalThis.__nih_resolve_capture = function(tok, kind, allowed) {
-    if (tok !== __cap) return;
-    var list = __pendingWaiters[kind] || [];
-    __pendingWaiters[kind] = [];
-    for (var i = 0; i < list.length; i++) {
-      var w = list[i];
-      if (!allowed) {
+  Object.defineProperty(globalThis, '__nih_resolve_capture', {
+    writable: false,
+    configurable: false,
+    enumerable: false,
+    value: function(tok, kind, allowed) {
+      if (tok !== __cap) return;
+      var list = __pendingWaiters[kind] || [];
+      __pendingWaiters[kind] = [];
+      for (var i = 0; i < list.length; i++) {
+        var w = list[i];
+        if (!allowed) {
+          if (w.paired) {
+            if (w.paired.failed) continue;
+            w.paired.failed = true;
+            var sib = (kind === 'mic') ? 'cam' : 'mic';
+            __pendingWaiters[sib] = __pendingWaiters[sib].filter(function(x) { return x.paired !== w.paired; });
+            if (typeof __nih_cancel_capture === 'function') __nih_cancel_capture(__cap, sib);
+          }
+          w.reject(new Error('NotAllowedError: ' + kind + ' permission denied by user'));
+          continue;
+        }
         if (w.paired) {
           if (w.paired.failed) continue;
-          w.paired.failed = true;
-          var sib = (kind === 'mic') ? 'cam' : 'mic';
-          __pendingWaiters[sib] = __pendingWaiters[sib].filter(function(x) { return x.paired !== w.paired; });
-          if (typeof __nih_cancel_capture === 'function') __nih_cancel_capture(__cap, sib);
+          w.paired.pending--;
+          if (w.paired.pending <= 0) w.resolve(new globalThis.MediaStream(__makeTracks(w.wantAudio, w.wantVideo, 'cam')));
+        } else if (kind === 'clipread') {
+          try { w.resolve(String(__nih_clipboard_read(__cap) || '')); }
+          catch (err) { w.reject(err); }
+        } else {
+          w.resolve(new globalThis.MediaStream(__makeTracks(kind === 'mic', kind === 'cam' || kind === 'screen', kind)));
         }
-        w.reject(new Error('NotAllowedError: ' + kind + ' permission denied by user'));
-        continue;
-      }
-      if (w.paired) {
-        if (w.paired.failed) continue;
-        w.paired.pending--;
-        if (w.paired.pending <= 0) w.resolve(new globalThis.MediaStream(__makeTracks(w.wantAudio, w.wantVideo, 'cam')));
-      } else {
-        w.resolve(new globalThis.MediaStream(__makeTracks(kind === 'mic', kind === 'cam' || kind === 'screen', kind)));
       }
     }
-  };
+  });
+
+  if (globalThis.navigator && globalThis.navigator.clipboard) {
+    globalThis.navigator.clipboard.readText = function() {
+      var st = (typeof __nih_capture_request === 'function') ? __nih_capture_request('clipread') : 'denied';
+      if (st === 'granted') {
+        try { return Promise.resolve(String(__nih_clipboard_read(__cap) || '')); }
+        catch (e) { return Promise.reject(e); }
+      }
+      if (st === 'denied') return Promise.reject(new Error('NotAllowedError: clipboard read permission denied'));
+      return new Promise(function(resolve, reject) {
+        __pendingWaiters.clipread.push({ resolve: resolve, reject: reject, paired: null });
+      });
+    };
+  }
 
   function __requestSingleCapture(kind, wantAudio, wantVideo, paired) {
     var status = (typeof __nih_capture_request === 'function') ? __nih_capture_request(kind) : __nih_mic_request();
@@ -4596,26 +5121,143 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
 
 const BOOTSTRAP_JS_COMPONENTS: &str = r##"
 (function() {
+  var __shadowSeq = 0;
+  function __scopeShadowCss(cssText, sid) {
+    var src = String(cssText || '');
+    var out = '';
+    var i = 0, n = src.length, depth = 0, start = 0;
+    var inStr = '', inComment = false;
+    function scopeSelectorList(selRaw) {
+      return selRaw.split(',').map(function(part) {
+        var t = part.trim();
+        if (!t) return '';
+        if (t === ':host') return '[data-shadow-id="' + sid + '"]';
+        if (t.indexOf(':host(') === 0 && t.indexOf(')') > 6) {
+          var inner = t.slice(6, t.indexOf(')'));
+          var tail = t.slice(t.indexOf(')') + 1);
+          return '[data-shadow-id="' + sid + '"]' + inner + tail;
+        }
+        if (t.indexOf(':host ') === 0) return '[data-shadow-id="' + sid + '"] ' + t.slice(6);
+        return '[data-shadow-root="' + sid + '"] ' + t;
+      }).filter(Boolean).join(', ');
+    }
+    while (i < n) {
+      var ch = src[i];
+      if (inComment) {
+        if (ch === '*' && src[i + 1] === '/') { inComment = false; i += 2; continue; }
+        i++; continue;
+      }
+      if (inStr) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === inStr) inStr = '';
+        i++; continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') { inComment = true; i += 2; continue; }
+      if (ch === '"' || ch === "'") { inStr = ch; i++; continue; }
+      if (ch === '{') {
+        if (depth === 0) {
+          var sel = src.slice(start, i).trim();
+          out += (sel.charAt(0) === '@' ? sel : scopeSelectorList(sel)) + ' {';
+          start = i + 1;
+        }
+        depth++;
+      } else if (ch === '}') {
+        if (depth > 0) depth--;
+        if (depth === 0) {
+          out += src.slice(start, i) + '}\n';
+          start = i + 1;
+        } else {
+          out += src.slice(start, i) + '}';
+          start = i + 1;
+        }
+      }
+      i++;
+    }
+    return out;
+  }
+
+  function __projectShadowSlots(hostEl, sDiv) {
+    var slots = [];
+    function findSlots(node) {
+      if (!node || !node.children) return;
+      var ch = node.children;
+      for (var i = 0; i < ch.length; i++) {
+        if (String(ch[i].tagName || '').toUpperCase() === 'SLOT') slots.push(ch[i]);
+        findSlots(ch[i]);
+      }
+    }
+    findSlots(sDiv);
+    var light = hostEl.__lightNodes || [];
+    for (var j = 0; j < slots.length; j++) {
+      var sl = slots[j];
+      var sName = sl.getAttribute('name') || '';
+      var assigned = [];
+      for (var k = 0; k < light.length; k++) {
+        var ln = light[k];
+        if (!ln || ln === sDiv) continue;
+        var lnSlot = (typeof ln.getAttribute === 'function') ? (ln.getAttribute('slot') || '') : '';
+        if (lnSlot === sName) {
+          assigned.push(ln);
+          sl.appendChild(ln);
+        }
+      }
+      sl.assignedNodes = (function(list, slotEl) {
+        return function(opts) {
+          if (list.length > 0 || !(opts && opts.flatten)) return list.slice();
+          return slotEl.children ? slotEl.children.slice() : [];
+        };
+      })(assigned, sl);
+      sl.assignedElements = sl.assignedNodes;
+    }
+  }
+
   function __makeShadowRoot(hostEl, modeStr) {
+    __shadowSeq++;
+    var sid = 'sh' + __shadowSeq;
+    hostEl.setAttribute('data-shadow-id', sid);
+    hostEl.__lightNodes = (hostEl.children || []).filter(function(n) { return !(n && n.getAttribute && n.getAttribute('data-shadow-host') === '1'); });
     var sDiv = document.createElement('div');
     sDiv.setAttribute('data-shadow-host', '1');
+    sDiv.setAttribute('data-shadow-root', sid);
     hostEl.appendChild(sDiv);
+    function __scopeAllSubtreeStyles(node) {
+      if (!node || !node.children) return;
+      var ch = node.children;
+      for (var i = 0; i < ch.length; i++) {
+        if (String(ch[i].tagName || '').toUpperCase() === 'STYLE' && !ch[i].__nihScoped) {
+          ch[i].__nihScoped = true;
+          ch[i].textContent = __scopeShadowCss(ch[i].textContent, sid);
+        }
+        __scopeAllSubtreeStyles(ch[i]);
+      }
+    }
+    function __syncShadowStylesAndSlots() {
+      __scopeAllSubtreeStyles(sDiv);
+      __projectShadowSlots(hostEl, sDiv);
+    }
     return {
       host: hostEl,
       mode: modeStr === 'closed' ? 'closed' : 'open',
       get innerHTML() { return sDiv.innerHTML; },
-      set innerHTML(v) { sDiv.innerHTML = String(v); },
+      set innerHTML(v) {
+        sDiv.innerHTML = String(v);
+        __syncShadowStylesAndSlots();
+      },
       get children() { return sDiv.children; },
-      appendChild: function(c) { return sDiv.appendChild(c); },
+      appendChild: function(c) {
+        var res = sDiv.appendChild(c);
+        __syncShadowStylesAndSlots();
+        return res;
+      },
       getElementById: function(id) {
         var list = sDiv.children || [];
         for (var i = 0; i < list.length; i++) {
           if (list[i].id === String(id)) return list[i];
         }
-        return document.getElementById(String(id));
+        return null;
       },
-      querySelector: function(sel) { return document.querySelector(String(sel)); },
-      querySelectorAll: function(sel) { return document.querySelectorAll(String(sel)); }
+      querySelector: function(sel) { return sDiv.querySelector ? sDiv.querySelector(String(sel)) : document.querySelector('[data-shadow-root="' + sid + '"] ' + String(sel)); },
+      querySelectorAll: function(sel) { return sDiv.querySelectorAll ? sDiv.querySelectorAll(String(sel)) : document.querySelectorAll('[data-shadow-root="' + sid + '"] ' + String(sel)); }
     };
   }
   function __installElementExtensions(proto) {
@@ -5575,5 +6217,86 @@ mod tests {
             "unexpected wasm logs: {:?}",
             h.console_logs
         );
+    }
+
+    #[test]
+    fn phase11_es_module_dag_shadow_slots_webgpu_and_clipboard_gate_work() {
+        let html = r#"<html><body>
+            <x-panel id="panel"><span slot="title" id="t1">Docs</span><p id="b1">Body</p></x-panel>
+            <canvas id="wgpu" width="32" height="32"></canvas>
+        </body></html>"#;
+        let mut rt = mk_runtime(html);
+
+        rt.eval_module_script(
+            r#"
+            export const base = 21;
+            export default function dbl(x) { return x * 2; }
+            console.log('meta=' + (import.meta.url.indexOf('example.com') >= 0));
+            "#,
+        );
+
+        rt.eval_script(
+            r#"
+            var p = document.getElementById('panel');
+            var sr = p.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<style>:host { border: 1px solid #fff; } .hd { color: #a78bfa; }</style><div class="hd"><slot name="title"></slot></div><slot></slot>';
+            var slots = sr.querySelectorAll('slot');
+            console.log('slots=' + slots.length + ',' + (slots[0].assignedElements().length) + ',' + (slots[1].assignedNodes().length));
+
+            navigator.clipboard.readText().then(
+              function() { console.log('clip_read=unexpected'); },
+              function() { console.log('clip_read=denied_no_gesture'); }
+            );
+            "#,
+        );
+        rt.note_user_activation();
+        rt.eval_script(
+            r#"
+            navigator.clipboard.readText().then(
+              function() { globalThis.__clipRes = 'granted'; },
+              function() { globalThis.__clipRes = 'denied'; }
+            );
+            navigator.gpu.requestAdapter().then(function(ad) {
+              return ad.requestDevice();
+            }).then(function(dev) {
+              var cvs = document.getElementById('wgpu');
+              var ctx = cvs.getContext('webgpu');
+              ctx.configure({ device: dev, format: navigator.gpu.getPreferredCanvasFormat() });
+              var vs = dev.createShaderModule({ code: '@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }' });
+              var fs = dev.createShaderModule({ code: '@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.6, 0.2, 1.0, 1.0); }' });
+              var pipe = dev.createRenderPipeline({ vertex: { module: vs }, fragment: { module: fs } });
+              var vb = dev.createBuffer({ size: 24 });
+              dev.queue.writeBuffer(vb, 0, new Float32Array([-0.8, -0.8, 0.8, -0.8, 0.0, 0.8]));
+              var enc = dev.createCommandEncoder();
+              var pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+              pass.setPipeline(pipe);
+              pass.setVertexBuffer(0, vb);
+              pass.draw(3);
+              pass.end();
+              dev.queue.submit([enc.finish()]);
+              console.log('wgpu=ok');
+            });
+            "#,
+        );
+        assert!(matches!(
+            rt.pending_capture_prompt(),
+            Some((CapturePromptKind::ClipboardRead, _))
+        ));
+        rt.resolve_capture_prompt(false);
+        rt.eval_script("console.log('clip_after=' + globalThis.__clipRes);");
+
+        assert!(is_valid_js_ident("valid_$name1"));
+        assert!(!is_valid_js_ident("bad;alert(1)"));
+        assert!(!is_valid_js_ident("123invalid"));
+        let h = rt.host().borrow();
+        let wgpu_nid = h.doc.find_by_id("wgpu").unwrap();
+        let sprite = h.canvas_sprites.get(&wgpu_nid).expect("expected WebGPU canvas sprite");
+        let center_px = (16 * 32 + 16) * 4;
+        assert!(sprite.rgba[center_px + 2] > 200);
+        assert!(h.console_logs.iter().any(|l| l.message == "meta=true"));
+        assert!(h.console_logs.iter().any(|l| l.message == "slots=2,1,1"));
+        assert!(h.console_logs.iter().any(|l| l.message == "clip_read=denied_no_gesture"));
+        assert!(h.console_logs.iter().any(|l| l.message == "clip_after=denied"));
+        assert!(h.console_logs.iter().any(|l| l.message == "wgpu=ok"));
     }
 }

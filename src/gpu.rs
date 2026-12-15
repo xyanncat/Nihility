@@ -11,6 +11,8 @@ pub const MAX_GL_DIM: usize = 1920;
 pub const MAX_GL_BUFFERS: usize = 64;
 pub const MAX_GL_VERTICES: usize = 32_768;
 pub const MAX_GLSL_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_GLSL_BRACE_DEPTH: usize = 24;
+pub const MAX_GPU_BUFFER_FLOATS: usize = 3072;
 pub const MAX_GL_SHADERS: usize = 32;
 pub const MAX_GL_PROGRAMS: usize = 16;
 
@@ -106,7 +108,7 @@ fn check_glsl_static_bounds(src: &str) -> Result<(), String> {
             depth -= 1;
         }
     }
-    if max_depth > 24 || depth != 0 {
+    if max_depth as usize > MAX_GLSL_BRACE_DEPTH || depth != 0 {
         return Err("GLSL nesting depth exceeds cap or unbalanced braces".to_string());
     }
     let loop_kw = src.matches("for").count() + src.matches("while").count();
@@ -954,6 +956,403 @@ fn rasterize_triangle_rgba_depth(
                 }
                 plot_pixel(rgba, w, h, px, py, col);
             }
+        }
+    }
+}
+
+/// Compile and validate a WGSL shader module for WebGPU using `naga::front::wgsl` + strict bounds.
+pub fn validate_wgsl_shader(src: &str) -> Result<String, String> {
+    if src.len() > MAX_GLSL_SHADER_BYTES {
+        return Err("WGSL shader exceeds 64 KiB cap".to_string());
+    }
+    let mut brace_depth = 0usize;
+    let mut max_depth = 0usize;
+    for ch in src.chars() {
+        if ch == '{' {
+            brace_depth += 1;
+            max_depth = max_depth.max(brace_depth);
+        } else if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+    }
+    if max_depth > MAX_GLSL_BRACE_DEPTH {
+        return Err("WGSL shader exceeds maximum nesting depth (24)".to_string());
+    }
+    let module = naga::front::wgsl::parse_str(src)
+        .map_err(|e| format!("WGSL parse error: {}", e.emit_to_string(src)))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    validator
+        .validate(&module)
+        .map_err(|e| format!("WGSL validation error: {e:?}"))?;
+    Ok("validated".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuShader {
+    pub valid: bool,
+    pub log: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuPipeline {
+    pub vertex_shader: i32,
+    pub fragment_shader: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuState {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub shaders: HashMap<i32, WebGpuShader>,
+    pub pipelines: HashMap<i32, WebGpuPipeline>,
+    pub buffers: HashMap<i32, Vec<f32>>,
+    pub next_id: i32,
+    pub clear_rgba: [f32; 4],
+}
+
+impl WebGpuState {
+    pub fn new(width: usize, height: usize) -> Self {
+        let w = width.clamp(1, MAX_GL_DIM);
+        let h = height.clamp(1, MAX_GL_DIM);
+        Self {
+            width: w,
+            height: h,
+            rgba: vec![0; w * h * 4],
+            shaders: HashMap::new(),
+            pipelines: HashMap::new(),
+            buffers: HashMap::new(),
+            next_id: 1,
+            clear_rgba: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    pub fn create_shader_module(&mut self, code: &str) -> (i32, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        match validate_wgsl_shader(code) {
+            Ok(_) => {
+                self.shaders.insert(
+                    id,
+                    WebGpuShader {
+                        valid: true,
+                        log: String::new(),
+                    },
+                );
+                (id, String::new())
+            }
+            Err(err) => {
+                self.shaders.insert(
+                    id,
+                    WebGpuShader {
+                        valid: false,
+                        log: err.clone(),
+                    },
+                );
+                (id, err)
+            }
+        }
+    }
+
+    pub fn create_buffer(&mut self, data: Vec<f32>) -> i32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let capped = data.into_iter().take(MAX_GL_VERTICES * 6).collect();
+        self.buffers.insert(id, capped);
+        id
+    }
+
+    pub fn create_render_pipeline(&mut self, vs_id: i32, fs_id: i32) -> i32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pipelines.insert(
+            id,
+            WebGpuPipeline {
+                vertex_shader: vs_id,
+                fragment_shader: fs_id,
+            },
+        );
+        id
+    }
+
+    pub fn execute_pass(
+        &mut self,
+        clear_rgba: [f32; 4],
+        pipeline_id: i32,
+        buffer_id: i32,
+        vertex_count: usize,
+        tint: [f32; 4],
+    ) {
+        self.clear_rgba = clear_rgba;
+        let cr = (clear_rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cg = (clear_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cb = (clear_rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ca = (clear_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        for px in self.rgba.chunks_exact_mut(4) {
+            px[0] = cr;
+            px[1] = cg;
+            px[2] = cb;
+            px[3] = ca;
+        }
+        let pipeline_ok = self.pipelines.get(&pipeline_id).is_some_and(|p| {
+            self.shaders.get(&p.vertex_shader).is_some_and(|s| s.valid)
+                && self.shaders.get(&p.fragment_shader).is_some_and(|s| s.valid)
+        });
+        if !pipeline_ok {
+            return;
+        }
+        if let Some(verts) = self.buffers.get(&buffer_id) {
+            let max_v = (verts.len() / 2).min(vertex_count).min(512 * 3);
+            let tris = max_v / 3;
+            let col = [
+                (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            for t in 0..tris {
+                let b = t * 6;
+                if b + 5 >= verts.len() {
+                    break;
+                }
+                let mut pts = [(0.0f32, 0.0f32); 3];
+                for i in 0..3 {
+                    let nx = verts[b + i * 2];
+                    let ny = verts[b + i * 2 + 1];
+                    pts[i] = (
+                        ((nx + 1.0) * 0.5) * self.width as f32,
+                        ((1.0 - ny) * 0.5) * self.height as f32,
+                    );
+                }
+                rasterize_triangle_rgba_depth(&mut self.rgba, None, self.width, self.height, pts, 0.0, col);
+            }
+        }
+    }
+
+    pub fn to_sprite(&self) -> RgbaSprite {
+        RgbaSprite {
+            width: self.width,
+            height: self.height,
+            rgba: self.rgba.clone(),
+        }
+    }
+}
+
+/// Compile and validate a WGSL shader module for WebGPU using `naga::front::wgsl` + strict bounds.
+pub fn validate_wgsl_shader(src: &str) -> Result<(bool, bool), String> {
+    if src.len() > MAX_GLSL_SOURCE_BYTES {
+        return Err("WGSL shader exceeds 64 KiB cap".to_string());
+    }
+    let mut brace_depth = 0usize;
+    let mut max_depth = 0usize;
+    for ch in src.chars() {
+        if ch == '{' {
+            brace_depth += 1;
+            max_depth = max_depth.max(brace_depth);
+        } else if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+    }
+    if max_depth > MAX_GLSL_BRACE_DEPTH || brace_depth != 0 {
+        return Err("WGSL shader exceeds maximum nesting depth (24) or has unbalanced braces".to_string());
+    }
+    let module = naga::front::wgsl::parse_str(src)
+        .map_err(|e| format!("WGSL parse error: {}", e.emit_to_string(src)))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    validator
+        .validate(&module)
+        .map_err(|e| format!("WGSL validation error: {e:?}"))?;
+    let has_vs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Vertex);
+    let has_fs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Fragment);
+    Ok((has_vs, has_fs))
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuShader {
+    pub valid: bool,
+    pub has_vertex: bool,
+    pub has_fragment: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuPipeline {
+    pub vertex_shader: i32,
+    pub fragment_shader: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebGpuState {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub shaders: HashMap<i32, WebGpuShader>,
+    pub pipelines: HashMap<i32, WebGpuPipeline>,
+    pub buffers: HashMap<i32, Vec<f32>>,
+    pub next_id: i32,
+}
+
+impl WebGpuState {
+    pub fn new(width: usize, height: usize) -> Self {
+        let w = width.clamp(1, MAX_GL_DIM);
+        let h = height.clamp(1, 1080);
+        Self {
+            width: w,
+            height: h,
+            rgba: vec![0; w * h * 4],
+            shaders: HashMap::new(),
+            pipelines: HashMap::new(),
+            buffers: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn create_shader_module(&mut self, code: &str) -> (i32, String) {
+        if self.shaders.len() >= MAX_GL_SHADERS {
+            self.shaders.clear();
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        match validate_wgsl_shader(code) {
+            Ok((has_vertex, has_fragment)) => {
+                self.shaders.insert(
+                    id,
+                    WebGpuShader {
+                        valid: true,
+                        has_vertex,
+                        has_fragment,
+                    },
+                );
+                (id, String::new())
+            }
+            Err(err) => {
+                self.shaders.insert(
+                    id,
+                    WebGpuShader {
+                        valid: false,
+                        has_vertex: false,
+                        has_fragment: false,
+                    },
+                );
+                (id, err)
+            }
+        }
+    }
+
+    pub fn create_buffer(&mut self, data: Vec<f32>) -> i32 {
+        if self.buffers.len() >= MAX_GL_BUFFERS {
+            self.buffers.clear();
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let capped = data.into_iter().take(MAX_GPU_BUFFER_FLOATS).collect();
+        self.buffers.insert(id, capped);
+        id
+    }
+
+    pub fn create_render_pipeline(&mut self, vs_id: i32, fs_id: i32) -> Result<i32, String> {
+        let vs_ok = self
+            .shaders
+            .get(&vs_id)
+            .is_some_and(|s| s.valid && s.has_vertex);
+        let fs_ok = self
+            .shaders
+            .get(&fs_id)
+            .is_some_and(|s| s.valid && s.has_fragment);
+        if !vs_ok || !fs_ok {
+            return Err("WebGPU render pipeline requires valid @vertex and @fragment shaders".to_string());
+        }
+        if self.pipelines.len() >= MAX_GL_PROGRAMS {
+            self.pipelines.clear();
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.pipelines.insert(
+            id,
+            WebGpuPipeline {
+                vertex_shader: vs_id,
+                fragment_shader: fs_id,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn execute_pass(
+        &mut self,
+        clear_rgba: [f32; 4],
+        pipeline_id: i32,
+        buffer_id: i32,
+        vertex_count: usize,
+        tint: [f32; 4],
+    ) {
+        let cr = (clear_rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cg = (clear_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cb = (clear_rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ca = (clear_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        for px in self.rgba.chunks_exact_mut(4) {
+            px[0] = cr;
+            px[1] = cg;
+            px[2] = cb;
+            px[3] = ca;
+        }
+        let pipeline_ok = self.pipelines.get(&pipeline_id).is_some_and(|p| {
+            self.shaders.get(&p.vertex_shader).is_some_and(|s| s.valid && s.has_vertex)
+                && self.shaders.get(&p.fragment_shader).is_some_and(|s| s.valid && s.has_fragment)
+        });
+        if !pipeline_ok {
+            return;
+        }
+        if let Some(verts) = self.buffers.get(&buffer_id) {
+            let max_v = (verts.len() / 2).min(vertex_count).min(512 * 3);
+            let tris = max_v / 3;
+            let col = [
+                (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (tint[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            for t in 0..tris {
+                let b = t * 6;
+                if b + 5 >= verts.len() {
+                    break;
+                }
+                let mut pts = [(0.0f32, 0.0f32); 3];
+                let mut valid = true;
+                for i in 0..3 {
+                    let nx = verts[b + i * 2];
+                    let ny = verts[b + i * 2 + 1];
+                    if !nx.is_finite() || !ny.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    pts[i] = (
+                        ((nx + 1.0) * 0.5) * self.width as f32,
+                        ((1.0 - ny) * 0.5) * self.height as f32,
+                    );
+                }
+                if valid {
+                    rasterize_triangle_rgba_depth(&mut self.rgba, None, self.width, self.height, pts, 0.0, col);
+                }
+            }
+        }
+    }
+
+    pub fn to_sprite(&self) -> RgbaSprite {
+        RgbaSprite {
+            width: self.width,
+            height: self.height,
+            rgba: self.rgba.clone(),
         }
     }
 }

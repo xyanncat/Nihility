@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
-pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -1272,58 +1272,153 @@ fn fetch_http_bytes_with_range(
         let is_top_level_get = is_top_level && method == "GET";
         let cookie_hdr = local_jar.cookie_header_for(&current_url, same_site, is_top_level_get);
 
-        let mut resp = match method.as_str() {
-            "POST" | "PUT" | "PATCH" => {
-                let mut req = match method.as_str() {
-                    "PUT" => agent.put(current_url.as_str()),
-                    "PATCH" => agent.patch(current_url.as_str()),
-                    _ => agent.post(current_url.as_str()),
+        // Attempt direct multiplexed HTTP/3 (QUIC) or HTTP/2 using pinned DoH IP when eligible.
+        let mut h23_response = None;
+        let net_pol = get_net_policy();
+        if net_pol.proxy == ProxyMode::Direct
+            && current_url.scheme() == "https"
+            && range_header.is_none()
+            && !allow_download
+        {
+            if let Some(host) = current_url.host_str() {
+                let port = current_url.port_or_known_default().unwrap_or(443);
+                if let Ok(ips) = resolve_ips_checked(net_pol.doh, host, port, origin_is_private) {
+                    if let Some(&pinned_ip) = ips.first() {
+                        let mut req_hdrs = vec![("accept".to_string(), accept_header.to_string())];
+                        if matches!(method.as_str(), "POST" | "PUT" | "PATCH")
+                            && !has_custom_ct
+                            && !had_cross_origin_redirect
+                        {
+                            req_hdrs.push((
+                                "content-type".to_string(),
+                                "application/x-www-form-urlencoded".to_string(),
+                            ));
+                        }
+                        req_hdrs.extend(active_headers.clone());
+                        if let Some(c) = &cookie_hdr {
+                            req_hdrs.push(("cookie".to_string(), c.clone()));
+                        }
+                        let body_bytes = if method == "HEAD" {
+                            None
+                        } else {
+                            post_body.as_deref().map(str::as_bytes)
+                        };
+                        if let Some(res) = crate::transport::fetch_direct_h3_or_h2(
+                            pinned_ip,
+                            &current_url,
+                            &method,
+                            &req_hdrs,
+                            body_bytes,
+                            max_bytes,
+                            Duration::from_secs(12),
+                        ) {
+                            h23_response = Some(res?);
+                        }
+                    }
                 }
-                .header("User-Agent", "Nihility/2.2 (Private; Rust)")
-                .header("Accept", accept_header);
-                if !has_custom_ct {
-                    req = req.header("Content-Type", "application/x-www-form-urlencoded");
-                }
-                for (k, v) in &active_headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                if let Some(c) = &cookie_hdr {
-                    req = req.header("Cookie", c);
-                }
-                req.send(post_body.as_deref().unwrap_or(""))
-                    .map_err(|e| format!("Network error sending {method} to {current_url}: {e}"))?
-            }
-            _ => {
-                let mut req = match method.as_str() {
-                    "HEAD" => agent.head(current_url.as_str()),
-                    "DELETE" => agent.delete(current_url.as_str()),
-                    "OPTIONS" => agent.options(current_url.as_str()),
-                    _ => agent.get(current_url.as_str()),
-                }
-                .header("User-Agent", "Nihility/2.2 (Private; Rust)")
-                .header("Accept", accept_header);
-                for (k, v) in &active_headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                if let Some(range) = range_header {
-                    req = req.header("Range", range);
-                }
-                if let Some(c) = &cookie_hdr {
-                    req = req.header("Cookie", c);
-                }
-                req.call()
-                    .map_err(|e| format!("Network error fetching {current_url}: {e}"))?
-            }
-        };
-
-        for val in resp.headers().get_all("set-cookie") {
-            if let Ok(raw_cookie) = val.to_str() {
-                local_jar.store_set_cookie(&current_url, raw_cookie);
-                collected_cookies.push((current_url.clone(), raw_cookie.to_string()));
             }
         }
 
-        let status = resp.status().as_u16();
+        let (status, raw_headers, pre_read_body) = if let Some(tr) = h23_response {
+            (tr.status, tr.headers, Some(tr.body))
+        } else {
+            let mut resp = match method.as_str() {
+                "POST" | "PUT" | "PATCH" => {
+                    let mut req = match method.as_str() {
+                        "PUT" => agent.put(current_url.as_str()),
+                        "PATCH" => agent.patch(current_url.as_str()),
+                        _ => agent.post(current_url.as_str()),
+                    }
+                    .header("User-Agent", "Nihility/2.3 (Private; Rust)")
+                    .header("Accept", accept_header);
+                    if !has_custom_ct && !had_cross_origin_redirect {
+                        req = req.header("Content-Type", "application/x-www-form-urlencoded");
+                    }
+                    for (k, v) in &active_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if let Some(c) = &cookie_hdr {
+                        req = req.header("Cookie", c);
+                    }
+                    req.send(post_body.as_deref().unwrap_or(""))
+                        .map_err(|e| format!("Network error sending {method} to {current_url}: {e}"))?
+                }
+                _ => {
+                    let mut req = match method.as_str() {
+                        "HEAD" => agent.head(current_url.as_str()),
+                        "DELETE" => agent.delete(current_url.as_str()),
+                        "OPTIONS" => agent.options(current_url.as_str()),
+                        _ => agent.get(current_url.as_str()),
+                    }
+                    .header("User-Agent", "Nihility/2.3 (Private; Rust)")
+                    .header("Accept", accept_header);
+                    for (k, v) in &active_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if let Some(range) = range_header {
+                        req = req.header("Range", range);
+                    }
+                    if let Some(c) = &cookie_hdr {
+                        req = req.header("Cookie", c);
+                    }
+                    req.call()
+                        .map_err(|e| format!("Network error fetching {current_url}: {e}"))?
+                }
+            };
+            let st = resp.status().as_u16();
+            let mut hdrs = Vec::new();
+            for (k, v) in resp.headers() {
+                if let Ok(vs) = v.to_str() {
+                    let kl = k.as_str().to_ascii_lowercase();
+                    if kl == "alt-svc"
+                        && current_url.scheme() == "https"
+                        && net_pol.proxy == ProxyMode::Direct
+                    {
+                        if let Some(h) = current_url.host_str() {
+                            crate::transport::record_alt_svc_h3(
+                                h,
+                                current_url.port_or_known_default().unwrap_or(443),
+                                vs,
+                            );
+                        }
+                    }
+                    hdrs.push((kl, vs.to_string()));
+                }
+            }
+            let effective_limit = if allow_download
+                && should_offer_download(
+                    hdrs.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()),
+                    hdrs.iter()
+                        .find(|(k, _)| k == "content-disposition")
+                        .map(|(_, v)| v.as_str()),
+                ) {
+                MAX_DOWNLOAD_BYTES
+            } else {
+                max_bytes
+            };
+            let body_opt = if matches!(st, 301 | 302 | 303 | 307 | 308) || method == "HEAD" {
+                Some(Vec::new())
+            } else {
+                Some(
+                    resp.body_mut()
+                        .with_config()
+                        .limit(effective_limit as u64)
+                        .read_to_vec()
+                        .map_err(|e| {
+                            format!("Failed to read response body (max {effective_limit} bytes): {e}")
+                        })?,
+                )
+            };
+            (st, hdrs, body_opt)
+        };
+
+        for (k, val_str) in &raw_headers {
+            if k == "set-cookie" {
+                local_jar.store_set_cookie(&current_url, val_str);
+                collected_cookies.push((current_url.clone(), val_str.clone()));
+            }
+        }
+
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if is_cors_preflight {
                 return Ok(Err((
@@ -1336,17 +1431,25 @@ fn fetch_http_bytes_with_range(
             if hop == MAX_REDIRECTS {
                 return Err(format!("Too many redirects fetching {initial_url}"));
             }
-            let Some(location) = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-            else {
-                return Err(format!("Redirect response ({status}) missing Location header"));
+            let mut locs = raw_headers
+                .iter()
+                .filter(|(k, _)| k == "location")
+                .map(|(_, v)| v.as_str());
+            let (Some(location), None) = (locs.next(), locs.next()) else {
+                return Err(format!("Redirect response ({status}) missing or duplicate Location header"));
             };
             let next_url = current_url
                 .join(location.trim())
                 .map_err(|e| format!("Invalid redirect URL: {e}"))?;
             if next_url.origin() != current_url.origin() || next_url.origin() != initial_url.origin() {
+                if matches!(status, 307 | 308) && needs_cors_preflight(&method, &active_headers) {
+                    return Ok(Err((
+                        next_url,
+                        BlockReason::UnsafeOriginTransition(
+                            "Cross-origin redirect blocked for preflighted method/headers".to_string(),
+                        ),
+                    )));
+                }
                 had_cross_origin_redirect = true;
                 active_headers.retain(|(k, v)| {
                     !k.eq_ignore_ascii_case("authorization")
@@ -1356,11 +1459,12 @@ fn fetch_http_bytes_with_range(
             if let Err(reason) = checker.check_url_with_loopback(&next_url, allow_loopback) {
                 return Ok(Err((next_url, reason)));
             }
-            if !origin_is_private && is_private_or_loopback_host(next_url.host_str()) {
+            let allowed_dest = is_loopback_host(next_url.host_str()) && allow_loopback;
+            if !allowed_dest && is_private_or_loopback_host(next_url.host_str()) {
                 return Ok(Err((
                     next_url,
                     BlockReason::UnsafeOriginTransition(
-                        "public origin cannot redirect to private/loopback host".to_string(),
+                        "redirect to private/link-local host blocked".to_string(),
                     ),
                 )));
             }
@@ -1381,70 +1485,45 @@ fn fetch_http_bytes_with_range(
             continue;
         }
 
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let content_disposition = resp
-            .headers()
-            .get("content-disposition")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let content_type = raw_headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.clone());
+        let content_disposition = raw_headers
+            .iter()
+            .find(|(k, _)| k == "content-disposition")
+            .map(|(_, v)| v.clone());
         let access_control_allow_origin = {
-            let mut vals = resp.headers().get_all("access-control-allow-origin").into_iter();
-            match (vals.next(), vals.next()) {
-                (Some(first), None) => match first.to_str() {
-                    Ok(s) => Some(s.trim().to_string()),
-                    Err(_) => Some("\x00INVALID_ACAO".to_string()),
-                },
+            let mut acao_iter = raw_headers
+                .iter()
+                .filter(|(k, _)| k == "access-control-allow-origin")
+                .map(|(_, v)| v.trim().to_string());
+            match (acao_iter.next(), acao_iter.next()) {
+                (Some(first), None) => Some(first),
                 (Some(_), Some(_)) => Some("\x00INVALID_MULTI_ACAO".to_string()),
                 (None, _) => None,
             }
         };
 
-        let effective_limit = if allow_download
-            && should_offer_download(content_type.as_deref(), content_disposition.as_deref())
-        {
-            MAX_DOWNLOAD_BYTES
-        } else {
-            max_bytes
-        };
-
-        let content_range = resp
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let content_range = raw_headers
+            .iter()
+            .find(|(k, _)| k == "content-range")
+            .map(|(_, v)| v.clone());
+        let etag = raw_headers
+            .iter()
+            .find(|(k, _)| k == "etag")
+            .map(|(_, v)| v.clone());
         let mut safe_headers = Vec::new();
-        for (k, v) in resp.headers() {
+        for (lower_k, val_str) in raw_headers {
             if safe_headers.len() >= 128 {
                 break;
             }
-            let lower_k = k.as_str().to_ascii_lowercase();
             if matches!(lower_k.as_str(), "set-cookie" | "set-cookie2") {
                 continue;
             }
-            if let Ok(val_str) = v.to_str() {
-                safe_headers.push((lower_k, val_str.to_string()));
-            }
+            safe_headers.push((lower_k, val_str));
         }
-        let bytes = if method == "HEAD" {
-            Vec::new()
-        } else {
-            resp.body_mut()
-                .with_config()
-                .limit(effective_limit as u64)
-                .read_to_vec()
-                .map_err(|e| {
-                    format!("Failed to read response body (max {effective_limit} bytes): {e}")
-                })?
-        };
+        let bytes = pre_read_body.unwrap_or_default();
 
         return Ok(Ok(HttpFetchedChunk {
             resource: BinaryResource {
@@ -1555,7 +1634,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v2.2 • ZERO LOGS • ZERO ADS • DoH + TOR + READER READY</p>
+    <p class="badge">NIHILITY ENGINE v2.3 • HTTP/2 + HTTP/3 QUIC • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with encrypted DoH DNS, Tor SOCKS5h routing, wgpu/Naga WebGL shaders, live WebRTC audio/video, streaming media, vector PDF export, WebAssembly limits, DevTools inspector, and Chrome/Brave/Edge/Bitwarden/KeePassXC import.</p>
 

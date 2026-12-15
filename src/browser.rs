@@ -234,6 +234,9 @@ impl TabState {
         if matches!(h.screen_permission, MicPermissionState::Granted(_)) {
             badges.push(CapturePromptKind::Screen.active_badge());
         }
+        if matches!(h.clipboard_read_permission, MicPermissionState::Granted(_)) {
+            badges.push(CapturePromptKind::ClipboardRead.active_badge());
+        }
         badges
     }
 
@@ -1237,6 +1240,7 @@ impl BrowserState {
                         ];
                         self.shield.recent_blocked.clear();
                         crate::doh::clear_doh_cache();
+                        crate::transport::clear_alt_svc_cache();
                         fonts.sync_web_fonts(&[]);
                         let target = Url::parse("about:nihility").unwrap();
                         self.tabs[tab_idx].current_url = target.clone();
@@ -2138,13 +2142,15 @@ impl BrowserState {
         viewport_h: f32,
     ) {
         let tab_idx = self.active_tab;
-        let dirty = self.tabs[tab_idx]
-            .script
-            .as_mut()
-            .map(|rt| rt.resolve_capture_prompt(allow))
-            .unwrap_or(false);
-        if dirty {
-            self.relayout(fonts, viewport_w, viewport_h);
+        let (dirty, has_logs) = if let Some(rt) = &mut self.tabs[tab_idx].script {
+            let dirty = rt.resolve_capture_prompt(allow);
+            let has_logs = host_has_pending_side_effects(&rt.host().borrow());
+            (dirty, has_logs)
+        } else {
+            (false, false)
+        };
+        if dirty || has_logs {
+            self.sync_script_changes(tab_idx, dirty, fonts, viewport_w, viewport_h);
         }
     }
 

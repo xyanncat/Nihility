@@ -379,6 +379,7 @@ pub enum CapturePromptKind {
     Microphone,
     Camera,
     Screen,
+    ClipboardRead,
 }
 
 impl CapturePromptKind {
@@ -387,6 +388,7 @@ impl CapturePromptKind {
             CapturePromptKind::Microphone => "microphone",
             CapturePromptKind::Camera => "camera",
             CapturePromptKind::Screen => "screen share",
+            CapturePromptKind::ClipboardRead => "clipboard read",
         }
     }
 
@@ -395,6 +397,7 @@ impl CapturePromptKind {
             CapturePromptKind::Microphone => "MIC ON",
             CapturePromptKind::Camera => "CAM ON",
             CapturePromptKind::Screen => "SHARE ON",
+            CapturePromptKind::ClipboardRead => "CLIP ON",
         }
     }
 }

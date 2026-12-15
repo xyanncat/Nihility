@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -16,30 +16,40 @@ arboard = "3"
 argon2 = { version = "0.5", features = ["zeroize", "alloc"] }
 boa_engine = "0.22"
 boa_gc = "0.22"
+bytes = "1"
 cpal = "0.15"
 flate2 = "1"
 fontdb = "0.24"
 fontdue = "0.9"
 getrandom = "0.4"
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 html5ever = "0.39"
+http = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 matroska-demuxer = "0.8"
-naga = { version = "24", features = ["glsl-in", "wgsl-out"] }
+naga = { version = "24", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
 openh264 = { version = "0.6", optional = true }
 opus-decoder = "0.1"
 pollster = "0.4"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rav1d-safe = "0.7"
 resvg = "0.47"
 rodio = { version = "0.20", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rusty-opus = "1"
 serde_json = "1"
 softbuffer = "0.4"
 str0m = { version = "0.14", default-features = false, features = ["rust-crypto"] }
 symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 taffy = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2"
 vp9dec = "0.1"
 wasmi = "2.0"
+webpki-roots = "0.26"
 wgpu = { version = "24", features = ["glsl"] }
 winit = "0.30"
 wuff = "0.2"
