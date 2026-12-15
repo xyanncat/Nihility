@@ -5916,117 +5916,129 @@ const BOOTSTRAP_JS_EXT_SEAL: &str = r##"
     var raw = __get(capTok);
     var parsed = raw ? _JSON_parse(raw) : null;
     var out = _Object_create(null);
-    if (parsed && typeof parsed === 'object') {
-      var ks = _Object_keys(parsed);
-      for (var i = 0; i < ks.length; i++) {
-        __setOwn(out, ks[i], parsed[ks[i]]);
+    if (!parsed || typeof parsed !== 'object') return out;
+    var ks = _Object_keys(parsed);
+    for (var i = 0; i < ks.length; i++) __setOwn(out, ks[i], parsed[ks[i]]);
+    return out;
+  }
+
+  function __cb(fn, val) {
+    if (typeof fn === 'function') _queueMicrotask(function() { fn(val); });
+  }
+
+  function __extGet(capTok, hasStorage, keys, cb) {
+    if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+    var store = __makeNullStore(capTok);
+    var out = _Object_create(null);
+    if (keys === null || keys === undefined) {
+      var allK = _Object_keys(store);
+      for (var i = 0; i < allK.length; i++) __setOwn(out, allK[i], store[allK[i]]);
+    } else if (typeof keys === 'string') {
+      if (_hasOwn.call(store, keys)) __setOwn(out, keys, store[keys]);
+    } else if (_isArray(keys)) {
+      for (var j = 0; j < keys.length; j++) {
+        var ks = String(keys[j]);
+        if (_hasOwn.call(store, ks)) __setOwn(out, ks, store[ks]);
+      }
+    } else if (typeof keys === 'object') {
+      var defK = _Object_keys(keys);
+      for (var m = 0; m < defK.length; m++) {
+        var dk = defK[m];
+        __setOwn(out, dk, _hasOwn.call(store, dk) ? store[dk] : keys[dk]);
       }
     }
-    return out;
+    __cb(cb, out);
+    return _Promise.resolve(out);
+  }
+
+  function __extSet(capTok, hasStorage, items, cb) {
+    if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+    var obj = (items && typeof items === 'object') ? items : {};
+    var ks = _Object_keys(obj);
+    for (var i = 0; i < ks.length; i++) {
+      var j = _JSON_stringify(obj[ks[i]]);
+      __set(capTok, String(ks[i]), j === undefined ? 'null' : j);
+    }
+    __cb(cb, undefined);
+    return _Promise.resolve();
+  }
+
+  function __extRm(capTok, hasStorage, keys, cb) {
+    if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+    var arr = _isArray(keys) ? keys.map(String) : [String(keys)];
+    __rm(capTok, _JSON_stringify(arr));
+    __cb(cb, undefined);
+    return _Promise.resolve();
+  }
+
+  function __extClear(capTok, hasStorage, cb) {
+    if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+    __rm(capTok, '"*"');
+    __cb(cb, undefined);
+    return _Promise.resolve();
+  }
+
+  function __extSend(capTok, msg, cb) {
+    var raw = __send(capTok, _JSON_stringify(msg === undefined ? null : msg));
+    var parsed = null;
+    if (raw !== null && raw !== undefined) {
+      try { parsed = _JSON_parse(raw); } catch (_e) { parsed = raw; }
+    }
+    __cb(cb, parsed);
+    return _Promise.resolve(parsed);
+  }
+
+  function __extTabs(hasTabs, cb) {
+    if (!hasTabs) return _Promise.reject(new Error('Permission tabs/activeTab not granted'));
+    var info = [{ id: 1, active: true, url: location.href, title: document.title }];
+    __cb(cb, info);
+    return _Promise.resolve(info);
+  }
+
+  function __extScript(hasScripting, inj) {
+    if (!hasScripting) return _Promise.reject(new Error('Permission scripting not granted'));
+    if (inj && typeof inj.func === 'function') {
+      return _Promise.resolve([{ result: inj.func.apply(null, _isArray(inj.args) ? inj.args : []) }]);
+    }
+    return _Promise.resolve([]);
+  }
+
+  function __extDnr(capTok, hasDnr, opts) {
+    if (!hasDnr) return _Promise.reject(new Error('Permission declarativeNetRequest not granted'));
+    var rm = (opts && _isArray(opts.removeRuleIds)) ? opts.removeRuleIds : [];
+    var add = (opts && _isArray(opts.addRules)) ? opts.addRules : [];
+    __dnr(capTok, _JSON_stringify(rm), _JSON_stringify(add));
+    return _Promise.resolve();
+  }
+
+  function __mkExtApi(extId, capTok, hasStorage, hasTabs, hasDnr, hasScripting) {
+    var msgListeners = [];
+    return {
+      runtime: {
+        id: extId,
+        getURL: function(p) { return 'nihility-ext://' + extId + '/' + String(p || '').replace(/^\/+/, ''); },
+        onMessage: { addListener: function(fn) { if (typeof fn === 'function') msgListeners.push(fn); } },
+        sendMessage: function(m, c) { return __extSend(capTok, m, c); }
+      },
+      storage: {
+        local: {
+          get: function(k, c) { return __extGet(capTok, hasStorage, k, c); },
+          set: function(it, c) { return __extSet(capTok, hasStorage, it, c); },
+          remove: function(k, c) { return __extRm(capTok, hasStorage, k, c); },
+          clear: function(c) { return __extClear(capTok, hasStorage, c); }
+        }
+      },
+      tabs: { query: function(_q, c) { return __extTabs(hasTabs, c); } },
+      scripting: { executeScript: function(inj) { return __extScript(hasScripting, inj); } },
+      declarativeNetRequest: { updateDynamicRules: function(opts) { return __extDnr(capTok, hasDnr, opts); } }
+    };
   }
 
   _Object_defineProperty(globalThis, '__nih_mk_ext_api', {
     writable: false,
     configurable: false,
     enumerable: false,
-    value: function(extId, capTok, hasStorage, hasTabs, hasDnr, hasScripting) {
-      var msgListeners = [];
-      return {
-        runtime: {
-          id: extId,
-          getURL: function(p) { return 'nihility-ext://' + extId + '/' + String(p || '').replace(/^\/+/, ''); },
-          onMessage: { addListener: function(fn) { if (typeof fn === 'function') msgListeners.push(fn); } },
-          sendMessage: function(msg, cb) {
-            var raw = __send(capTok, _JSON_stringify(msg === undefined ? null : msg));
-            var parsed = null;
-            if (raw !== null && raw !== undefined) { try { parsed = _JSON_parse(raw); } catch (_e) { parsed = raw; } }
-            if (typeof cb === 'function') _queueMicrotask(function() { cb(parsed); });
-            return _Promise.resolve(parsed);
-          }
-        },
-        storage: {
-          local: {
-            get: function(keys, cb) {
-              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
-              var store = __makeNullStore(capTok);
-              var out = _Object_create(null);
-              if (keys === null || keys === undefined) {
-                var allK = _Object_keys(store);
-                for (var i = 0; i < allK.length; i++) __setOwn(out, allK[i], store[allK[i]]);
-              } else if (typeof keys === 'string') {
-                if (_hasOwn.call(store, keys)) __setOwn(out, keys, store[keys]);
-              } else if (_isArray(keys)) {
-                for (var j = 0; j < keys.length; j++) {
-                  var ks = String(keys[j]);
-                  if (_hasOwn.call(store, ks)) __setOwn(out, ks, store[ks]);
-                }
-              } else if (typeof keys === 'object') {
-                var defK = _Object_keys(keys);
-                for (var m = 0; m < defK.length; m++) {
-                  var dk = defK[m];
-                  __setOwn(out, dk, _hasOwn.call(store, dk) ? store[dk] : keys[dk]);
-                }
-              }
-              if (typeof cb === 'function') _queueMicrotask(function() { cb(out); });
-              return _Promise.resolve(out);
-            },
-            set: function(items, cb) {
-              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
-              var obj = (items && typeof items === 'object') ? items : {};
-              var ks = _Object_keys(obj);
-              for (var i = 0; i < ks.length; i++) {
-                var k = ks[i];
-                var j = _JSON_stringify(obj[k]);
-                if (j === undefined) j = 'null';
-                __set(capTok, String(k), j);
-              }
-              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
-              return _Promise.resolve();
-            },
-            remove: function(keys, cb) {
-              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
-              var arr = _isArray(keys) ? keys.map(String) : [String(keys)];
-              __rm(capTok, _JSON_stringify(arr));
-              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
-              return _Promise.resolve();
-            },
-            clear: function(cb) {
-              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
-              __rm(capTok, '"*"');
-              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
-              return _Promise.resolve();
-            }
-          }
-        },
-        tabs: {
-          query: function(_q, cb) {
-            if (!hasTabs) return _Promise.reject(new Error('Permission tabs/activeTab not granted'));
-            var info = [{ id: 1, active: true, url: location.href, title: document.title }];
-            if (typeof cb === 'function') _queueMicrotask(function() { cb(info); });
-            return _Promise.resolve(info);
-          }
-        },
-        scripting: {
-          executeScript: function(inj) {
-            if (!hasScripting) return _Promise.reject(new Error('Permission scripting not granted'));
-            if (inj && typeof inj.func === 'function') {
-              var args = _isArray(inj.args) ? inj.args : [];
-              return _Promise.resolve([{ result: inj.func.apply(null, args) }]);
-            }
-            return _Promise.resolve([]);
-          }
-        },
-        declarativeNetRequest: {
-          updateDynamicRules: function(opts) {
-            if (!hasDnr) return _Promise.reject(new Error('Permission declarativeNetRequest not granted'));
-            var rm = (opts && _isArray(opts.removeRuleIds)) ? opts.removeRuleIds : [];
-            var add = (opts && _isArray(opts.addRules)) ? opts.addRules : [];
-            __dnr(capTok, _JSON_stringify(rm), _JSON_stringify(add));
-            return _Promise.resolve();
-          }
-        }
-      };
-    }
+    value: __mkExtApi
   });
 })();
 "##;
