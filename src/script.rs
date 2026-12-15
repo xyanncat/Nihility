@@ -464,10 +464,6 @@ impl TabScriptRuntime {
         }
     }
 
-    pub fn resolve_mic_prompt(&mut self, allow: bool) -> bool {
-        self.resolve_capture_kind(CapturePromptKind::Microphone, allow)
-    }
-
     pub fn pending_capture_prompt(&self) -> Option<(CapturePromptKind, String)> {
         let h = self.host.borrow();
         if let MicPermissionState::PromptPending(orig) = &h.mic_permission {
@@ -5414,7 +5410,7 @@ mod tests {
             "#,
         );
         assert!(matches!(rt.host().borrow().mic_permission, MicPermissionState::PromptPending(_)));
-        assert!(!rt.resolve_mic_prompt(false));
+        assert!(!rt.resolve_capture_kind(CapturePromptKind::Microphone, false));
         rt.eval_script("console.log('mic1=' + globalThis.__micStatus);");
         assert!(rt.host().borrow().console_logs.iter().any(|l| l.message == "mic1=denied"));
 
@@ -5439,7 +5435,7 @@ mod tests {
             });
             "#,
         );
-        rt2.resolve_mic_prompt(true);
+        rt2.resolve_capture_kind(CapturePromptKind::Microphone, true);
         rt2.eval_script("console.log('8c=' + globalThis.__rtcRes);");
         let h2 = rt2.host().borrow();
         assert!(

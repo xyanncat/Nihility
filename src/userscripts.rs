@@ -9,9 +9,9 @@ pub const MAX_GM_STORAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunAt {
-    DocumentStart,
-    DocumentEnd,
-    DocumentIdle,
+    Start,
+    End,
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,7 @@ impl UserscriptRegistry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get_gm_value(&self, script_id: &str, key: &str) -> Option<String> {
         self.storage
             .get(script_id)
@@ -129,7 +130,7 @@ pub fn parse_userscript(source: &str) -> Result<Userscript, String> {
     let mut matches = Vec::new();
     let mut excludes = Vec::new();
     let mut grants = Vec::new();
-    let mut run_at = RunAt::DocumentEnd;
+    let mut run_at = RunAt::End;
 
     for raw in source.lines() {
         let line = raw.trim();
@@ -166,9 +167,9 @@ pub fn parse_userscript(source: &str) -> Result<Userscript, String> {
             "grant" => grants.push(val.to_string()),
             "run-at" => {
                 run_at = match val {
-                    "document-start" => RunAt::DocumentStart,
-                    "document-idle" => RunAt::DocumentIdle,
-                    _ => RunAt::DocumentEnd,
+                    "document-start" => RunAt::Start,
+                    "document-idle" => RunAt::Idle,
+                    _ => RunAt::End,
                 };
             }
             _ => {}
@@ -369,15 +370,15 @@ GM_addStyle('body { color: #eee; }');
 "#;
         let mut reg = UserscriptRegistry::default();
         let id = reg.add_from_source(src).unwrap();
-        let s = &reg.scripts[0];
+        let s = reg.scripts[0].clone();
         assert!(s.matches_url(&Url::parse("https://github.com/xyanncat/Nihility").unwrap()));
         assert!(!s.matches_url(&Url::parse("https://gist.github.com/test").unwrap()));
         assert!(!s.matches_url(&Url::parse("about:shield").unwrap()));
-        assert!(validate_gm_xhr_target(s, &ShieldPolicy::default(), "https://example.com").is_err());
+        assert!(validate_gm_xhr_target(&s, &ShieldPolicy::default(), "https://example.com").is_err());
 
         reg.set_gm_value(&id, "k", "v").unwrap();
         assert_eq!(reg.get_gm_value(&id, "k").as_deref(), Some("v"));
-        let wrapped = wrap_userscript_invocation(s, reg.storage.get(&id).unwrap(), "tok-test");
+        let wrapped = wrap_userscript_invocation(&s, reg.storage.get(&id).unwrap(), "tok-test");
         assert!(wrapped.contains("GM_addStyle"));
         assert!(wrapped.contains("Object.create(null)"));
     }

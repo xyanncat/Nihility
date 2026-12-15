@@ -215,14 +215,6 @@ impl TabState {
         self.history_index.map(|i| i > 0).unwrap_or(false)
     }
 
-    pub fn pending_mic_prompt_origin(&self) -> Option<String> {
-        let rt = self.script.as_ref()?;
-        match &rt.host().borrow().mic_permission {
-            MicPermissionState::PromptPending(origin) => Some(origin.clone()),
-            _ => None,
-        }
-    }
-
     pub fn pending_capture_prompt(&self) -> Option<(CapturePromptKind, String)> {
         self.script.as_ref()?.pending_capture_prompt()
     }
@@ -243,13 +235,6 @@ impl TabState {
             badges.push(CapturePromptKind::Screen.active_badge());
         }
         badges
-    }
-
-    pub fn is_mic_active(&self) -> bool {
-        let Some(rt) = self.script.as_ref() else {
-            return false;
-        };
-        matches!(rt.host().borrow().mic_permission, MicPermissionState::Granted(_))
     }
 
     pub fn can_go_forward(&self) -> bool {
@@ -2145,16 +2130,6 @@ impl BrowserState {
         self.relayout(fonts, viewport_w, viewport_h);
     }
 
-    pub fn resolve_mic_prompt(
-        &mut self,
-        allow: bool,
-        fonts: &FontEngine,
-        viewport_w: f32,
-        viewport_h: f32,
-    ) {
-        self.resolve_capture_prompt(allow, fonts, viewport_w, viewport_h);
-    }
-
     pub fn resolve_capture_prompt(
         &mut self,
         allow: bool,
@@ -2598,7 +2573,7 @@ impl BrowserState {
                         let mut e_list = Vec::new();
                         for sc in reg.matching_scripts(&final_url) {
                             let stored = reg.storage.get(&sc.id).cloned().unwrap_or_default();
-                            if sc.run_at == crate::userscripts::RunAt::DocumentStart {
+                            if sc.run_at == crate::userscripts::RunAt::Start {
                                 s_list.push((sc, stored));
                             } else {
                                 e_list.push((sc, stored));

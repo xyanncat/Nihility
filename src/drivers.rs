@@ -927,7 +927,7 @@ impl H264EncoderSession {
     }
 }
 
-/// Encode an RGBA frame into an H.264 Annex-B packet (`openh264` under `--features h264`, or pure-Rust I_PCM).
+#[cfg(test)]
 pub fn encode_rgba_frame_to_h264(sprite: &RgbaSprite) -> Vec<u8> {
     H264EncoderSession::new().encode(sprite)
 }
