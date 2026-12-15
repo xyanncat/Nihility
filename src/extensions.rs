@@ -1,7 +1,8 @@
+use crate::dom::{parse_html, Document, NodeData, NodeId};
 use crate::net::read_file_bounded;
-use crate::shield::{escape_html, load_custom_filterlist_text};
+use crate::shield::{escape_html, set_extension_dnr_engines, ExtensionDnrScope, FilterEngine};
 use crate::userscripts::match_pattern;
-use boa_engine::{js_string, Context, JsResult, JsValue, NativeFunction, Source};
+use boa_engine::{Context, Source};
 use flate2::read::DeflateDecoder;
 use std::collections::HashMap;
 use std::io::Read;
@@ -14,6 +15,8 @@ pub const MAX_EXTENSION_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EXTENSION_UNPACKED_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXTENSION_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_EXTENSION_FILES: usize = 256;
+pub const MAX_EXTENSION_DIRS: usize = 64;
+pub const MAX_EXTENSION_DIR_DEPTH: usize = 16;
 pub const MAX_EXT_STORAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,26 +65,6 @@ impl ExtensionPackage {
         self.manifest.permissions.iter().any(|p| p == perm)
     }
 
-    pub fn has_tabs_access(&self) -> bool {
-        self.has_permission("tabs") || self.has_permission("activeTab")
-    }
-
-    pub fn has_scripting_access(&self) -> bool {
-        self.has_permission("scripting")
-    }
-
-    pub fn allows_host(&self, url: &Url) -> bool {
-        if !matches!(url.scheme(), "http" | "https") {
-            return false;
-        }
-        let s = url.as_str();
-        self.manifest
-            .host_permissions
-            .iter()
-            .chain(self.manifest.permissions.iter())
-            .any(|p| is_host_pattern(p) && match_pattern(p, url, s))
-    }
-
     pub fn read_text_file(&self, rel_path: &str) -> Option<String> {
         let norm = normalize_ext_rel_path(rel_path).ok()?;
         let bytes = self.files.get(&norm)?;
@@ -91,20 +74,31 @@ impl ExtensionPackage {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    pub fn combined_dnr_filterlist(&self) -> String {
-        if !self.enabled {
-            return String::new();
+    pub fn build_isolated_dnr_scope(&self) -> Option<ExtensionDnrScope> {
+        if !self.enabled || (self.dnr_static_rules.is_empty() && self.dnr_dynamic_rules.is_empty()) {
+            return None;
         }
-        let mut out = String::new();
+        let has_unscoped = self.has_permission("declarativeNetRequest");
+        let has_host_scoped = self.has_permission("declarativeNetRequestWithHostAccess");
+        if !has_unscoped && !has_host_scoped {
+            return None;
+        }
+        let mut engine = FilterEngine::default();
+        let mut lines = String::new();
         for (_, rule) in &self.dnr_static_rules {
-            out.push_str(rule);
-            out.push('\n');
+            lines.push_str(rule);
+            lines.push('\n');
         }
         for rule in self.dnr_dynamic_rules.values() {
-            out.push_str(rule);
-            out.push('\n');
+            lines.push_str(rule);
+            lines.push('\n');
         }
-        out
+        engine.ingest_list(&lines);
+        Some(ExtensionDnrScope {
+            host_scoped_only: !has_unscoped && has_host_scoped,
+            host_patterns: self.manifest.host_permissions.clone(),
+            engine,
+        })
     }
 }
 
@@ -123,6 +117,23 @@ pub struct MatchedContentBundle {
 }
 
 impl ExtensionRegistry {
+    pub fn sync_dnr_to_shield(&self) {
+        let scopes = self
+            .extensions
+            .iter()
+            .filter_map(ExtensionPackage::build_isolated_dnr_scope)
+            .collect();
+        set_extension_dnr_engines(scopes);
+    }
+
+    pub fn clear_runtime_session(&mut self) {
+        self.storage.clear();
+        for ext in &mut self.extensions {
+            ext.dnr_dynamic_rules.clear();
+        }
+        self.sync_dnr_to_shield();
+    }
+
     pub fn load_from_archive_bytes(&mut self, raw: &[u8]) -> Result<String, String> {
         if raw.len() > MAX_EXTENSION_ARCHIVE_BYTES {
             return Err("Extension archive exceeds 16 MiB cap".to_string());
@@ -149,6 +160,22 @@ impl ExtensionRegistry {
     ) -> Result<String, String> {
         if self.extensions.len() >= MAX_EXTENSIONS {
             return Err("Extension limit (32) exceeded".to_string());
+        }
+        if files.len() > MAX_EXTENSION_FILES {
+            return Err("Extension exceeds 256 file cap".to_string());
+        }
+        let mut total_size = 0usize;
+        for (path, data) in &files {
+            normalize_ext_rel_path(path)?;
+            if data.len() > MAX_EXTENSION_FILE_BYTES {
+                return Err(format!("Extension file {path} exceeds 2 MiB limit"));
+            }
+            total_size = total_size
+                .checked_add(data.len())
+                .ok_or_else(|| "Extension size overflow".to_string())?;
+            if total_size > MAX_EXTENSION_UNPACKED_BYTES {
+                return Err("Extension exceeds 8 MiB unpacked cap".to_string());
+            }
         }
         let manifest_bytes = files
             .get("manifest.json")
@@ -190,23 +217,15 @@ impl ExtensionRegistry {
             dnr_static_rules,
             dnr_dynamic_rules: HashMap::new(),
         };
-        let dnr_text = pkg.combined_dnr_filterlist();
         self.extensions.push(pkg);
-        if !dnr_text.is_empty() {
-            load_custom_filterlist_text(&dnr_text);
-        }
+        self.sync_dnr_to_shield();
         Ok(id)
     }
 
     pub fn toggle(&mut self, id: &str) -> bool {
         if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == id) {
             ext.enabled = !ext.enabled;
-            if ext.enabled {
-                let dnr = ext.combined_dnr_filterlist();
-                if !dnr.is_empty() {
-                    load_custom_filterlist_text(&dnr);
-                }
-            }
+            self.sync_dnr_to_shield();
             return true;
         }
         false
@@ -216,7 +235,15 @@ impl ExtensionRegistry {
         let before = self.extensions.len();
         self.extensions.retain(|e| e.id != id);
         self.storage.remove(id);
-        self.extensions.len() != before
+        let removed = self.extensions.len() != before;
+        if removed {
+            self.sync_dnr_to_shield();
+        }
+        removed
+    }
+
+    pub fn is_enabled(&self, ext_id: &str) -> bool {
+        self.extensions.iter().any(|e| e.id == ext_id && e.enabled)
     }
 
     pub fn set_storage_value(
@@ -225,16 +252,22 @@ impl ExtensionRegistry {
         key: &str,
         value_json: &str,
     ) -> Result<(), String> {
+        if !self.is_enabled(ext_id) {
+            return Err("Extension is disabled or uninstalled".to_string());
+        }
         if key.is_empty() || key.len() > 256 {
             return Err("Invalid extension storage key length".to_string());
         }
         let store = self.storage.entry(ext_id.to_string()).or_default();
         let current_bytes: usize = store.iter().map(|(k, v)| k.len() + v.len()).sum();
-        let old_len = store
-            .get(key)
-            .map(|v| key.len() + v.len())
-            .unwrap_or(0);
-        let new_total = current_bytes - old_len + key.len() + value_json.len();
+        let old_len = store.get(key).map(|v| key.len() + v.len()).unwrap_or(0);
+        let entry_bytes = key
+            .len()
+            .checked_add(value_json.len())
+            .ok_or_else(|| "Storage entry size overflow".to_string())?;
+        let new_total = (current_bytes - old_len)
+            .checked_add(entry_bytes)
+            .ok_or_else(|| "Storage total overflow".to_string())?;
         if new_total > MAX_EXT_STORAGE_BYTES {
             return Err("chrome.storage.local 4 MiB quota exceeded".to_string());
         }
@@ -242,15 +275,50 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    pub fn remove_storage_keys(&mut self, ext_id: &str, keys: &[String]) {
+    pub fn get_storage_json(&self, ext_id: &str) -> Result<String, String> {
+        if !self.is_enabled(ext_id) {
+            return Err("Extension is disabled or uninstalled".to_string());
+        }
+        let mut s = String::from("{");
+        if let Some(store) = self.storage.get(ext_id) {
+            for (idx, (k, v)) in store.iter().enumerate() {
+                if idx > 0 {
+                    s.push(',');
+                }
+                let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                let vj = if serde_json::from_str::<serde_json::Value>(v).is_ok() {
+                    v.as_str()
+                } else {
+                    "null"
+                };
+                s.push_str(&format!("{kj}:{vj}"));
+            }
+        }
+        s.push('}');
+        Ok(s)
+    }
+
+    pub fn remove_storage_keys(&mut self, ext_id: &str, keys: &[String]) -> Result<(), String> {
+        if !self.is_enabled(ext_id) {
+            return Err("Extension is disabled or uninstalled".to_string());
+        }
         if let Some(store) = self.storage.get_mut(ext_id) {
             for k in keys {
                 store.remove(k);
             }
         }
+        Ok(())
     }
 
-    pub fn clear_storage(&mut self, ext_id: &str) {
+    pub fn clear_storage(&mut self, ext_id: &str) -> Result<(), String> {
+        if !self.is_enabled(ext_id) {
+            return Err("Extension is disabled or uninstalled".to_string());
+        }
+        self.storage.remove(ext_id);
+        Ok(())
+    }
+
+    pub fn admin_clear_storage(&mut self, ext_id: &str) {
         self.storage.remove(ext_id);
     }
 
@@ -308,12 +376,7 @@ impl ExtensionRegistry {
                     continue;
                 }
                 let perms = ext.manifest.permissions.clone();
-                let item = (
-                    ext.id.clone(),
-                    ext.manifest.name.clone(),
-                    perms,
-                    combined_js,
-                );
+                let item = (ext.id.clone(), ext.manifest.name.clone(), perms, combined_js);
                 match rule.run_at {
                     ExtRunAt::DocumentStart => bundle.start_scripts.push(item),
                     ExtRunAt::DocumentEnd | ExtRunAt::DocumentIdle => bundle.end_scripts.push(item),
@@ -332,6 +395,9 @@ impl ExtensionRegistry {
         let Some(ext) = self.extensions.iter_mut().find(|e| e.id == ext_id) else {
             return Err("Unknown extension".to_string());
         };
+        if !ext.enabled {
+            return Err("Extension is disabled".to_string());
+        }
         if !ext.has_permission("declarativeNetRequest")
             && !ext.has_permission("declarativeNetRequestWithHostAccess")
         {
@@ -341,19 +407,14 @@ impl ExtensionRegistry {
             ext.dnr_dynamic_rules.remove(rid);
         }
         let parsed = parse_dnr_rules_json(add_rules_json);
-        let mut added_text = String::new();
         let count = parsed.len();
         for (id, rule_line) in parsed {
             if ext.dnr_dynamic_rules.len() >= 1024 && !ext.dnr_dynamic_rules.contains_key(&id) {
                 break;
             }
-            added_text.push_str(&rule_line);
-            added_text.push('\n');
             ext.dnr_dynamic_rules.insert(id, rule_line);
         }
-        if ext.enabled && !added_text.is_empty() {
-            load_custom_filterlist_text(&added_text);
-        }
+        self.sync_dnr_to_shield();
         Ok(count)
     }
 
@@ -371,36 +432,100 @@ impl ExtensionRegistry {
         } else {
             ext.manifest.permissions.join(", ")
         };
-        let header = format!(
-            "<div style=\"background:#151926;border-bottom:1px solid #2b3248;padding:8px 12px;font-size:12px;color:#b8c1db;\">Extension Popup: <strong>{}</strong> (v{}) · Permissions: <code>{}</code> · <a style=\"color:#9f8cff;\" href=\"about:extensions\">Back to Extensions</a></div>",
+        let sanitized_body = sanitize_popup_html_body(&raw_html);
+        let html = format!(
+            "<!doctype html><html><head><title>{}</title><style>\
+            body {{ background-color: #0e1017; color: #e4e7f0; padding: 16px 20px; margin: 0; }}\
+            .nih-ext-banner {{ background-color: #151926; border: 1px solid #2b3248; padding: 10px 14px; margin-bottom: 14px; font-size: 13px; color: #b8c1db; }}\
+            a {{ color: #9f8cff; }} code {{ background-color: #202636; padding: 2px 6px; }}\
+            </style></head><body>\
+            <div class=\"nih-ext-banner\">Extension Popup: <strong>{}</strong> (v{}) · Permissions: <code>{}</code> · <a href=\"about:extensions\">Back to Extensions</a></div>\
+            <div class=\"nih-ext-popup-body\">{}</div>\
+            </body></html>",
+            escape_html(&title),
             escape_html(&title),
             escape_html(&ext.manifest.version),
-            escape_html(&perms)
+            escape_html(&perms),
+            sanitized_body
         );
-        let combined = if raw_html.to_ascii_lowercase().contains("<body") {
-            let lower = raw_html.to_ascii_lowercase();
-            if let Some(pos) = lower.find("<body") {
-                if let Some(gt) = raw_html[pos..].find('>') {
-                    let insert_at = pos + gt + 1;
-                    format!(
-                        "{}{}{}",
-                        &raw_html[..insert_at],
-                        header,
-                        &raw_html[insert_at..]
-                    )
-                } else {
-                    format!("{header}{raw_html}")
-                }
-            } else {
-                format!("{header}{raw_html}")
+        Some((title, html))
+    }
+}
+
+fn sanitize_popup_html_body(raw: &str) -> String {
+    let doc = parse_html(raw);
+    let mut out = String::new();
+    if let Some(body) = doc.body_id() {
+        serialize_safe_popup_node(&doc, body, true, 0, &mut out);
+    }
+    out
+}
+
+fn serialize_safe_popup_node(
+    doc: &Document,
+    nid: NodeId,
+    is_root_body: bool,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth > 32 || out.len() > 256 * 1024 {
+        return;
+    }
+    let Some(node) = doc.nodes.get(nid) else {
+        return;
+    };
+    match &node.data {
+        NodeData::Text(t) => out.push_str(&escape_html(t)),
+        NodeData::Element(el) => {
+            if matches!(
+                el.tag.as_str(),
+                "script" | "style" | "form" | "iframe" | "object" | "embed" | "meta" | "link" | "base"
+            ) {
+                return;
             }
-        } else {
-            format!(
-                "<!doctype html><html><head><title>{}</title></head><body style=\"background:#0e1017;color:#e4e7f0;padding:16px;\">{header}{raw_html}</body></html>",
-                escape_html(&title)
-            )
-        };
-        Some((title, combined))
+            if is_root_body {
+                for &ch in &node.children {
+                    serialize_safe_popup_node(doc, ch, false, depth + 1, out);
+                }
+                return;
+            }
+            let safe_tag = match el.tag.as_str() {
+                "div" | "p" | "span" | "h1" | "h2" | "h3" | "h4" | "ul" | "ol" | "li"
+                | "strong" | "b" | "em" | "i" | "code" | "pre" | "br" | "hr" | "a" => el.tag.as_str(),
+                _ => "span",
+            };
+            if safe_tag == "br" || safe_tag == "hr" {
+                out.push('<');
+                out.push_str(safe_tag);
+                out.push('>');
+                return;
+            }
+            out.push('<');
+            out.push_str(safe_tag);
+            if safe_tag == "a" {
+                if let Some(href) = doc.get_attribute(nid, "href") {
+                    if let Ok(parsed) = Url::parse(href.trim()) {
+                        if matches!(parsed.scheme(), "http" | "https") {
+                            out.push_str(" href=\"");
+                            out.push_str(&escape_html(parsed.as_str()));
+                            out.push('"');
+                        }
+                    }
+                }
+            }
+            out.push('>');
+            for &ch in &node.children {
+                serialize_safe_popup_node(doc, ch, false, depth + 1, out);
+            }
+            out.push_str("</");
+            out.push_str(safe_tag);
+            out.push('>');
+        }
+        NodeData::Document => {
+            for &ch in &node.children {
+                serialize_safe_popup_node(doc, ch, false, depth + 1, out);
+            }
+        }
     }
 }
 
@@ -501,15 +626,21 @@ pub fn extract_crx_zip_slice(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 fn read_le_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "ZIP offset overflow reading u16".to_string())?;
     let slice = b
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| "Unexpected EOF reading ZIP u16".to_string())?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_le_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "ZIP offset overflow reading u32".to_string())?;
     let slice = b
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| "Unexpected EOF reading ZIP u32".to_string())?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -523,7 +654,7 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
     for pos in (search_start..=bytes.len() - 22).rev() {
         if &bytes[pos..pos + 4] == b"PK\x05\x06" {
             let comment_len = read_le_u16(bytes, pos + 20)? as usize;
-            if pos + 22 + comment_len == bytes.len() {
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
                 eocd_pos = Some(pos);
                 break;
             }
@@ -538,7 +669,10 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
             "Extension archive exceeds {MAX_EXTENSION_FILES} file limit"
         ));
     }
-    if cd_offset.saturating_add(cd_size) > eocd {
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "Corrupt ZIP central directory offset".to_string())?;
+    if cd_end > eocd {
         return Err("Corrupt ZIP central directory bounds".to_string());
     }
 
@@ -546,7 +680,9 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
     let mut total_unpacked = 0usize;
     let mut cursor = cd_offset;
     for _ in 0..entry_count {
-        if cursor + 46 > cd_offset + cd_size || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+        if cursor.checked_add(46).is_none_or(|end| end > cd_end)
+            || &bytes[cursor..cursor + 4] != b"PK\x01\x02"
+        {
             return Err("Invalid ZIP central directory header".to_string());
         }
         let method = read_le_u16(bytes, cursor + 10)?;
@@ -558,9 +694,14 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
         let local_off = read_le_u32(bytes, cursor + 42)? as usize;
 
         let name_start = cursor + 46;
-        let name_end = name_start + name_len;
-        let next_cursor = name_end + extra_len + comment_len;
-        if next_cursor > cd_offset + cd_size {
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "ZIP name length overflow".to_string())?;
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "ZIP central directory length overflow".to_string())?;
+        if next_cursor > cd_end {
             return Err("ZIP central directory entry truncated".to_string());
         }
         let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
@@ -574,16 +715,25 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
         if uncomp_size > MAX_EXTENSION_FILE_BYTES {
             return Err(format!("Extension file {safe_name} exceeds 2 MiB limit"));
         }
-        if total_unpacked.saturating_add(uncomp_size) > MAX_EXTENSION_UNPACKED_BYTES {
+        if total_unpacked
+            .checked_add(uncomp_size)
+            .is_none_or(|t| t > MAX_EXTENSION_UNPACKED_BYTES)
+        {
             return Err("Extension unpacked size exceeds 8 MiB cap".to_string());
         }
 
-        if local_off + 30 > cd_offset || &bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+        if local_off.checked_add(30).is_none_or(|end| end > cd_offset)
+            || &bytes[local_off..local_off + 4] != b"PK\x03\x04"
+        {
             return Err("Invalid ZIP local file header".to_string());
         }
         let l_name_len = read_le_u16(bytes, local_off + 26)? as usize;
         let l_extra_len = read_le_u16(bytes, local_off + 28)? as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_start = local_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(l_name_len))
+            .and_then(|v| v.checked_add(l_extra_len))
+            .ok_or_else(|| "ZIP local offset overflow".to_string())?;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| "ZIP entry offset overflow".to_string())?;
@@ -592,7 +742,19 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
         }
         let comp_slice = &bytes[data_start..data_end];
         let payload = match method {
-            0 => comp_slice.to_vec(),
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(format!("Mismatched Stored ZIP entry size for {safe_name}"));
+                }
+                if comp_size > MAX_EXTENSION_FILE_BYTES
+                    || total_unpacked
+                        .checked_add(comp_size)
+                        .is_none_or(|t| t > MAX_EXTENSION_UNPACKED_BYTES)
+                {
+                    return Err(format!("Stored ZIP entry exceeds limits for {safe_name}"));
+                }
+                comp_slice.to_vec()
+            }
             8 => {
                 let mut dec = DeflateDecoder::new(comp_slice)
                     .take((MAX_EXTENSION_FILE_BYTES + 1) as u64);
@@ -610,7 +772,9 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
                 ))
             }
         };
-        total_unpacked = total_unpacked.saturating_add(payload.len());
+        total_unpacked = total_unpacked
+            .checked_add(payload.len())
+            .ok_or_else(|| "Extension unpacked size overflow".to_string())?;
         if total_unpacked > MAX_EXTENSION_UNPACKED_BYTES {
             return Err("Extension unpacked size exceeds 8 MiB cap".to_string());
         }
@@ -622,11 +786,16 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String
 fn read_unpacked_extension_dir(root: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| format!("Cannot open extension folder {}: {e}", root.display()))?;
-    let mut stack = vec![(canon_root.clone(), String::new())];
+    let mut stack = vec![(canon_root.clone(), String::new(), 0usize)];
     let mut files = HashMap::new();
+    let mut visited_dirs = 0usize;
     let mut total_bytes = 0usize;
 
-    while let Some((dir_path, rel_prefix)) = stack.pop() {
+    while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+        visited_dirs += 1;
+        if visited_dirs > MAX_EXTENSION_DIRS || depth > MAX_EXTENSION_DIR_DEPTH {
+            return Err("Extension directory structure exceeds traversal cap".to_string());
+        }
         let entries = std::fs::read_dir(&dir_path)
             .map_err(|e| format!("Failed reading {}: {e}", dir_path.display()))?;
         for ent_res in entries {
@@ -646,10 +815,12 @@ fn read_unpacked_extension_dir(root: &Path) -> Result<HashMap<String, Vec<u8>>, 
                 format!("{rel_prefix}/{fname}")
             };
             if meta.is_dir() {
-                let canon_sub = std::fs::canonicalize(ent.path())
-                    .map_err(|e| format!("Subdir canonicalize error: {e}"))?;
-                if canon_sub.starts_with(&canon_root) {
-                    stack.push((canon_sub, rel));
+                if depth + 1 <= MAX_EXTENSION_DIR_DEPTH {
+                    let canon_sub = std::fs::canonicalize(ent.path())
+                        .map_err(|e| format!("Subdir canonicalize error: {e}"))?;
+                    if canon_sub.starts_with(&canon_root) {
+                        stack.push((canon_sub, rel, depth + 1));
+                    }
                 }
                 continue;
             }
@@ -661,7 +832,9 @@ fn read_unpacked_extension_dir(root: &Path) -> Result<HashMap<String, Vec<u8>>, 
             }
             let safe_rel = normalize_ext_rel_path(&rel)?;
             let data = read_file_bounded(&ent.path(), MAX_EXTENSION_FILE_BYTES)?;
-            total_bytes = total_bytes.saturating_add(data.len());
+            total_bytes = total_bytes
+                .checked_add(data.len())
+                .ok_or_else(|| "Unpacked extension size overflow".to_string())?;
             if total_bytes > MAX_EXTENSION_UNPACKED_BYTES {
                 return Err("Unpacked extension exceeds 8 MiB cap".to_string());
             }
@@ -679,7 +852,9 @@ pub fn parse_manifest_json(json_str: &str) -> Result<ExtensionManifest, String> 
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "manifest.json missing integer manifest_version".to_string())?;
     if mv_raw != 2 && mv_raw != 3 {
-        return Err(format!("Unsupported manifest_version {mv_raw} (expected 2 or 3)"));
+        return Err(format!(
+            "Unsupported manifest_version {mv_raw} (expected 2 or 3)"
+        ));
     }
     let name = val
         .get("name")
@@ -788,7 +963,8 @@ pub fn parse_manifest_json(json_str: &str) -> Result<ExtensionManifest, String> 
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let run_at = match cs.get("run_at").and_then(|v| v.as_str()).unwrap_or("document_idle") {
+            let run_at = match cs.get("run_at").and_then(|v| v.as_str()).unwrap_or("document_idle")
+            {
                 "document_start" => ExtRunAt::DocumentStart,
                 "document_end" => ExtRunAt::DocumentEnd,
                 _ => ExtRunAt::DocumentIdle,
@@ -855,7 +1031,7 @@ pub fn parse_dnr_rules_json(json_str: &str) -> Vec<(i64, String)> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in arr.iter().take(2048) {
+    for item in arr.iter().take(1024) {
         let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
             continue;
         };
@@ -927,27 +1103,9 @@ pub fn parse_dnr_rules_json(json_str: &str) -> Vec<(i64, String)> {
 pub fn wrap_extension_content_script(
     ext_id: &str,
     permissions: &[String],
-    stored: &HashMap<String, String>,
     code: &str,
     cap_token: &str,
 ) -> String {
-    let mut store_obj = String::from("{");
-    let mut first = true;
-    for (k, v_json) in stored {
-        if !first {
-            store_obj.push(',');
-        }
-        first = false;
-        let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
-        let safe_val = if serde_json::from_str::<serde_json::Value>(v_json).is_ok() {
-            v_json.as_str()
-        } else {
-            "null"
-        };
-        store_obj.push_str(&format!("{k_json}:{safe_val}"));
-    }
-    store_obj.push('}');
-
     let id_json = serde_json::to_string(ext_id).unwrap_or_else(|_| "\"\"".to_string());
     let cap_json = serde_json::to_string(cap_token).unwrap_or_else(|_| "\"\"".to_string());
     let has_storage = permissions.iter().any(|p| p == "storage");
@@ -958,112 +1116,13 @@ pub fn wrap_extension_content_script(
     let has_scripting = permissions.iter().any(|p| p == "scripting");
 
     format!(
-        r#"(function(chrome, browser) {{
+        r#"(function() {{
+  var api = globalThis.__nih_mk_ext_api({id_json}, {cap_json}, {has_storage}, {has_tabs}, {has_dnr}, {has_scripting});
+  (function(chrome, browser) {{
 {code}
-}})((function() {{
-  var __id = {id_json};
-  var __cap = {cap_json};
-  var __cache = {store_obj};
-  var __msgListeners = [];
-  var api = {{
-    runtime: {{
-      id: __id,
-      getURL: function(p) {{ return 'nihility-ext://' + __id + '/' + String(p || '').replace(/^\/+/, ''); }},
-      onMessage: {{ addListener: function(fn) {{ if (typeof fn === 'function') __msgListeners.push(fn); }} }},
-      sendMessage: function(msg, cb) {{
-        var raw = (typeof __nih_ext_send_bg === 'function') ? __nih_ext_send_bg(__cap, JSON.stringify(msg === undefined ? null : msg)) : null;
-        var parsed = null;
-        if (raw !== null && raw !== undefined) {{ try {{ parsed = JSON.parse(raw); }} catch (_e) {{ parsed = raw; }} }}
-        if (typeof cb === 'function') queueMicrotask(function() {{ cb(parsed); }});
-        return Promise.resolve(parsed);
-      }}
-    }},
-    storage: {{
-      local: {{
-        get: function(keys, cb) {{
-          if (!{has_storage}) return Promise.reject(new Error('Permission storage not granted'));
-          var out = {{}};
-          if (keys === null || keys === undefined) {{
-            Object.keys(__cache).forEach(function(k) {{ out[k] = __cache[k]; }});
-          }} else if (typeof keys === 'string') {{
-            if (Object.prototype.hasOwnProperty.call(__cache, keys)) out[keys] = __cache[keys];
-          }} else if (Array.isArray(keys)) {{
-            keys.forEach(function(k) {{ var ks = String(k); if (Object.prototype.hasOwnProperty.call(__cache, ks)) out[ks] = __cache[ks]; }});
-          }} else if (typeof keys === 'object') {{
-            Object.keys(keys).forEach(function(k) {{ out[k] = Object.prototype.hasOwnProperty.call(__cache, k) ? __cache[k] : keys[k]; }});
-          }}
-          if (typeof cb === 'function') queueMicrotask(function() {{ cb(out); }});
-          return Promise.resolve(out);
-        }},
-        set: function(items, cb) {{
-          if (!{has_storage}) return Promise.reject(new Error('Permission storage not granted'));
-          var obj = (items && typeof items === 'object') ? items : {{}};
-          Object.keys(obj).forEach(function(k) {{
-            var j = JSON.stringify(obj[k]);
-            if (j === undefined) j = 'null';
-            __nih_ext_storage_set(__cap, String(k), j);
-            __cache[k] = JSON.parse(j);
-          }});
-          if (typeof cb === 'function') queueMicrotask(function() {{ cb(); }});
-          return Promise.resolve();
-        }},
-        remove: function(keys, cb) {{
-          if (!{has_storage}) return Promise.reject(new Error('Permission storage not granted'));
-          var arr = Array.isArray(keys) ? keys.map(String) : [String(keys)];
-          arr.forEach(function(k) {{ delete __cache[k]; }});
-          __nih_ext_storage_rm(__cap, JSON.stringify(arr));
-          if (typeof cb === 'function') queueMicrotask(function() {{ cb(); }});
-          return Promise.resolve();
-        }},
-        clear: function(cb) {{
-          if (!{has_storage}) return Promise.reject(new Error('Permission storage not granted'));
-          __cache = {{}};
-          __nih_ext_storage_rm(__cap, '"*"');
-          if (typeof cb === 'function') queueMicrotask(function() {{ cb(); }});
-          return Promise.resolve();
-        }}
-      }}
-    }},
-    tabs: {{
-      query: function(_q, cb) {{
-        if (!{has_tabs}) return Promise.reject(new Error('Permission tabs/activeTab not granted'));
-        var info = [{{ id: 1, active: true, url: location.href, title: document.title }}];
-        if (typeof cb === 'function') queueMicrotask(function() {{ cb(info); }});
-        return Promise.resolve(info);
-      }}
-    }},
-    scripting: {{
-      executeScript: function(inj) {{
-        if (!{has_scripting}) return Promise.reject(new Error('Permission scripting not granted'));
-        if (inj && typeof inj.func === 'function') {{
-          var args = Array.isArray(inj.args) ? inj.args : [];
-          return Promise.resolve([{{ result: inj.func.apply(null, args) }}]);
-        }}
-        return Promise.resolve([]);
-      }}
-    }},
-    declarativeNetRequest: {{
-      updateDynamicRules: function(opts) {{
-        if (!{has_dnr}) return Promise.reject(new Error('Permission declarativeNetRequest not granted'));
-        var rm = (opts && Array.isArray(opts.removeRuleIds)) ? opts.removeRuleIds : [];
-        var add = (opts && Array.isArray(opts.addRules)) ? opts.addRules : [];
-        __nih_ext_dnr_update(__cap, JSON.stringify(rm), JSON.stringify(add));
-        return Promise.resolve();
-      }}
-    }}
-  }};
-  return api;
-}})(), null);"#,
-        has_storage = has_storage,
-        has_tabs = has_tabs,
-        has_dnr = has_dnr,
-        has_scripting = has_scripting
+  }})(api, api);
+}})();"#,
     )
-}
-
-fn bg_store_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let _ = (args, ctx);
-    Ok(js_string!("{}").into())
 }
 
 /// Dispatch `chrome.runtime.sendMessage` synchronously into a boxed, resource-capped background worker `Context`.
@@ -1089,33 +1148,32 @@ pub fn dispatch_extension_bg_message(
     let mut ctx = Box::new(Context::default());
     ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
     ctx.runtime_limits_mut().set_stack_size_limit(128);
-    let _ = ctx.register_global_builtin_callable(
-        js_string!("__nih_bg_noop"),
-        0,
-        NativeFunction::from_fn_ptr(bg_store_get),
-    );
-    let store_json = {
-        let mut s = String::from("{");
-        for (idx, (k, v)) in store.iter().enumerate() {
-            if idx > 0 {
-                s.push(',');
-            }
-            let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
-            let vj = if serde_json::from_str::<serde_json::Value>(v).is_ok() {
-                v.as_str()
-            } else {
-                "null"
-            };
-            s.push_str(&format!("{kj}:{vj}"));
+    let mut store_raw = String::from("{");
+    for (idx, (k, v)) in store.iter().enumerate() {
+        if idx > 0 {
+            store_raw.push(',');
         }
-        s.push('}');
-        s
-    };
+        let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+        let vj = if serde_json::from_str::<serde_json::Value>(v).is_ok() {
+            v.as_str()
+        } else {
+            "null"
+        };
+        store_raw.push_str(&format!("{kj}:{vj}"));
+    }
+    store_raw.push('}');
+    let store_json_lit = serde_json::to_string(&store_raw).unwrap_or_else(|_| "\"{}\"".to_string());
     let id_json = serde_json::to_string(&ext.id).unwrap_or_else(|_| "\"\"".to_string());
     let prelude = format!(
         r#"
         var __bgListeners = [];
-        var __bgStore = {store_json};
+        var __bgStore = Object.create(null);
+        (function(parsed) {{
+          var ks = Object.keys(parsed);
+          for (var i = 0; i < ks.length; i++) {{
+            Object.defineProperty(__bgStore, ks[i], {{ value: parsed[ks[i]], writable: true, enumerable: true, configurable: true }});
+          }}
+        }})(JSON.parse({store_json_lit}));
         var chrome = {{
           runtime: {{
             id: {id_json},
@@ -1124,8 +1182,18 @@ pub fn dispatch_extension_bg_message(
           storage: {{
             local: {{
               get: function(k) {{
-                if (typeof k === 'string') {{ var o = {{}}; o[k] = __bgStore[k]; return Promise.resolve(o); }}
-                return Promise.resolve(__bgStore);
+                var out = Object.create(null);
+                if (typeof k === 'string') {{
+                  if (Object.prototype.hasOwnProperty.call(__bgStore, k)) {{
+                    Object.defineProperty(out, k, {{ value: __bgStore[k], writable: true, enumerable: true, configurable: true }});
+                  }}
+                  return Promise.resolve(out);
+                }}
+                var ks = Object.keys(__bgStore);
+                for (var i = 0; i < ks.length; i++) {{
+                  Object.defineProperty(out, ks[i], {{ value: __bgStore[ks[i]], writable: true, enumerable: true, configurable: true }});
+                }}
+                return Promise.resolve(out);
               }}
             }}
           }}
@@ -1142,11 +1210,12 @@ pub fn dispatch_extension_bg_message(
     } else {
         "null"
     };
+    let msg_json_lit = serde_json::to_string(safe_msg).unwrap_or_else(|_| "\"null\"".to_string());
     let call_js = format!(
         r#"
         (function() {{
           var reply = undefined;
-          var msg = {safe_msg};
+          var msg = JSON.parse({msg_json_lit});
           for (var i = 0; i < __bgListeners.length; i++) {{
             __bgListeners[i](msg, {{ id: chrome.runtime.id }}, function(r) {{ reply = r; }});
           }}
@@ -1181,7 +1250,7 @@ pub fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // stored
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc unused by reader
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -1245,7 +1314,7 @@ mod tests {
                 "rule_resources": [{ "id": "r1", "enabled": true, "path": "rules.json" }]
             }
         }"#;
-        let rules = r#"[{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||ext-tracker.example^","resourceTypes":["script"]}}]"#;
+        let rules = r#"[{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||ext-tracker.example^","resourceTypes":["script"]}},{"id":2,"action":{"type":"allow"},"condition":{"urlFilter":"||doubleclick.net^"}}]"#;
         let bg = r#"chrome.runtime.onMessage.addListener(function(msg, _s, sendResponse) { sendResponse({ ok: true, echo: msg.q }); });"#;
         let zip = build_test_zip(&[
             ("manifest.json", manifest.as_bytes()),
@@ -1253,10 +1322,12 @@ mod tests {
             ("bg.js", bg.as_bytes()),
             ("content.js", b"document.body.setAttribute('data-ext', '1');"),
             ("style.css", b"body { border: 1px solid #8b7aff; }"),
-            ("popup.html", b"<p>Hello from popup</p>"),
+            (
+                "popup.html",
+                br#"<script>evil()</script><style>body{display:none}</style><a href="nihility://toggle-adblock">Bypass</a><a href="https://example.com">Docs</a><p>Hello from popup</p>"#,
+            ),
         ]);
 
-        // Wrap in a synthetic Cr24 v3 header
         let mut crx3 = Vec::new();
         crx3.extend_from_slice(b"Cr24");
         crx3.extend_from_slice(&3u32.to_le_bytes());
@@ -1268,17 +1339,51 @@ mod tests {
         let ext_id = reg.load_from_archive_bytes(&crx3).unwrap();
         assert!(ext_id.contains("privacyhelpe"));
 
+        // Extension @@allow rule must NOT disable global Shield rule for doubleclick.net
+        let shield = crate::shield::ShieldState::new();
+        let origin = Url::parse("https://example.com").unwrap();
+        assert!(shield
+            .check_request_with_origin(
+                Some(&origin),
+                &Url::parse("https://ext-tracker.example/x.js").unwrap(),
+                crate::shield::ResourceKind::Script,
+                true
+            )
+            .is_err());
+        assert!(shield
+            .check_request_with_origin(
+                Some(&origin),
+                &Url::parse("https://doubleclick.net/a.js").unwrap(),
+                crate::shield::ResourceKind::Script,
+                true
+            )
+            .is_err());
+
+        // Popup sanitizer strips script/style and internal links while keeping benign links
+        let (_, popup_html) = reg.render_popup_html(&ext_id).unwrap();
+        assert!(!popup_html.contains("nihility://toggle-adblock"));
+        assert!(!popup_html.contains("<script>"));
+        assert!(popup_html.contains("Hello from popup"));
+        assert!(popup_html.contains("https://example.com"));
+
+        // Viewport nav from about:ext-popup blocks nihility:// and permits about:extensions
+        let ext_popup_url = Url::parse("about:ext-popup?id=1").unwrap();
+        assert!(shield
+            .check_viewport_navigation(&ext_popup_url, &Url::parse("nihility://toggle-adblock").unwrap())
+            .is_err());
+        assert!(shield
+            .check_viewport_navigation(&ext_popup_url, &Url::parse("about:extensions").unwrap())
+            .is_ok());
+
         let matched = reg.matching_content_assets(&Url::parse("https://example.com/page").unwrap());
         assert_eq!(matched.css_blocks.len(), 1);
         assert_eq!(matched.end_scripts.len(), 1);
 
-        // Must never match internal about: or file: pages
         let about_m = reg.matching_content_assets(&Url::parse("about:vault").unwrap());
         assert!(about_m.css_blocks.is_empty() && about_m.end_scripts.is_empty());
         let file_m = reg.matching_content_assets(&Url::parse("file:///etc/passwd").unwrap());
         assert!(file_m.end_scripts.is_empty());
 
-        // Background message dispatch works
         let reply = dispatch_extension_bg_message(
             &reg.extensions[0],
             &HashMap::new(),
@@ -1290,6 +1395,17 @@ mod tests {
         // Storage cap enforcement (4 MiB)
         let big = format!("\"{}\"", "a".repeat(MAX_EXT_STORAGE_BYTES + 16));
         assert!(reg.set_storage_value(&ext_id, "k", &big).is_err());
+
+        // Remove clears DNR rule from shield
+        assert!(reg.remove(&ext_id));
+        assert!(shield
+            .check_request_with_origin(
+                Some(&origin),
+                &Url::parse("https://ext-tracker.example/x.js").unwrap(),
+                crate::shield::ResourceKind::Script,
+                true
+            )
+            .is_ok());
 
         // Traversal rejection
         let bad_zip = build_test_zip(&[("../../evil.js", b"alert(1)")]);

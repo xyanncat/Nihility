@@ -223,11 +223,6 @@ impl DevToolsLayout {
             width: safe_w,
             height: panel_h,
         };
-        let pick_btn = Rect { x: 8.0, y: y0 + 3.0, width: 52.0, height: 24.0 };
-        let tab_elements = Rect { x: 64.0, y: y0 + 3.0, width: 80.0, height: 24.0 };
-        let tab_network = Rect { x: 148.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
-        let tab_console = Rect { x: 234.0, y: y0 + 3.0, width: 82.0, height: 24.0 };
-        let tab_perf = Rect { x: 320.0, y: y0 + 3.0, width: 64.0, height: 24.0 };
         let close_btn = Rect {
             x: (safe_w - 34.0).max(8.0),
             y: y0 + 3.0,
@@ -240,6 +235,22 @@ impl DevToolsLayout {
             width: 54.0,
             height: 24.0,
         };
+        let compact = clear_btn.x < 392.0;
+        let pick_w = if compact { 38.0 } else { 52.0 };
+        let el_w = if compact { 58.0 } else { 80.0 };
+        let net_w = if compact { 58.0 } else { 82.0 };
+        let con_w = if compact { 58.0 } else { 82.0 };
+        let perf_w = if compact { 44.0 } else { 64.0 };
+        let mut hx = 8.0;
+        let pick_btn = Rect { x: hx, y: y0 + 3.0, width: pick_w, height: 24.0 };
+        hx += pick_w + 4.0;
+        let tab_elements = Rect { x: hx, y: y0 + 3.0, width: el_w, height: 24.0 };
+        hx += el_w + 4.0;
+        let tab_network = Rect { x: hx, y: y0 + 3.0, width: net_w, height: 24.0 };
+        hx += net_w + 4.0;
+        let tab_console = Rect { x: hx, y: y0 + 3.0, width: con_w, height: 24.0 };
+        hx += con_w + 4.0;
+        let tab_perf = Rect { x: hx, y: y0 + 3.0, width: perf_w, height: 24.0 };
         let body = Rect {
             x: 0.0,
             y: y0 + HEADER_HEIGHT,

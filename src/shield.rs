@@ -286,8 +286,24 @@ fn parse_network_filter_line(line: &str) -> Option<NetworkFilterRule> {
 
 static FILTER_ENGINE: OnceLock<RwLock<FilterEngine>> = OnceLock::new();
 
+#[derive(Debug, Clone)]
+pub struct ExtensionDnrScope {
+    pub host_scoped_only: bool,
+    pub host_patterns: Vec<String>,
+    pub engine: FilterEngine,
+}
+
+static EXT_DNR_ENGINES: OnceLock<RwLock<Vec<ExtensionDnrScope>>> = OnceLock::new();
+
 pub fn global_filter_engine() -> &'static RwLock<FilterEngine> {
     FILTER_ENGINE.get_or_init(|| RwLock::new(FilterEngine::with_defaults()))
+}
+
+pub fn set_extension_dnr_engines(list: Vec<ExtensionDnrScope>) {
+    let lock = EXT_DNR_ENGINES.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = list;
+    }
 }
 
 pub fn load_custom_filterlist_text(text: &str) -> usize {
@@ -440,16 +456,47 @@ impl ShieldState {
                         return Err(BlockReason::AdOrTracker(rule_dom));
                     }
                 }
+                if let Some(ext_lock) = EXT_DNR_ENGINES.get() {
+                    if let Ok(ext_list) = ext_lock.read() {
+                        for scope in ext_list.iter() {
+                            if scope.host_scoped_only {
+                                let url_str = url.as_str();
+                                let orig_ok = origin.is_some_and(|o| {
+                                    let os = o.as_str();
+                                    scope
+                                        .host_patterns
+                                        .iter()
+                                        .any(|p| crate::userscripts::match_pattern(p, o, os))
+                                });
+                                let tgt_ok = scope
+                                    .host_patterns
+                                    .iter()
+                                    .any(|p| crate::userscripts::match_pattern(p, url, url_str));
+                                if !orig_ok && !tgt_ok {
+                                    continue;
+                                }
+                            }
+                            if let Some(rule_dom) = scope.engine.should_block(origin, url, kind) {
+                                return Err(BlockReason::AdOrTracker(rule_dom));
+                            }
+                        }
+                    }
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Enforce origin isolation for viewport link clicks (blocks remote pages from calling internal or local schemes).
+    /// Enforce origin isolation for viewport link clicks (blocks remote pages and extension popups from calling internal or local schemes).
     pub fn check_viewport_navigation(&self, origin: &Url, target: &Url) -> Result<(), BlockReason> {
-        let origin_is_internal = origin.scheme() == "about";
-        let origin_is_web = matches!(origin.scheme(), "http" | "https");
+        let is_ext_popup = origin.scheme() == "about" && origin.path() == "ext-popup";
+        if is_ext_popup && target.as_str() == "about:extensions" {
+            return Ok(());
+        }
+        let origin_is_internal =
+            origin.scheme() == "about" && !matches!(origin.path(), "ext-popup" | "blank");
+        let origin_is_web = matches!(origin.scheme(), "http" | "https") || is_ext_popup;
 
         match target.scheme() {
             "nihility" | "import-logins" | "import-bookmarks" | "about" => {

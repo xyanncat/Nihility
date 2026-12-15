@@ -160,7 +160,7 @@ pub struct TabScriptRuntime {
 
 fn random_hex_token() -> String {
     let mut raw = [0u8; 16];
-    let _ = getrandom::fill(&mut raw);
+    getrandom::fill(&mut raw).expect("CSPRNG failure generating capability token");
     let mut s = String::with_capacity(32);
     for b in raw {
         use std::fmt::Write;
@@ -287,6 +287,7 @@ impl TabScriptRuntime {
             &init_cap_js,
             BOOTSTRAP_JS_WEBRTC,
             BOOTSTRAP_JS_COMPONENTS,
+            BOOTSTRAP_JS_EXT_SEAL,
         ] {
             eval_bootstrap_chunk(&mut context, chunk);
         }
@@ -542,7 +543,6 @@ impl TabScriptRuntime {
         &mut self,
         ext_id: &str,
         permissions: &[String],
-        stored: &HashMap<String, String>,
         code: &str,
     ) {
         let cap_tok = random_hex_token();
@@ -550,13 +550,8 @@ impl TabScriptRuntime {
             .borrow_mut()
             .ext_cap_tokens
             .insert(cap_tok.clone(), (ext_id.to_string(), permissions.to_vec()));
-        let wrapped = crate::extensions::wrap_extension_content_script(
-            ext_id,
-            permissions,
-            stored,
-            code,
-            &cap_tok,
-        );
+        let wrapped =
+            crate::extensions::wrap_extension_content_script(ext_id, permissions, code, &cap_tok);
         self.eval_script(&wrapped);
     }
 
@@ -971,6 +966,7 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_cancel_capture", 2, native_cancel_capture),
         ("__nih_gm_set", 3, native_gm_set),
         ("__nih_gm_xhr", 3, native_gm_xhr),
+        ("__nih_ext_storage_get", 1, native_ext_storage_get),
         ("__nih_ext_storage_set", 3, native_ext_storage_set),
         ("__nih_ext_storage_rm", 2, native_ext_storage_rm),
         ("__nih_ext_send_bg", 2, native_ext_send_bg),
@@ -2780,13 +2776,29 @@ fn require_ext_cap(ctx: &mut Context, cap_tok: &str, needed_perm: Option<&str>) 
     })
 }
 
+fn native_ext_storage_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let ext_id = require_ext_cap(ctx, &cap_tok, Some("storage"))?;
+    let json = crate::extensions::global_extension_registry()
+        .read()
+        .map_err(|_| JsNativeError::error().with_message("Extension registry locked"))?
+        .get_storage_json(&ext_id)
+        .map_err(|e| JsNativeError::error().with_message(e))?;
+    Ok(js_string!(json.as_str()).into())
+}
+
 fn native_ext_storage_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let cap_tok = arg_str(args, 0, ctx)?;
     let key = arg_str(args, 1, ctx)?;
     let val_json = arg_str(args, 2, ctx)?;
+    if key.len() > 256 || val_json.len() > crate::extensions::MAX_EXT_STORAGE_BYTES {
+        return Err(JsNativeError::range()
+            .with_message("Extension storage entry exceeds size limit")
+            .into());
+    }
     let ext_id = require_ext_cap(ctx, &cap_tok, Some("storage"))?;
     if serde_json::from_str::<serde_json::Value>(&val_json).is_err() {
-        return Err(JsNativeError::type_error()
+        return Err(JsNativeError::typ()
             .with_message("Extension storage value must be JSON-serializable")
             .into());
     }
@@ -2800,12 +2812,19 @@ fn native_ext_storage_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
 fn native_ext_storage_rm(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let cap_tok = arg_str(args, 0, ctx)?;
     let raw_keys = arg_str(args, 1, ctx)?;
+    if raw_keys.len() > 64 * 1024 {
+        return Err(JsNativeError::range()
+            .with_message("Extension remove keys payload exceeds 64 KiB cap")
+            .into());
+    }
     let ext_id = require_ext_cap(ctx, &cap_tok, Some("storage"))?;
     if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
         if raw_keys == "\"*\"" {
-            reg.clear_storage(&ext_id);
+            reg.clear_storage(&ext_id)
+                .map_err(|e| JsNativeError::error().with_message(e))?;
         } else if let Ok(keys) = serde_json::from_str::<Vec<String>>(&raw_keys) {
-            reg.remove_storage_keys(&ext_id, &keys);
+            reg.remove_storage_keys(&ext_id, &keys)
+                .map_err(|e| JsNativeError::error().with_message(e))?;
         }
     }
     Ok(JsValue::undefined())
@@ -2814,6 +2833,11 @@ fn native_ext_storage_rm(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 fn native_ext_send_bg(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let cap_tok = arg_str(args, 0, ctx)?;
     let msg_json = arg_str(args, 1, ctx)?;
+    if msg_json.len() > 512 * 1024 {
+        return Err(JsNativeError::range()
+            .with_message("Extension message exceeds 512 KiB cap")
+            .into());
+    }
     let ext_id = require_ext_cap(ctx, &cap_tok, None)?;
     let snapshot = crate::extensions::global_extension_registry()
         .read()
@@ -2837,6 +2861,11 @@ fn native_ext_dnr_update(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     let cap_tok = arg_str(args, 0, ctx)?;
     let rm_json = arg_str(args, 1, ctx)?;
     let add_json = arg_str(args, 2, ctx)?;
+    if rm_json.len() > 64 * 1024 || add_json.len() > 1024 * 1024 {
+        return Err(JsNativeError::range()
+            .with_message("DNR dynamic rules payload exceeds size cap")
+            .into());
+    }
     let ext_id = require_ext_cap(ctx, &cap_tok, Some("declarativeNetRequest"))?;
     let rm_ids: Vec<i64> = serde_json::from_str(&rm_json).unwrap_or_default();
     if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
@@ -5856,6 +5885,152 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
 })();
 "##;
 
+const BOOTSTRAP_JS_EXT_SEAL: &str = r##"
+(function() {
+  var __get = globalThis.__nih_ext_storage_get;
+  var __set = globalThis.__nih_ext_storage_set;
+  var __rm = globalThis.__nih_ext_storage_rm;
+  var __send = globalThis.__nih_ext_send_bg;
+  var __dnr = globalThis.__nih_ext_dnr_update;
+  delete globalThis.__nih_ext_storage_get;
+  delete globalThis.__nih_ext_storage_set;
+  delete globalThis.__nih_ext_storage_rm;
+  delete globalThis.__nih_ext_send_bg;
+  delete globalThis.__nih_ext_dnr_update;
+
+  var _JSON_stringify = JSON.stringify;
+  var _JSON_parse = JSON.parse;
+  var _Promise = Promise;
+  var _Object_create = Object.create;
+  var _Object_keys = Object.keys;
+  var _Object_defineProperty = Object.defineProperty;
+  var _hasOwn = Object.prototype.hasOwnProperty;
+  var _isArray = Array.isArray;
+  var _queueMicrotask = queueMicrotask;
+
+  function __setOwn(obj, key, val) {
+    _Object_defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+  }
+
+  function __makeNullStore(capTok) {
+    var raw = __get(capTok);
+    var parsed = raw ? _JSON_parse(raw) : null;
+    var out = _Object_create(null);
+    if (parsed && typeof parsed === 'object') {
+      var ks = _Object_keys(parsed);
+      for (var i = 0; i < ks.length; i++) {
+        __setOwn(out, ks[i], parsed[ks[i]]);
+      }
+    }
+    return out;
+  }
+
+  _Object_defineProperty(globalThis, '__nih_mk_ext_api', {
+    writable: false,
+    configurable: false,
+    enumerable: false,
+    value: function(extId, capTok, hasStorage, hasTabs, hasDnr, hasScripting) {
+      var msgListeners = [];
+      return {
+        runtime: {
+          id: extId,
+          getURL: function(p) { return 'nihility-ext://' + extId + '/' + String(p || '').replace(/^\/+/, ''); },
+          onMessage: { addListener: function(fn) { if (typeof fn === 'function') msgListeners.push(fn); } },
+          sendMessage: function(msg, cb) {
+            var raw = __send(capTok, _JSON_stringify(msg === undefined ? null : msg));
+            var parsed = null;
+            if (raw !== null && raw !== undefined) { try { parsed = _JSON_parse(raw); } catch (_e) { parsed = raw; } }
+            if (typeof cb === 'function') _queueMicrotask(function() { cb(parsed); });
+            return _Promise.resolve(parsed);
+          }
+        },
+        storage: {
+          local: {
+            get: function(keys, cb) {
+              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+              var store = __makeNullStore(capTok);
+              var out = _Object_create(null);
+              if (keys === null || keys === undefined) {
+                var allK = _Object_keys(store);
+                for (var i = 0; i < allK.length; i++) __setOwn(out, allK[i], store[allK[i]]);
+              } else if (typeof keys === 'string') {
+                if (_hasOwn.call(store, keys)) __setOwn(out, keys, store[keys]);
+              } else if (_isArray(keys)) {
+                for (var j = 0; j < keys.length; j++) {
+                  var ks = String(keys[j]);
+                  if (_hasOwn.call(store, ks)) __setOwn(out, ks, store[ks]);
+                }
+              } else if (typeof keys === 'object') {
+                var defK = _Object_keys(keys);
+                for (var m = 0; m < defK.length; m++) {
+                  var dk = defK[m];
+                  __setOwn(out, dk, _hasOwn.call(store, dk) ? store[dk] : keys[dk]);
+                }
+              }
+              if (typeof cb === 'function') _queueMicrotask(function() { cb(out); });
+              return _Promise.resolve(out);
+            },
+            set: function(items, cb) {
+              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+              var obj = (items && typeof items === 'object') ? items : {};
+              var ks = _Object_keys(obj);
+              for (var i = 0; i < ks.length; i++) {
+                var k = ks[i];
+                var j = _JSON_stringify(obj[k]);
+                if (j === undefined) j = 'null';
+                __set(capTok, String(k), j);
+              }
+              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
+              return _Promise.resolve();
+            },
+            remove: function(keys, cb) {
+              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+              var arr = _isArray(keys) ? keys.map(String) : [String(keys)];
+              __rm(capTok, _JSON_stringify(arr));
+              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
+              return _Promise.resolve();
+            },
+            clear: function(cb) {
+              if (!hasStorage) return _Promise.reject(new Error('Permission storage not granted'));
+              __rm(capTok, '"*"');
+              if (typeof cb === 'function') _queueMicrotask(function() { cb(); });
+              return _Promise.resolve();
+            }
+          }
+        },
+        tabs: {
+          query: function(_q, cb) {
+            if (!hasTabs) return _Promise.reject(new Error('Permission tabs/activeTab not granted'));
+            var info = [{ id: 1, active: true, url: location.href, title: document.title }];
+            if (typeof cb === 'function') _queueMicrotask(function() { cb(info); });
+            return _Promise.resolve(info);
+          }
+        },
+        scripting: {
+          executeScript: function(inj) {
+            if (!hasScripting) return _Promise.reject(new Error('Permission scripting not granted'));
+            if (inj && typeof inj.func === 'function') {
+              var args = _isArray(inj.args) ? inj.args : [];
+              return _Promise.resolve([{ result: inj.func.apply(null, args) }]);
+            }
+            return _Promise.resolve([]);
+          }
+        },
+        declarativeNetRequest: {
+          updateDynamicRules: function(opts) {
+            if (!hasDnr) return _Promise.reject(new Error('Permission declarativeNetRequest not granted'));
+            var rm = (opts && _isArray(opts.removeRuleIds)) ? opts.removeRuleIds : [];
+            var add = (opts && _isArray(opts.addRules)) ? opts.addRules : [];
+            __dnr(capTok, _JSON_stringify(rm), _JSON_stringify(add));
+            return _Promise.resolve();
+          }
+        }
+      };
+    }
+  });
+})();
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6510,18 +6685,22 @@ mod tests {
         rt.eval_extension_content(
             &ext_id,
             &["storage".to_string()],
-            &HashMap::new(),
             r#"
-            chrome.storage.local.set({ theme: 'purple' });
+            chrome.storage.local.set({ theme: 'purple', '__proto__': 'safe' });
+            chrome.storage.local.get(['theme', '__proto__']).then(function(got) {
+              console.log('got=' + got.theme + ',' + got['__proto__']);
+            });
             chrome.runtime.sendMessage({ v: 21 }).then(function(r) { console.log('bg=' + r.pong); });
             chrome.tabs.query({}, function(){}).catch(function(e) { console.log('tabs_denied=' + (String(e).indexOf('Permission') >= 0)); });
-            document.getElementById('x').setAttribute('data-ok', chrome.runtime.id);
+            document.getElementById('x').setAttribute('data-ok', browser.runtime.id);
             "#,
         );
-        rt.eval_script("console.log('leak=' + typeof globalThis.__nih_ext_cap_test);");
+        rt.eval_script("console.log('leak=' + typeof globalThis.__nih_ext_storage_set);");
         let h = rt.host().borrow();
+        assert!(h.console_logs.iter().any(|l| l.message == "got=purple,safe"));
         assert!(h.console_logs.iter().any(|l| l.message == "bg=42"));
         assert!(h.console_logs.iter().any(|l| l.message == "tabs_denied=true"));
+        assert!(h.console_logs.iter().any(|l| l.message == "leak=undefined"));
         let x_id = h.doc.find_by_id("x").unwrap();
         assert_eq!(h.doc.get_attribute(x_id, "data-ok").as_deref(), Some(ext_id.as_str()));
         drop(h);

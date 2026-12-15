@@ -1264,7 +1264,7 @@ impl BrowserState {
                     "clear-ext-storage" => {
                         let id = extract_form_query_param(url.query(), "id");
                         if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
-                            reg.clear_storage(id.as_str());
+                            reg.admin_clear_storage(id.as_str());
                         }
                         let target = Url::parse("about:extensions").unwrap();
                         self.tabs[tab_idx].current_url = target.clone();
@@ -1276,6 +1276,9 @@ impl BrowserState {
                         self.export_active_tab_pdf();
                     }
                     "clear-session" => {
+                        for idx in 0..self.tabs.len() {
+                            self.cancel_pending_requests(idx);
+                        }
                         for tab in &mut self.tabs {
                             tab.history.clear();
                             tab.history_index = None;
@@ -1299,10 +1302,10 @@ impl BrowserState {
                         if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
                             reg.storage.clear();
                         }
-                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
-                            reg.storage.clear();
-                        }
                         crate::shield::reset_filterlist_defaults();
+                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                            reg.clear_runtime_session();
+                        }
                         self.image_cache.clear();
                         self.cookie_jar.clear();
                         self.local_storage.clear();
@@ -2736,38 +2739,21 @@ impl BrowserState {
                         (s_list, e_list)
                     })
                     .unwrap_or_default();
-                let (ext_bundle, ext_stores) = if matches!(final_url.scheme(), "http" | "https") {
+                let ext_bundle = if matches!(final_url.scheme(), "http" | "https") {
                     crate::extensions::global_extension_registry()
                         .read()
-                        .map(|reg| {
-                            let b = reg.matching_content_assets(&final_url);
-                            let mut st = HashMap::new();
-                            for (eid, _, _, _) in b.start_scripts.iter().chain(b.end_scripts.iter()) {
-                                st.entry(eid.clone()).or_insert_with(|| {
-                                    reg.storage.get(eid).cloned().unwrap_or_default()
-                                });
-                            }
-                            (b, st)
-                        })
-                        .unwrap_or_else(|_| {
-                            (
-                                crate::extensions::MatchedContentBundle {
-                                    css_blocks: Vec::new(),
-                                    start_scripts: Vec::new(),
-                                    end_scripts: Vec::new(),
-                                },
-                                HashMap::new(),
-                            )
-                        })
-                } else {
-                    (
-                        crate::extensions::MatchedContentBundle {
+                        .map(|reg| reg.matching_content_assets(&final_url))
+                        .unwrap_or(crate::extensions::MatchedContentBundle {
                             css_blocks: Vec::new(),
                             start_scripts: Vec::new(),
                             end_scripts: Vec::new(),
-                        },
-                        HashMap::new(),
-                    )
+                        })
+                } else {
+                    crate::extensions::MatchedContentBundle {
+                        css_blocks: Vec::new(),
+                        start_scripts: Vec::new(),
+                        end_scripts: Vec::new(),
+                    }
                 };
                 for css in ext_bundle.css_blocks {
                     external_css.push(css);
@@ -2818,8 +2804,7 @@ impl BrowserState {
                             rt.eval_userscript(us, st);
                         }
                         for (eid, _name, perms, js) in &ext_bundle.start_scripts {
-                            let st = ext_stores.get(eid).cloned().unwrap_or_default();
-                            rt.eval_extension_content(eid, perms, &st, js);
+                            rt.eval_extension_content(eid, perms, js);
                         }
                         for (src, is_module) in &scripts {
                             if *is_module {
@@ -2832,8 +2817,7 @@ impl BrowserState {
                             rt.eval_userscript(us, st);
                         }
                         for (eid, _name, perms, js) in &ext_bundle.end_scripts {
-                            let st = ext_stores.get(eid).cloned().unwrap_or_default();
-                            rt.eval_extension_content(eid, perms, &st, js);
+                            rt.eval_extension_content(eid, perms, js);
                         }
                         rt.dispatch_dom_content_loaded();
                         js_elapsed_ms = t_js.elapsed().as_millis().min(u32::MAX as u128) as u32;

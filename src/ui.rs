@@ -82,7 +82,7 @@ impl ToolbarLayout {
         let tabs_avail = (w - new_tab_w - 20.0).max(80.0);
         let tab_gap = 4.0;
         let each_w = ((tabs_avail - tab_gap * (count as f32 - 1.0)) / count as f32)
-            .clamp(56.0, 180.0);
+            .clamp(20.0, 180.0);
         let mut tabs = Vec::with_capacity(count);
         let mut tx = 8.0;
         for _ in 0..count {
@@ -127,12 +127,14 @@ impl ToolbarLayout {
         let reload = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + 8.0;
 
-        let right_pill_w = if w < 560.0 { 34.0 } else { 48.0 };
-        let dt_w = if w < 560.0 { 28.0 } else { 36.0 };
-        let ext_w = if w < 560.0 { 32.0 } else { 38.0 };
-        let shield_w = if w < 560.0 { 42.0 } else { 64.0 };
+        let ultra_narrow = w < 412.0;
+        let right_pill_w = if ultra_narrow { 28.0 } else if w < 560.0 { 34.0 } else { 48.0 };
+        let dt_w = if ultra_narrow { 24.0 } else if w < 560.0 { 28.0 } else { 36.0 };
+        let ext_w = if ultra_narrow { 26.0 } else if w < 560.0 { 32.0 } else { 38.0 };
+        let shield_w = if ultra_narrow { 34.0 } else if w < 560.0 { 42.0 } else { 64.0 };
         let right_total = right_pill_w * 2.0 + dt_w + ext_w + shield_w + gap * 4.0 + 10.0;
-        let rx = (w - right_total).max(x + 56.0);
+        let min_rx = if ultra_narrow { (w - right_total).max(x + 28.0) } else { x + 56.0 };
+        let rx = (w - right_total).max(min_rx);
 
         let bookmarks = Rect { x: rx, y: btn_y, width: right_pill_w, height: btn_sz };
         let vault = Rect {
@@ -1136,8 +1138,9 @@ fn draw_pill_btn(
 ) {
     let bg = if hovered { BTN_HOVER_BG } else { BTN_BG };
     canvas.fill_rounded_rect(rect, 8.0, bg);
+    canvas.set_clip(rect);
     let tw = fonts.measure(label, 12.0, true, false);
-    let tx = rect.x + (rect.width - tw) * 0.5;
+    let tx = (rect.x + (rect.width - tw) * 0.5).max(rect.x + 2.0);
     let ty = rect.y + 9.0;
     canvas.draw_text(
         fonts,
@@ -1151,6 +1154,7 @@ fn draw_pill_btn(
             mono: false,
         },
     );
+    canvas.reset_clip();
 }
 
 fn paint_scrollbar(canvas: &mut Canvas<'_>, viewport: Rect, content_h: f32, scroll_y: f32) {
