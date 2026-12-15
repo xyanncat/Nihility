@@ -141,6 +141,7 @@ pub struct ScriptHostState {
     capture_cap_token: String,
     rtc_track_tokens: HashMap<String, CapturePromptKind>,
     gm_cap_tokens: HashMap<String, crate::userscripts::Userscript>,
+    ext_cap_tokens: HashMap<String, (String, Vec<String>)>,
     pub rtc_manager: RtcManager,
     pub rtc_video_nodes: HashMap<i32, NodeId>,
     pub webrtc_udp_allowed: bool,
@@ -221,6 +222,7 @@ fn init_script_host_state(
         capture_cap_token,
         rtc_track_tokens: HashMap::new(),
         gm_cap_tokens: HashMap::new(),
+        ext_cap_tokens: HashMap::new(),
         rtc_manager: RtcManager::new(),
         rtc_video_nodes: HashMap::new(),
         webrtc_udp_allowed: crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct,
@@ -533,6 +535,28 @@ impl TabScriptRuntime {
             .gm_cap_tokens
             .insert(cap_tok.clone(), script.clone());
         let wrapped = crate::userscripts::wrap_userscript_invocation(script, stored, &cap_tok);
+        self.eval_script(&wrapped);
+    }
+
+    pub fn eval_extension_content(
+        &mut self,
+        ext_id: &str,
+        permissions: &[String],
+        stored: &HashMap<String, String>,
+        code: &str,
+    ) {
+        let cap_tok = random_hex_token();
+        self.host
+            .borrow_mut()
+            .ext_cap_tokens
+            .insert(cap_tok.clone(), (ext_id.to_string(), permissions.to_vec()));
+        let wrapped = crate::extensions::wrap_extension_content_script(
+            ext_id,
+            permissions,
+            stored,
+            code,
+            &cap_tok,
+        );
         self.eval_script(&wrapped);
     }
 
@@ -947,6 +971,10 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_cancel_capture", 2, native_cancel_capture),
         ("__nih_gm_set", 3, native_gm_set),
         ("__nih_gm_xhr", 3, native_gm_xhr),
+        ("__nih_ext_storage_set", 3, native_ext_storage_set),
+        ("__nih_ext_storage_rm", 2, native_ext_storage_rm),
+        ("__nih_ext_send_bg", 2, native_ext_send_bg),
+        ("__nih_ext_dnr_update", 3, native_ext_dnr_update),
         ("__nih_rtc_create", 1, native_rtc_create),
         ("__nih_rtc_create_dc", 2, native_rtc_create_dc),
         ("__nih_rtc_add_track", 3, native_rtc_add_track),
@@ -2729,6 +2757,95 @@ fn native_gm_xhr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     }
 }
 
+fn require_ext_cap(ctx: &mut Context, cap_tok: &str, needed_perm: Option<&str>) -> JsResult<String> {
+    with_bridge(ctx, |h| {
+        let Some((ext_id, perms)) = h.ext_cap_tokens.get(cap_tok).cloned() else {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: Invalid extension capability token")
+                .into());
+        };
+        if let Some(perm) = needed_perm {
+            let ok = perms.iter().any(|p| {
+                p == perm
+                    || (perm == "declarativeNetRequest"
+                        && p == "declarativeNetRequestWithHostAccess")
+            });
+            if !ok {
+                return Err(JsNativeError::error()
+                    .with_message(format!("SecurityError: Extension lacks permission {perm}"))
+                    .into());
+            }
+        }
+        Ok(ext_id)
+    })
+}
+
+fn native_ext_storage_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let key = arg_str(args, 1, ctx)?;
+    let val_json = arg_str(args, 2, ctx)?;
+    let ext_id = require_ext_cap(ctx, &cap_tok, Some("storage"))?;
+    if serde_json::from_str::<serde_json::Value>(&val_json).is_err() {
+        return Err(JsNativeError::type_error()
+            .with_message("Extension storage value must be JSON-serializable")
+            .into());
+    }
+    if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+        reg.set_storage_value(&ext_id, &key, &val_json)
+            .map_err(|e| JsNativeError::range().with_message(e))?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_ext_storage_rm(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let raw_keys = arg_str(args, 1, ctx)?;
+    let ext_id = require_ext_cap(ctx, &cap_tok, Some("storage"))?;
+    if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+        if raw_keys == "\"*\"" {
+            reg.clear_storage(&ext_id);
+        } else if let Ok(keys) = serde_json::from_str::<Vec<String>>(&raw_keys) {
+            reg.remove_storage_keys(&ext_id, &keys);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_ext_send_bg(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let msg_json = arg_str(args, 1, ctx)?;
+    let ext_id = require_ext_cap(ctx, &cap_tok, None)?;
+    let snapshot = crate::extensions::global_extension_registry()
+        .read()
+        .ok()
+        .and_then(|reg| {
+            let pkg = reg.extensions.iter().find(|e| e.id == ext_id && e.enabled)?.clone();
+            let store = reg.storage.get(&ext_id).cloned().unwrap_or_default();
+            Some((pkg, store))
+        });
+    let Some((pkg, store)) = snapshot else {
+        return Ok(JsValue::null());
+    };
+    match crate::extensions::dispatch_extension_bg_message(&pkg, &store, &msg_json) {
+        Ok(Some(reply_json)) => Ok(js_string!(reply_json.as_str()).into()),
+        Ok(None) => Ok(JsValue::null()),
+        Err(e) => Err(JsNativeError::error().with_message(e).into()),
+    }
+}
+
+fn native_ext_dnr_update(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let rm_json = arg_str(args, 1, ctx)?;
+    let add_json = arg_str(args, 2, ctx)?;
+    let ext_id = require_ext_cap(ctx, &cap_tok, Some("declarativeNetRequest"))?;
+    let rm_ids: Vec<i64> = serde_json::from_str(&rm_json).unwrap_or_default();
+    if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+        reg.update_dynamic_dnr(&ext_id, &rm_ids, &add_json)
+            .map_err(|e| JsNativeError::error().with_message(e))?;
+    }
+    Ok(JsValue::undefined())
+}
+
 fn native_rtc_create(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let raw_ice = arg_str(args, 0, ctx).unwrap_or_default();
     let ice_servers: Vec<String> = serde_json::from_str(&raw_ice).unwrap_or_default();
@@ -4343,7 +4460,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   }
 
   globalThis.navigator = {
-    userAgent: 'Nihility/2.3 (Private; Rust)',
+    userAgent: 'Nihility/2.4 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -6369,5 +6486,50 @@ mod tests {
         assert!(h.console_logs.iter().any(|l| l.message == "clip_read=denied_no_gesture"));
         assert!(h.console_logs.iter().any(|l| l.message == "clip_after=denied"));
         assert!(h.console_logs.iter().any(|l| l.message == "wgpu=ok"));
+    }
+
+    #[test]
+    fn phase12_extension_content_isolation_and_capability_gate_work() {
+        let zip = crate::extensions::build_test_zip(&[
+            (
+                "manifest.json",
+                br#"{"manifest_version":3,"name":"TestExt","version":"1.0","permissions":["storage"],"host_permissions":["https://example.com/*"],"background":{"service_worker":"bg.js"}}"#,
+            ),
+            (
+                "bg.js",
+                br#"chrome.runtime.onMessage.addListener(function(m, _s, send) { send({ pong: m.v * 2 }); });"#,
+            ),
+        ]);
+        let ext_id = crate::extensions::global_extension_registry()
+            .write()
+            .unwrap()
+            .load_from_archive_bytes(&zip)
+            .unwrap();
+
+        let mut rt = mk_runtime("<html><body><div id='x'></div></body></html>");
+        rt.eval_extension_content(
+            &ext_id,
+            &["storage".to_string()],
+            &HashMap::new(),
+            r#"
+            chrome.storage.local.set({ theme: 'purple' });
+            chrome.runtime.sendMessage({ v: 21 }).then(function(r) { console.log('bg=' + r.pong); });
+            chrome.tabs.query({}, function(){}).catch(function(e) { console.log('tabs_denied=' + (String(e).indexOf('Permission') >= 0)); });
+            document.getElementById('x').setAttribute('data-ok', chrome.runtime.id);
+            "#,
+        );
+        rt.eval_script("console.log('leak=' + typeof globalThis.__nih_ext_cap_test);");
+        let h = rt.host().borrow();
+        assert!(h.console_logs.iter().any(|l| l.message == "bg=42"));
+        assert!(h.console_logs.iter().any(|l| l.message == "tabs_denied=true"));
+        let x_id = h.doc.find_by_id("x").unwrap();
+        assert_eq!(h.doc.get_attribute(x_id, "data-ok").as_deref(), Some(ext_id.as_str()));
+        drop(h);
+
+        let reg = crate::extensions::global_extension_registry().read().unwrap();
+        assert_eq!(
+            reg.storage.get(&ext_id).and_then(|m| m.get("theme")).map(String::as_str),
+            Some("\"purple\"")
+        );
     }
 }

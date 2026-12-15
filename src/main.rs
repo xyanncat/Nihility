@@ -5,6 +5,7 @@ mod doh;
 mod dom;
 mod downloads;
 mod drivers;
+mod extensions;
 mod forms;
 mod gpu;
 mod image_cache;
@@ -156,6 +157,7 @@ impl NihilityApp {
             | UiAction::Bookmarks
             | UiAction::Vault
             | UiAction::DevToolsToggle
+            | UiAction::Extensions
             | UiAction::Shield
             | UiAction::DevToolsPanel(
                 DevToolsAction::SwitchTab(_)
@@ -444,6 +446,11 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     }
                     UiAction::DevToolsToggle => {
                         self.toggle_devtools();
+                    }
+                    UiAction::Extensions => {
+                        if let Ok(u) = Url::parse("about:extensions") {
+                            self.navigate_to(u, true);
+                        }
                     }
                     UiAction::Shield => {
                         if let Ok(u) = Url::parse("about:shield") {

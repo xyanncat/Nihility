@@ -1197,6 +1197,81 @@ impl BrowserState {
                             self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
+                    "import-ext-archive" => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Load WebExtension Archive (.zip / .xpi / .crx)")
+                            .add_filter("WebExtension", &["zip", "xpi", "crx"])
+                            .pick_file()
+                        {
+                            if let Ok(bytes) = crate::net::read_file_bounded(
+                                &path,
+                                crate::extensions::MAX_EXTENSION_ARCHIVE_BYTES,
+                            ) {
+                                if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                                    match reg.load_from_archive_bytes(&bytes) {
+                                        Ok(id) => self.import_notes = vec![format!("Installed extension {id} from {}.", path.display())],
+                                        Err(e) => self.import_notes = vec![format!("Extension rejected: {e}")],
+                                    }
+                                }
+                            }
+                        }
+                        let target = Url::parse("about:extensions").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "import-ext-dir" => {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Load Unpacked Extension Folder (containing manifest.json)")
+                            .pick_folder()
+                        {
+                            if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                                match reg.load_from_dir(&dir) {
+                                    Ok(id) => self.import_notes = vec![format!("Loaded unpacked extension {id} from {}.", dir.display())],
+                                    Err(e) => self.import_notes = vec![format!("Unpacked extension rejected: {e}")],
+                                }
+                            }
+                        }
+                        let target = Url::parse("about:extensions").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "toggle-ext" => {
+                        let id = extract_form_query_param(url.query(), "id");
+                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                            reg.toggle(id.as_str());
+                        }
+                        let target = Url::parse("about:extensions").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "remove-ext" => {
+                        let id = extract_form_query_param(url.query(), "id");
+                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                            reg.remove(id.as_str());
+                        }
+                        let target = Url::parse("about:extensions").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "clear-ext-storage" => {
+                        let id = extract_form_query_param(url.query(), "id");
+                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
+                            reg.clear_storage(id.as_str());
+                        }
+                        let target = Url::parse("about:extensions").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
                     "export-pdf" => {
                         self.export_active_tab_pdf();
                     }
@@ -1222,6 +1297,9 @@ impl BrowserState {
                             tab.pending_download = None;
                         }
                         if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+                            reg.storage.clear();
+                        }
+                        if let Ok(mut reg) = crate::extensions::global_extension_registry().write() {
                             reg.storage.clear();
                         }
                         crate::shield::reset_filterlist_defaults();
@@ -1322,6 +1400,8 @@ impl BrowserState {
             "bookmarks" => self.render_bookmarks_html(),
             "vault" => self.render_vault_html(),
             "shield" => self.render_shield_html(),
+            "extensions" => self.render_extensions_html(),
+            "ext-popup" => self.render_ext_popup_html(url.query()),
             _ => return None,
         };
         let doc = parse_html(&html);
@@ -1526,7 +1606,7 @@ impl BrowserState {
               </ul>
             </div>
             <div class="card"><h2>Userscripts (*.user.js)</h2><p><a href="nihility://import-userscript">Install .user.js File</a></p>{us_html}</div>
-            <p><a href="nihility://clear-session">Clear All Session Data</a> | <a href="nihility://export-pdf">Export PDF</a> | <a href="about:nihility">Home</a></p>
+            <p><a href="about:extensions">Manage Sandboxed WebExtensions</a> | <a href="nihility://clear-session">Clear All Session Data</a> | <a href="nihility://export-pdf">Export PDF</a> | <a href="about:nihility">Home</a></p>
             <div class="card"><h2>Recent Blocks (RAM only)</h2>{blocked_list}</div>
             </div></body></html>"#,
             self.shield.total_blocked(),
@@ -1540,6 +1620,74 @@ impl BrowserState {
             if self.dark_mode { "ON" } else { "OFF" },
             self.cookie_jar.len()
         )
+    }
+
+    fn render_extensions_html(&self) -> String {
+        let notes_html = render_notes_html(&self.import_notes);
+        let list_html = crate::extensions::global_extension_registry()
+            .read()
+            .map(|reg| {
+                if reg.extensions.is_empty() {
+                    "<p>No WebExtensions loaded yet. Supported formats: unpacked folder (<code>manifest.json</code>), <code>.zip</code>, <code>.xpi</code>, and <code>.crx</code> (CRX2/CRX3).</p>".to_string()
+                } else {
+                    let mut s = String::from("<ul>");
+                    for ext in &reg.extensions {
+                        let status = if ext.enabled { "ON" } else { "OFF" };
+                        let eid = escape_html(&ext.id);
+                        let perms = if ext.manifest.permissions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            ext.manifest.permissions.join(", ")
+                        };
+                        let kb = reg.storage_bytes_used(&ext.id) / 1024;
+                        let popup_link = if ext.manifest.default_popup.is_some() {
+                            format!(" | <a href=\"about:ext-popup?id={eid}\">Open Popup</a>")
+                        } else {
+                            String::new()
+                        };
+                        s.push_str(&format!(
+                            "<li><strong>{}</strong> (MV{} · v{}) [{}] — Permissions: <code>{}</code> · Storage: {kb} KiB / 4096 KiB · <a href=\"nihility://toggle-ext?id={eid}\">Toggle</a>{popup_link} | <a href=\"nihility://clear-ext-storage?id={eid}\">Wipe Storage</a> | <a href=\"nihility://remove-ext?id={eid}\">Remove</a></li>",
+                            escape_html(&ext.manifest.name),
+                            ext.manifest.manifest_version,
+                            escape_html(&ext.manifest.version),
+                            status,
+                            escape_html(&perms)
+                        ));
+                    }
+                    s.push_str("</ul>");
+                    s
+                }
+            })
+            .unwrap_or_else(|_| "<p>Extensions unavailable.</p>".to_string());
+        format!(
+            r#"<!doctype html><html><head><title>Nihility Extensions</title><style>
+            body {{ background-color: #0e1017; color: #e4e7f0; padding: 36px 24px; }}
+            .shell {{ max-width: 820px; margin: 0 auto; }}
+            .card {{ background-color: #171b26; border: 1px solid #282f42; padding: 20px; margin: 14px 0; }}
+            h1 {{ color: #ffffff; font-size: 28px; margin: 0 0 8px 0; }}
+            a {{ color: #9f8cff; }}
+            code {{ background-color: #202636; padding: 2px 6px; }}
+            </style></head><body><div class="shell">
+            <h1>Nihility Sandboxed Extensions (MV2 / MV3)</h1>
+            <p>Extensions run isolated from <code>about:*</code> pages, vault credentials, and HTTP cookies (<code>4 MiB</code> local storage cap, <code>8 MiB</code> unpacked cap).</p>
+            {notes_html}
+            <div class="card">
+              <p><a href="nihility://import-ext-archive">Load .zip / .xpi / .crx Archive</a> | <a href="nihility://import-ext-dir">Load Unpacked Folder</a> | <a href="about:shield">Shield</a> | <a href="about:nihility">Home</a></p>
+              {list_html}
+            </div>
+            </div></body></html>"#
+        )
+    }
+
+    fn render_ext_popup_html(&self, query: Option<&str>) -> String {
+        let id = extract_form_query_param(query, "id");
+        crate::extensions::global_extension_registry()
+            .read()
+            .ok()
+            .and_then(|reg| reg.render_popup_html(&id).map(|(_, html)| html))
+            .unwrap_or_else(|| {
+                "<!doctype html><html><head><title>Extension Popup</title></head><body style=\"background:#0e1017;color:#e4e7f0;padding:24px;\"><p>Extension popup not found.</p><p><a style=\"color:#9f8cff;\" href=\"about:extensions\">Back to Extensions</a></p></body></html>".to_string()
+            })
     }
 
     pub fn go_back(
@@ -2588,6 +2736,42 @@ impl BrowserState {
                         (s_list, e_list)
                     })
                     .unwrap_or_default();
+                let (ext_bundle, ext_stores) = if matches!(final_url.scheme(), "http" | "https") {
+                    crate::extensions::global_extension_registry()
+                        .read()
+                        .map(|reg| {
+                            let b = reg.matching_content_assets(&final_url);
+                            let mut st = HashMap::new();
+                            for (eid, _, _, _) in b.start_scripts.iter().chain(b.end_scripts.iter()) {
+                                st.entry(eid.clone()).or_insert_with(|| {
+                                    reg.storage.get(eid).cloned().unwrap_or_default()
+                                });
+                            }
+                            (b, st)
+                        })
+                        .unwrap_or_else(|_| {
+                            (
+                                crate::extensions::MatchedContentBundle {
+                                    css_blocks: Vec::new(),
+                                    start_scripts: Vec::new(),
+                                    end_scripts: Vec::new(),
+                                },
+                                HashMap::new(),
+                            )
+                        })
+                } else {
+                    (
+                        crate::extensions::MatchedContentBundle {
+                            css_blocks: Vec::new(),
+                            start_scripts: Vec::new(),
+                            end_scripts: Vec::new(),
+                        },
+                        HashMap::new(),
+                    )
+                };
+                for css in ext_bundle.css_blocks {
+                    external_css.push(css);
+                }
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
                 }
@@ -2612,7 +2796,12 @@ impl BrowserState {
                 let t_style_js = Instant::now();
                 let mut js_elapsed_ms = 0u32;
                 let (final_doc, final_styles, final_title, extra_logs, extra_net, init_hist) =
-                    if scripts.is_empty() && us_start.is_empty() && us_end.is_empty() {
+                    if scripts.is_empty()
+                        && us_start.is_empty()
+                        && us_end.is_empty()
+                        && ext_bundle.start_scripts.is_empty()
+                        && ext_bundle.end_scripts.is_empty()
+                    {
                         let vp_styles = compute_styles_for_viewport(&doc, &external_css, viewport);
                         (doc, vp_styles, title, Vec::new(), Vec::new(), Vec::new())
                     } else {
@@ -2628,6 +2817,10 @@ impl BrowserState {
                         for (us, st) in &us_start {
                             rt.eval_userscript(us, st);
                         }
+                        for (eid, _name, perms, js) in &ext_bundle.start_scripts {
+                            let st = ext_stores.get(eid).cloned().unwrap_or_default();
+                            rt.eval_extension_content(eid, perms, &st, js);
+                        }
                         for (src, is_module) in &scripts {
                             if *is_module {
                                 rt.eval_module_script(src);
@@ -2637,6 +2830,10 @@ impl BrowserState {
                         }
                         for (us, st) in &us_end {
                             rt.eval_userscript(us, st);
+                        }
+                        for (eid, _name, perms, js) in &ext_bundle.end_scripts {
+                            let st = ext_stores.get(eid).cloned().unwrap_or_default();
+                            rt.eval_extension_content(eid, perms, &st, js);
                         }
                         rt.dispatch_dom_content_loaded();
                         js_elapsed_ms = t_js.elapsed().as_millis().min(u32::MAX as u128) as u32;

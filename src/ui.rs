@@ -43,6 +43,7 @@ pub enum UiAction {
     Bookmarks,
     Vault,
     DevToolsToggle,
+    Extensions,
     Shield,
     Toolbar,
     Viewport,
@@ -65,6 +66,7 @@ pub struct ToolbarLayout {
     pub bookmarks: Rect,
     pub vault: Rect,
     pub devtools_btn: Rect,
+    pub ext_btn: Rect,
     pub shield: Rect,
     pub viewport: Rect,
     pub devtools: Option<DevToolsLayout>,
@@ -125,10 +127,11 @@ impl ToolbarLayout {
         let reload = Rect { x, y: btn_y, width: btn_sz, height: btn_sz };
         x += btn_sz + 8.0;
 
-        let right_pill_w = if w < 560.0 { 38.0 } else { 52.0 };
-        let dt_w = if w < 560.0 { 32.0 } else { 40.0 };
-        let shield_w = if w < 560.0 { 46.0 } else { 68.0 };
-        let right_total = right_pill_w * 2.0 + dt_w + shield_w + gap * 3.0 + 10.0;
+        let right_pill_w = if w < 560.0 { 34.0 } else { 48.0 };
+        let dt_w = if w < 560.0 { 28.0 } else { 36.0 };
+        let ext_w = if w < 560.0 { 32.0 } else { 38.0 };
+        let shield_w = if w < 560.0 { 42.0 } else { 64.0 };
+        let right_total = right_pill_w * 2.0 + dt_w + ext_w + shield_w + gap * 4.0 + 10.0;
         let rx = (w - right_total).max(x + 56.0);
 
         let bookmarks = Rect { x: rx, y: btn_y, width: right_pill_w, height: btn_sz };
@@ -144,8 +147,14 @@ impl ToolbarLayout {
             width: dt_w,
             height: btn_sz,
         };
-        let shield = Rect {
+        let ext_btn = Rect {
             x: devtools_btn.x + dt_w + gap,
+            y: btn_y,
+            width: ext_w,
+            height: btn_sz,
+        };
+        let shield = Rect {
+            x: ext_btn.x + ext_w + gap,
             y: btn_y,
             width: shield_w,
             height: btn_sz,
@@ -183,6 +192,7 @@ impl ToolbarLayout {
             bookmarks,
             vault,
             devtools_btn,
+            ext_btn,
             shield,
             viewport,
             devtools,
@@ -301,6 +311,8 @@ impl ToolbarLayout {
             UiAction::Vault
         } else if self.devtools_btn.contains(px, py) {
             UiAction::DevToolsToggle
+        } else if self.ext_btn.contains(px, py) {
+            UiAction::Extensions
         } else if self.shield.contains(px, py) {
             UiAction::Shield
         } else if py < CHROME_HEIGHT {
@@ -982,6 +994,14 @@ pub fn render_browser_frame(
         "DT",
         if devtools.open { ACCENT } else { BTN_TEXT },
         tb.devtools_btn.contains(mx, my),
+    );
+    draw_pill_btn(
+        &mut canvas,
+        fonts,
+        tb.ext_btn,
+        "Ext",
+        BTN_TEXT,
+        tb.ext_btn.contains(mx, my),
     );
     let shield_label = format!("S:{}", browser.shield.total_blocked());
     draw_pill_btn(
