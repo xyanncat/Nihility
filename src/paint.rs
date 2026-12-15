@@ -1358,7 +1358,9 @@ mod tests {
         let toolbar = RgbaSprite::load_embedded_logo(30, true).expect("toolbar sprite decode failed");
         let opaque_pixels = toolbar
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[3] > 200)
             .count();
         assert!(opaque_pixels > 100, "expected visible purple logo pixels");

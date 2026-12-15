@@ -150,7 +150,7 @@ pub fn export_layout_to_pdf(title: &str, layout: &LayoutOutput) -> Result<Vec<u8
             continue;
         }
         let mut rgb = Vec::with_capacity(frag.sprite.width * frag.sprite.height * 3);
-        for px in frag.sprite.rgba.chunks_exact(4) {
+        for px in frag.sprite.rgba.as_chunks::<4>().0 {
             let a = px[3] as f32 / 255.0;
             let blend = |ch: u8, bg: u8| -> u8 {
                 ((ch as f32) * a + (bg as f32) * (1.0 - a)).round() as u8
@@ -407,7 +407,7 @@ mod tests {
             Arc::new(RgbaSprite {
                 width: 4,
                 height: 4,
-                rgba: vec![139, 92, 246, 255].repeat(16),
+                rgba: [139, 92, 246, 255].repeat(16),
             }),
         );
         let mut layout = layout_document_with_frames(

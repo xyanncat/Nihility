@@ -64,6 +64,7 @@ impl DohProvider {
 pub enum ProxyMode {
     Direct,
     Tor,
+    #[allow(dead_code)]
     Socks5h(String),
 }
 

@@ -2340,11 +2340,10 @@ impl TabMediaState {
             });
             p.status_label = "WebRTC Live".to_string();
         } else {
-            let mut frames = Vec::with_capacity(1);
-            frames.push(DecodedVideoFrame {
+            let frames = vec![DecodedVideoFrame {
                 pts_secs: 0.0,
                 sprite,
-            });
+            }];
             self.set_decoded(
                 node_id,
                 MediaKind::Video,

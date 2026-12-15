@@ -616,7 +616,7 @@ impl WebGlContextState {
         let w = width.clamp(1, MAX_GL_DIM);
         let h = height.clamp(1, MAX_GL_DIM);
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 0, 0, 255]);
         }
         Self {
@@ -792,7 +792,7 @@ impl WebGlContextState {
 
     pub fn clear(&mut self) {
         let c = self.clear_rgba;
-        for px in self.rgba.chunks_exact_mut(4) {
+        for px in self.rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&c);
         }
         self.depth_buffer.fill(1.0);

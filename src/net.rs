@@ -559,8 +559,6 @@ const MAX_DECLARED_MEDIA_TOTAL: usize = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MediaStreamChunk {
-    pub offset: usize,
-    pub total_bytes: Option<usize>,
     pub final_url: Url,
     pub content_type: Option<String>,
     pub bytes: Vec<u8>,
@@ -883,10 +881,7 @@ where
         let single = fetch_media_range_progressive(base_url, target_url, policy, max_chunk_window_bytes)?;
         return match single {
             Ok(bin) => {
-                let total = Some(bin.bytes.len());
                 let _ = on_chunk(MediaStreamChunk {
-                    offset: 0,
-                    total_bytes: total,
                     final_url: bin.final_url,
                     content_type: bin.content_type,
                     bytes: bin.bytes,
@@ -940,10 +935,7 @@ where
         let status = chunk.resource.status;
         if status == 200 {
             if chunk_idx == 0 {
-                let len = chunk.resource.bytes.len();
                 let _ = on_chunk(MediaStreamChunk {
-                    offset: 0,
-                    total_bytes: Some(len),
                     final_url: chunk.resource.final_url,
                     content_type: chunk.resource.content_type,
                     bytes: chunk.resource.bytes,
@@ -991,8 +983,6 @@ where
             None => expected_len < chunk_cap,
         };
         let keep_going = on_chunk(MediaStreamChunk {
-            offset: start,
-            total_bytes: total,
             final_url: chunk.resource.final_url,
             content_type: chunk.resource.content_type,
             bytes: chunk.resource.bytes,
