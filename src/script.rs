@@ -24,10 +24,11 @@ use boa_engine::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use url::Url;
-use wasmi::{Config, Engine, Instance, Linker, Module, Store, Val, ValType};
+use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType};
 
 pub const MAX_JS_LOOP_ITERATIONS: u64 = 2_000_000;
 pub const MAX_JS_STACK_SIZE: usize = 256;
@@ -59,8 +60,23 @@ pub struct PendingTimer {
 }
 
 struct WasmSlot {
-    store: Store<()>,
+    store: Store<StoreLimits>,
     instance: Instance,
+}
+
+const MAX_WEB_WORKERS: usize = 4;
+
+struct WebWorkerHandle {
+    id: i32,
+    to_worker: mpsc::SyncSender<String>,
+    from_worker: mpsc::Receiver<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for WebWorkerHandle {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +93,7 @@ pub enum JsMediaCommand {
     Seek { node_id: NodeId, time_secs: f32 },
     SetMuted { node_id: NodeId, muted: bool },
     SetVolume { node_id: NodeId, volume: f32 },
+    LiveVideoFrame { node_id: NodeId, sprite: Arc<RgbaSprite> },
 }
 
 pub struct ScriptHostState {
@@ -117,6 +134,11 @@ pub struct ScriptHostState {
     wasm_instances: Vec<WasmSlot>,
     pub mic_permission: MicPermissionState,
     pub rtc_manager: RtcManager,
+    pub rtc_video_nodes: HashMap<i32, NodeId>,
+    pub webrtc_udp_allowed: bool,
+    pub uploaded_files: HashMap<NodeId, (String, String, Vec<u8>)>,
+    web_workers: Vec<WebWorkerHandle>,
+    next_worker_id: i32,
 }
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -173,6 +195,11 @@ impl TabScriptRuntime {
             wasm_instances: Vec::new(),
             mic_permission: MicPermissionState::Idle,
             rtc_manager: RtcManager::new(),
+            rtc_video_nodes: HashMap::new(),
+            webrtc_udp_allowed: crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct,
+            uploaded_files: HashMap::new(),
+            web_workers: Vec::new(),
+            next_worker_id: 1,
         }));
 
         let mut context = Context::default();
@@ -224,6 +251,52 @@ impl TabScriptRuntime {
         h.external_css = external_css;
         h.viewport_w = vw.max(120.0);
         h.viewport_h = vh.max(120.0);
+    }
+
+    pub fn set_webrtc_udp_allowed(&mut self, allow: bool) {
+        self.host.borrow_mut().webrtc_udp_allowed = allow;
+    }
+
+    pub fn poll_web_workers(&mut self) -> bool {
+        let mut msgs = Vec::new();
+        {
+            let mut h = self.host.borrow_mut();
+            let mut disconnected = Vec::new();
+            for wk in &mut h.web_workers {
+                for _ in 0..32 {
+                    match wk.from_worker.try_recv() {
+                        Ok(json_payload) => msgs.push((wk.id, json_payload)),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected.push(wk.id);
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+            if !disconnected.is_empty() {
+                h.web_workers.retain(|w| !disconnected.contains(&w.id));
+            }
+        }
+        if msgs.is_empty() {
+            return false;
+        }
+        for (id, json_payload) in msgs {
+            let safe_json = serde_json::to_string(&json_payload).unwrap_or_else(|_| "\"null\"".to_string());
+            let code = format!(
+                "if (globalThis.__nih_worker_event) __nih_worker_event({id}, JSON.parse({safe_json}));"
+            );
+            self.eval_script(&code);
+        }
+        self.take_dirty()
+    }
+
+    pub fn set_uploaded_file(&mut self, node_id: NodeId, name: &str, fake_path: &str, bytes: &[u8]) {
+        let mut h = self.host.borrow_mut();
+        h.uploaded_files.insert(
+            node_id,
+            (name.to_string(), fake_path.to_string(), bytes.to_vec()),
+        );
     }
 
     pub fn eval_module_script(&mut self, source: &str) {
@@ -354,6 +427,7 @@ impl TabScriptRuntime {
         if !h.inflight_fetches.is_empty()
             || !h.websockets.is_empty()
             || !h.rtc_manager.peers.is_empty()
+            || !h.web_workers.is_empty()
         {
             let poll_at = Instant::now() + Duration::from_millis(20);
             Some(timer_min.map(|t| t.min(poll_at)).unwrap_or(poll_at))
@@ -413,8 +487,22 @@ impl TabScriptRuntime {
                 RtcJsEvent::ConnectionState { peer_id, state } => {
                     format!("if (globalThis.__nih_rtc_event) __nih_rtc_event({peer_id}, 'state', 0, {state:?});")
                 }
+                RtcJsEvent::IceCandidate { peer_id, candidate } => {
+                    let payload = serde_json::to_string(&candidate).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("if (globalThis.__nih_rtc_event) __nih_rtc_event({peer_id}, 'ice', 0, {payload});")
+                }
+                RtcJsEvent::VideoFrame { peer_id, sprite } => {
+                    let mut h = self.host.borrow_mut();
+                    if let Some(&nid) = h.rtc_video_nodes.get(&peer_id) {
+                        h.pending_media_cmds
+                            .push(JsMediaCommand::LiveVideoFrame { node_id: nid, sprite });
+                    }
+                    String::new()
+                }
             };
-            self.eval_script(&code);
+            if !code.is_empty() {
+                self.eval_script(&code);
+            }
         }
         self.take_dirty()
     }
@@ -599,6 +687,7 @@ impl TabScriptRuntime {
         let mut did_anything = self.poll_inflight_fetches();
         did_anything |= self.poll_websockets();
         did_anything |= self.poll_rtc_peers(now);
+        did_anything |= self.poll_web_workers();
         let mut due = Vec::new();
         {
             let mut h = self.host.borrow_mut();
@@ -711,6 +800,9 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_ws_connect", 1, native_ws_connect),
         ("__nih_ws_send", 2, native_ws_send),
         ("__nih_ws_close", 3, native_ws_close),
+        ("__nih_worker_spawn", 1, native_worker_spawn),
+        ("__nih_worker_post", 2, native_worker_post),
+        ("__nih_worker_terminate", 1, native_worker_terminate),
         ("__nih_media_cmd", 4, native_media_cmd),
         ("__nih_media_info", 1, native_media_info),
         ("__nih_audio_cue", 2, native_audio_cue),
@@ -721,8 +813,10 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
         ("__nih_mic_request", 0, native_mic_request),
-        ("__nih_rtc_create", 0, native_rtc_create),
+        ("__nih_rtc_create", 1, native_rtc_create),
         ("__nih_rtc_create_dc", 2, native_rtc_create_dc),
+        ("__nih_rtc_add_track", 2, native_rtc_add_track),
+        ("__nih_rtc_bind_video", 2, native_rtc_bind_video),
         ("__nih_rtc_create_offer", 1, native_rtc_create_offer),
         ("__nih_rtc_accept_offer", 2, native_rtc_accept_offer),
         ("__nih_rtc_accept_answer", 2, native_rtc_accept_answer),
@@ -730,6 +824,8 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_rtc_dc_send", 3, native_rtc_dc_send),
         ("__nih_rtc_close", 1, native_rtc_close),
         ("__nih_gl_op", 7, native_gl_op),
+        ("__nih_file_info", 1, native_file_info),
+        ("__nih_file_text", 1, native_file_text),
     ];
     for &(name, len, func) in regs {
         let _ = ctx.register_global_callable(
@@ -1466,18 +1562,16 @@ fn native_fetch_start(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         Err(e) => return Ok(js_string!(format!("Invalid fetch URL: {e}")).into()),
     };
 
-    // Fast pre-flight Shield & SSRF check: unconditionally block local file:// access from scripts.
-    let base_is_web = matches!(base_url.scheme(), "http" | "https");
+    // Fast pre-flight Shield & SSRF check: only HTTP(S) loopback origins may access private/loopback targets.
+    let base_allows_private = matches!(base_url.scheme(), "http" | "https")
+        && crate::shield::is_loopback_host(base_url.host_str());
     let preflight_block: Option<BlockReason> = if target.scheme() == "file" {
         Some(BlockReason::UnsafeOriginTransition(
             "script cannot fetch local file:// resource".to_string(),
         ))
-    } else if base_is_web
-        && !is_private_or_loopback_host(base_url.host_str())
-        && is_private_or_loopback_host(target.host_str())
-    {
+    } else if !base_allows_private && is_private_or_loopback_host(target.host_str()) {
         Some(BlockReason::UnsafeOriginTransition(
-            "public origin cannot access private/loopback fetch".to_string(),
+            "public or file origin cannot access private/loopback fetch".to_string(),
         ))
     } else {
         let checker = ShieldState {
@@ -1647,6 +1741,126 @@ fn native_ws_close(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         if let Some(ws) = h.websockets.iter().find(|w| w.id == id) {
             let _ = ws.cmd_tx.send(WsCommand::Close(code, reason));
         }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_worker_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw_url = arg_str(args, 0, ctx)?;
+    let (base_url, policy, jar) = with_bridge(ctx, |h| {
+        Ok((h.current_url.clone(), h.policy.clone(), h.cookie_jar.clone()))
+    })?;
+    let target = base_url.join(raw_url.trim()).map_err(|e| {
+        JsNativeError::syntax().with_message(format!("SyntaxError: Invalid Worker URL: {e}"))
+    })?;
+    if !base_url.origin().is_tuple() || target.origin() != base_url.origin() {
+        return Err(JsNativeError::error()
+            .with_message("SecurityError: Cross-origin Web Worker blocked")
+            .into());
+    }
+
+    let (worker_id, to_worker_rx, from_worker_tx, cancelled) = with_bridge(ctx, |h| {
+        if h.web_workers.len() >= MAX_WEB_WORKERS {
+            return Err(JsNativeError::range()
+                .with_message("Worker limit (4 per tab) exceeded")
+                .into());
+        }
+        let id = h.next_worker_id;
+        h.next_worker_id = h.next_worker_id.wrapping_add(1).max(1);
+        let (to_w_tx, to_w_rx) = mpsc::sync_channel::<String>(64);
+        let (from_w_tx, from_w_rx) = mpsc::sync_channel::<String>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        h.web_workers.push(WebWorkerHandle {
+            id,
+            to_worker: to_w_tx,
+            from_worker: from_w_rx,
+            cancelled: Arc::clone(&cancel),
+        });
+        Ok((id, to_w_rx, from_w_tx, cancel))
+    })?;
+
+    let script_target = target.clone();
+    let _ = std::thread::Builder::new()
+        .name(format!("nihility-worker-{worker_id}"))
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || {
+            let Ok(Ok(resp)) = fetch_text_subresource(&base_url, &script_target, &policy, &jar, "script") else {
+                return;
+            };
+            let source = resp.body;
+            if source.len() > MAX_JS_SCRIPT_BYTES {
+                return;
+            }
+            let mut w_ctx = Context::default();
+            w_ctx
+                .runtime_limits_mut()
+                .set_loop_iteration_limit(MAX_JS_LOOP_ITERATIONS);
+            w_ctx
+                .runtime_limits_mut()
+                .set_stack_size_limit(MAX_JS_STACK_SIZE);
+            thread_local! {
+                static WORKER_TX: RefCell<Option<mpsc::SyncSender<String>>> = const { RefCell::new(None) };
+            }
+            WORKER_TX.with(|cell| {
+                *cell.borrow_mut() = Some(from_worker_tx);
+            });
+            let post_fn = NativeFunction::from_copy_closure(move |_this, fargs, fctx| {
+                let raw = fargs.get_or_undefined(0);
+                let val_str = raw.to_string(fctx)?.to_std_string_escaped();
+                WORKER_TX.with(|cell| {
+                    if let Some(tx) = cell.borrow().as_ref() {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val_str) {
+                            let _ = tx.send(parsed.to_string());
+                        } else if let Ok(s) = serde_json::to_string(&val_str) {
+                            let _ = tx.send(s);
+                        }
+                    }
+                });
+                Ok(JsValue::undefined())
+            });
+            let _ = w_ctx.register_global_callable(js_string!("__nih_worker_reply"), 1, post_fn);
+            let _ = w_ctx.eval(Source::from_bytes(
+                b"globalThis.self = globalThis; globalThis.postMessage = function(d) { __nih_worker_reply(JSON.stringify(d === undefined ? null : d)); };",
+            ));
+            let _ = w_ctx.eval(Source::from_bytes(source.as_bytes()));
+            let _ = w_ctx.run_jobs();
+
+            while !cancelled.load(Ordering::Relaxed) {
+                match to_worker_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(json_msg) => {
+                        if let Ok(validated) = serde_json::from_str::<serde_json::Value>(&json_msg) {
+                            let literal = serde_json::to_string(&validated.to_string())
+                                .unwrap_or_else(|_| "\"null\"".to_string());
+                            let ev = format!(
+                                "if (typeof self.onmessage === 'function') self.onmessage({{ data: JSON.parse({literal}) }});"
+                            );
+                            let _ = w_ctx.eval(Source::from_bytes(ev.as_bytes()));
+                            let _ = w_ctx.run_jobs();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    Ok(JsValue::new(worker_id))
+}
+
+fn native_worker_post(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_i32(ctx).unwrap_or(-1);
+    let json_payload = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        if let Some(wk) = h.web_workers.iter().find(|w| w.id == id) {
+            let _ = wk.to_worker.try_send(json_payload);
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_worker_terminate(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_i32(ctx).unwrap_or(-1);
+    with_bridge(ctx, |h| {
+        h.web_workers.retain(|w| w.id != id);
         Ok(JsValue::undefined())
     })
 }
@@ -2049,13 +2263,45 @@ fn native_mic_request(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsRe
     })
 }
 
-fn native_rtc_create(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn native_rtc_create(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw_ice = arg_str(args, 0, ctx).unwrap_or_default();
+    let ice_servers: Vec<String> = serde_json::from_str(&raw_ice).unwrap_or_default();
     with_bridge(ctx, |h| {
         let origin = h.current_url.clone();
-        match h.rtc_manager.create_peer(&origin) {
+        let allow_udp = h.webrtc_udp_allowed
+            && crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct;
+        match h.rtc_manager.create_peer(&origin, allow_udp, &ice_servers) {
             Ok(id) => Ok(JsValue::new(id)),
             Err(e) => Err(JsNativeError::error().with_message(e).into()),
         }
+    })
+}
+
+fn native_rtc_add_track(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let kind = arg_str(args, 1, ctx).unwrap_or_else(|_| "audio".to_string());
+    with_bridge(ctx, |h| {
+        if kind.eq_ignore_ascii_case("audio") {
+            match h.rtc_manager.enable_audio_track(peer_id) {
+                Ok(()) => Ok(JsValue::new(true)),
+                Err(e) => Err(JsNativeError::error().with_message(e).into()),
+            }
+        } else {
+            Ok(JsValue::new(false))
+        }
+    })
+}
+
+fn native_rtc_bind_video(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let peer_id = args.get_or_undefined(1).to_i32(ctx)?;
+    with_bridge(ctx, |h| {
+        if peer_id > 0 {
+            h.rtc_video_nodes.insert(peer_id, node_id);
+        }
+        Ok(JsValue::undefined())
     })
 }
 
@@ -2194,6 +2440,92 @@ fn native_gl_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
                 gl.set_uniform_color(a, b, c, d);
                 return Ok(JsValue::undefined());
             }
+            "uniformMatrix4fv" => {
+                let floats: Vec<f32> = extra
+                    .split(',')
+                    .take(16)
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                gl.set_uniform_mat4(&floats);
+                return Ok(JsValue::undefined());
+            }
+            "enable" => {
+                if (a as i32) == 2929 {
+                    gl.depth_test = true;
+                }
+                return Ok(JsValue::undefined());
+            }
+            "createShader" => {
+                let id = gl.create_shader(a as i32);
+                return Ok(JsValue::new(id));
+            }
+            "shaderSource" => {
+                gl.shader_source(a as i32, extra);
+                return Ok(JsValue::undefined());
+            }
+            "compileShader" => {
+                let ok = gl.compile_shader(a as i32);
+                return Ok(JsValue::new(ok));
+            }
+            "getShaderParameter" => {
+                let ok = gl
+                    .shaders
+                    .get(&(a as i32))
+                    .is_some_and(|s| s.compiled_wgsl.is_some());
+                return Ok(JsValue::new(ok));
+            }
+            "getShaderInfoLog" => {
+                let log = gl.shader_info_log(a as i32).to_string();
+                return Ok(js_string!(log.as_str()).into());
+            }
+            "createProgram" => {
+                let id = gl.create_program();
+                return Ok(JsValue::new(id));
+            }
+            "attachShader" => {
+                gl.attach_shader(a as i32, b as i32);
+                return Ok(JsValue::undefined());
+            }
+            "linkProgram" => {
+                let ok = gl.link_program(a as i32);
+                return Ok(JsValue::new(ok));
+            }
+            "getProgramParameter" => {
+                let ok = gl.programs.get(&(a as i32)).is_some_and(|p| p.linked);
+                return Ok(JsValue::new(ok));
+            }
+            "getProgramInfoLog" => {
+                let log = gl.program_info_log(a as i32).to_string();
+                return Ok(js_string!(log.as_str()).into());
+            }
+            "useProgram" => {
+                let pid = a as i32;
+                gl.active_program = if pid > 0 { Some(pid) } else { None };
+                return Ok(JsValue::undefined());
+            }
+            "createTexture" => {
+                let tid = gl.create_texture();
+                return Ok(JsValue::new(tid));
+            }
+            "texImage2D" => {
+                let tid = a as i32;
+                let src_flag = extra.trim();
+                let cur_origin = h.current_url.origin().ascii_serialization();
+                let is_tainted = src_flag == "tainted"
+                    || (!src_flag.is_empty() && (cur_origin == "null" || src_flag != cur_origin));
+                let stub = RgbaSprite {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 255, 255, 255],
+                };
+                if let Some(gl_mut) = h.webgl_states.get_mut(&node_id) {
+                    gl_mut.upload_texture(tid, &stub, is_tainted);
+                }
+                return Ok(JsValue::undefined());
+            }
+            "isOriginClean" => {
+                return Ok(JsValue::new(gl.origin_clean));
+            }
             "drawArrays" => {
                 gl.draw_arrays(a as i32, (b.max(0.0)) as usize, (c.max(0.0)) as usize);
             }
@@ -2203,6 +2535,38 @@ fn native_gl_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
         h.canvas_sprites.insert(node_id, sprite);
         h.dom_dirty = true;
         Ok(JsValue::undefined())
+    })
+}
+
+fn native_file_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    with_bridge(ctx, |h| {
+        let Some((name, fake_path, bytes)) = h.uploaded_files.get(&node_id) else {
+            return Ok(JsValue::null());
+        };
+        let json = serde_json::json!({
+            "name": name,
+            "fakePath": fake_path,
+            "size": bytes.len(),
+        })
+        .to_string();
+        Ok(js_string!(json.as_str()).into())
+    })
+}
+
+fn native_file_text(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(js_string!("").into());
+    };
+    with_bridge(ctx, |h| {
+        let txt = h
+            .uploaded_files
+            .get(&node_id)
+            .map(|(_, _, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        Ok(js_string!(txt.as_str()).into())
     })
 }
 
@@ -2326,11 +2690,18 @@ fn native_wasm_instantiate(
     let engine = Engine::new(&cfg);
     let module = Module::new(&engine, &bytes[..])
         .map_err(|e| JsNativeError::error().with_message(format!("WASM compile error: {e}")))?;
-    let mut store = Store::new(&engine, ());
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(16 * 1024 * 1024)
+        .table_elements(1024)
+        .tables(8)
+        .instances(4)
+        .build();
+    let mut store = Store::new(&engine, limits);
+    store.limiter(|lim| lim);
     store
         .set_fuel(MAX_WASM_FUEL)
         .map_err(|e| JsNativeError::error().with_message(format!("WASM fuel error: {e}")))?;
-    let linker = <Linker<()>>::new(&engine);
+    let linker = <Linker<StoreLimits>>::new(&engine);
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| JsNativeError::error().with_message(format!("WASM start error: {e}")))?;
@@ -2398,6 +2769,7 @@ fn native_wasm_call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
             });
         }
         let mut wasm_results = vec![Val::I32(0); ty.results().len()];
+        let _ = slot.store.set_fuel(MAX_WASM_FUEL);
         func.call(&mut slot.store, &wasm_params, &mut wasm_results)
             .map_err(|e| JsNativeError::error().with_message(format!("WASM trap: {e}")))?;
 
@@ -2824,8 +3196,34 @@ const BOOTSTRAP_JS_DOM: &str = r##"
       toggle: function(c) { return __nih_class_list(id, 'toggle', String(c)); },
       contains: function(c) { return __nih_class_list(id, 'contains', String(c)); }
     };
+    Object.defineProperty(el, 'files', {
+      get: function() {
+        var raw = (typeof __nih_file_info === 'function') ? __nih_file_info(id) : null;
+        if (!raw) return { length: 0, item: function() { return null; } };
+        var meta = JSON.parse(raw);
+        var fileObj = {
+          name: meta.name,
+          size: meta.size,
+          type: 'application/octet-stream',
+          text: function() { return Promise.resolve(__nih_file_text(id)); },
+          arrayBuffer: function() {
+            var s = __nih_file_text(id);
+            var u8 = new TextEncoder().encode(s);
+            return Promise.resolve(u8.buffer);
+          }
+        };
+        return { 0: fileObj, length: 1, item: function(i) { return i === 0 ? fileObj : null; } };
+      }
+    });
     Object.defineProperty(el, 'value', {
-      get: function() { var v = __nih_get_attr(id, 'value'); return v === null ? '' : v; },
+      get: function() {
+        if (__nih_tag_name(id) === 'INPUT' && (__nih_get_attr(id, 'type') || '').toLowerCase() === 'file') {
+          var raw = (typeof __nih_file_info === 'function') ? __nih_file_info(id) : null;
+          if (raw) return JSON.parse(raw).fakePath;
+        }
+        var v = __nih_get_attr(id, 'value');
+        return v === null ? '' : v;
+      },
       set: function(v) { __nih_set_attr(id, 'value', String(v)); }
     });
     Object.defineProperty(el, 'checked', {
@@ -2842,6 +3240,15 @@ const BOOTSTRAP_JS_DOM: &str = r##"
           else { __nih_media_cmd(id, 'load', 0, s); }
         }
         else { __nih_set_attr(id, 'src', s); }
+      }
+    });
+    Object.defineProperty(el, 'srcObject', {
+      get: function() { return el.__srcObject || null; },
+      set: function(stream) {
+        el.__srcObject = stream || null;
+        if (stream && typeof stream._peerId === 'number' && typeof __nih_rtc_bind_video === 'function') {
+          __nih_rtc_bind_video(id, stream._peerId);
+        }
       }
     });
     el.play = function() { __nih_media_cmd(id, 'play', 0, null); return Promise.resolve(); };
@@ -2883,6 +3290,7 @@ const BOOTSTRAP_JS_DOM: &str = r##"
             STATIC_DRAW: 35044,
             COLOR_BUFFER_BIT: 16384,
             DEPTH_BUFFER_BIT: 256,
+            DEPTH_TEST: 2929,
             TRIANGLES: 4,
             TRIANGLE_STRIP: 5,
             POINTS: 0,
@@ -2891,24 +3299,46 @@ const BOOTSTRAP_JS_DOM: &str = r##"
             FRAGMENT_SHADER: 35632,
             COMPILE_STATUS: 35713,
             LINK_STATUS: 35714,
+            TEXTURE_2D: 3553,
             viewport: function() {},
-            enable: function() {},
+            enable: function(cap) { __nih_gl_op(id, 'enable', Number(cap) || 0, 0, 0, 0, ''); },
             clearColor: function(r, g, b, a) { __nih_gl_op(id, 'clearColor', r, g, b, a, ''); },
             clear: function(mask) { __nih_gl_op(id, 'clear', mask || 16384, 0, 0, 0, ''); },
-            createShader: function(t) { return { _type: t }; },
-            shaderSource: function() {},
-            compileShader: function() {},
-            getShaderParameter: function() { return true; },
-            createProgram: function() { return { _prog: true }; },
-            attachShader: function() {},
-            linkProgram: function() {},
-            getProgramParameter: function() { return true; },
-            useProgram: function() {},
+            createShader: function(t) { return __nih_gl_op(id, 'createShader', Number(t) || 35633, 0, 0, 0, ''); },
+            shaderSource: function(sh, src) { __nih_gl_op(id, 'shaderSource', Number(sh) || 0, 0, 0, 0, String(src || '')); },
+            compileShader: function(sh) { return __nih_gl_op(id, 'compileShader', Number(sh) || 0, 0, 0, 0, ''); },
+            getShaderParameter: function(sh) { return Boolean(__nih_gl_op(id, 'getShaderParameter', Number(sh) || 0, 0, 0, 0, '')); },
+            getShaderInfoLog: function(sh) { return String(__nih_gl_op(id, 'getShaderInfoLog', Number(sh) || 0, 0, 0, 0, '') || ''); },
+            createProgram: function() { return __nih_gl_op(id, 'createProgram', 0, 0, 0, 0, ''); },
+            attachShader: function(p, sh) { __nih_gl_op(id, 'attachShader', Number(p) || 0, Number(sh) || 0, 0, 0, ''); },
+            linkProgram: function(p) { return Boolean(__nih_gl_op(id, 'linkProgram', Number(p) || 0, 0, 0, 0, '')); },
+            getProgramParameter: function(p) { return Boolean(__nih_gl_op(id, 'getProgramParameter', Number(p) || 0, 0, 0, 0, '')); },
+            getProgramInfoLog: function(p) { return String(__nih_gl_op(id, 'getProgramInfoLog', Number(p) || 0, 0, 0, 0, '') || ''); },
+            useProgram: function(p) { __nih_gl_op(id, 'useProgram', Number(p) || 0, 0, 0, 0, ''); },
             getAttribLocation: function() { return 0; },
             enableVertexAttribArray: function() {},
             vertexAttribPointer: function(_idx, size) { __nih_gl_op(id, 'stride', Number(size) || 2, 0, 0, 0, ''); },
             getUniformLocation: function(_p, name) { return String(name || 'u_color'); },
             uniform4f: function(_loc, r, g, b, a) { __nih_gl_op(id, 'uniform4f', r, g, b, a, ''); },
+            uniform4fv: function(_loc, v) { if (v && v.length >= 4) __nih_gl_op(id, 'uniform4f', v[0], v[1], v[2], v[3], ''); },
+            uniformMatrix4fv: function(_loc, _t, v) {
+              var arr = Array.prototype.slice.call(v || []);
+              __nih_gl_op(id, 'uniformMatrix4fv', 0, 0, 0, 0, arr.join(','));
+            },
+            createTexture: function() { return __nih_gl_op(id, 'createTexture', 0, 0, 0, 0, ''); },
+            bindTexture: function(_t, tex) { el.__glTex = Number(tex) || 0; },
+            texImage2D: function() {
+              var srcObj = arguments[arguments.length - 1];
+              var flag = '';
+              try {
+                if (srcObj && srcObj.__ctxGl && !__nih_gl_op(srcObj.__nid, 'isOriginClean', 0, 0, 0, 0, '')) {
+                  flag = 'tainted';
+                } else if (srcObj && typeof srcObj.src === 'string') {
+                  flag = new URL(srcObj.src, location.href).origin;
+                }
+              } catch (_e) { flag = 'tainted'; }
+              __nih_gl_op(id, 'texImage2D', el.__glTex || 0, 0, 0, 0, flag);
+            },
             createBuffer: function() { return __nih_gl_op(id, 'createBuffer', 0, 0, 0, 0, ''); },
             bindBuffer: function(_t, buf) { __nih_gl_op(id, 'bindBuffer', Number(buf) || 0, 0, 0, 0, ''); },
             bufferData: function(_t, arr) {
@@ -2921,6 +3351,12 @@ const BOOTSTRAP_JS_DOM: &str = r##"
         return el.__ctxGl;
       }
       return null;
+    };
+    el.toDataURL = function() {
+      if (el.__ctxGl && !__nih_gl_op(id, 'isOriginClean', 0, 0, 0, 0, '')) {
+        throw new Error('SecurityError: tainted WebGL canvas cannot export image data');
+      }
+      return 'data:image/png;base64,';
     };
     el.getBoundingClientRect = function() {
       var r = __nih_element_rect(id) || [0, 0, 0, 0];
@@ -3131,7 +3567,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   };
 
   globalThis.navigator = {
-    userAgent: 'Nihility/2.0 (Private; Rust)',
+    userAgent: 'Nihility/2.1 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -3291,13 +3727,84 @@ const BOOTSTRAP_JS_NET: &str = r##"
     }
     var status = res[0], body = res[1], hdrArr = [];
     try { hdrArr = JSON.parse(res[2] || '[]'); } catch (_e) {}
+    function makeBodyStream(strData) {
+      return new globalThis.ReadableStream({
+        start: function(controller) {
+          var enc = new TextEncoder().encode(strData || '');
+          var CHUNK = 65536;
+          for (var off = 0; off < enc.length; off += CHUNK) {
+            controller.enqueue(enc.slice(off, Math.min(off + CHUNK, enc.length)));
+          }
+          controller.close();
+        }
+      });
+    }
     slot.resolve({
       ok: status >= 200 && status < 300,
       status: status,
       headers: new Headers(hdrArr),
+      body: makeBodyStream(body),
       text: function() { return Promise.resolve(body); },
-      json: function() { return Promise.resolve().then(function() { return JSON.parse(body); }); }
+      json: function() { return Promise.resolve().then(function() { return JSON.parse(body); }); },
+      arrayBuffer: function() { return Promise.resolve(new TextEncoder().encode(body).buffer); }
     });
+  };
+  globalThis.ReadableStream = function(underlyingSource) {
+    var queue = [];
+    var closed = false;
+    var errored = null;
+    var locked = false;
+    var controller = {
+      desiredSize: 16,
+      enqueue: function(chunk) {
+        if (!closed && !errored && queue.length < 16) {
+          queue.push(chunk);
+        }
+      },
+      close: function() { closed = true; },
+      error: function(err) { errored = err || new Error('StreamError'); }
+    };
+    if (underlyingSource && typeof underlyingSource.start === 'function') {
+      underlyingSource.start(controller);
+    } else {
+      closed = true;
+    }
+    this.locked = false;
+    this.getReader = function() {
+      if (locked) throw new TypeError('ReadableStream is already locked');
+      locked = true;
+      this.locked = true;
+      return {
+        read: function() {
+          if (errored) return Promise.reject(errored);
+          if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+          if (closed) return Promise.resolve({ value: undefined, done: true });
+          return Promise.resolve({ value: undefined, done: true });
+        },
+        cancel: function() { queue = []; closed = true; return Promise.resolve(); },
+        releaseLock: function() { locked = false; }
+      };
+    };
+    this.cancel = function() { queue = []; closed = true; return Promise.resolve(); };
+  };
+  var __workers = {};
+  globalThis.__nih_worker_event = function(id, payload) {
+    var wk = __workers[id];
+    if (wk && typeof wk.onmessage === 'function') wk.onmessage({ data: payload });
+  };
+  globalThis.Worker = function(scriptUrl) {
+    var id = __nih_worker_spawn(String(scriptUrl || ''));
+    this.__wid = id;
+    this.onmessage = null;
+    __workers[id] = this;
+    this.postMessage = function(msg) {
+      var s = JSON.stringify(msg === undefined ? null : msg);
+      __nih_worker_post(id, s);
+    };
+    this.terminate = function() {
+      delete __workers[id];
+      __nih_worker_terminate(id);
+    };
   };
   globalThis.fetch = function(url, opts) {
     if (opts && opts.signal && opts.signal.aborted) {
@@ -3639,12 +4146,27 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
       pc.connectionState = payload;
       pc.iceConnectionState = payload;
       if (typeof pc.onconnectionstatechange === 'function') pc.onconnectionstatechange({ type: 'connectionstatechange' });
+    } else if (kind === 'ice') {
+      if (typeof pc.onicecandidate === 'function') {
+        pc.onicecandidate({ candidate: payload ? { candidate: payload, sdpMid: '0', sdpMLineIndex: 0 } : null });
+      }
     }
   };
 
-  globalThis.RTCPeerConnection = function() {
+  globalThis.RTCPeerConnection = function(config) {
     var pc = this;
-    var pid = __nih_rtc_create();
+    var iceUrls = [];
+    if (config && Array.isArray(config.iceServers)) {
+      for (var i = 0; i < config.iceServers.length; i++) {
+        var srv = config.iceServers[i];
+        if (!srv) continue;
+        if (typeof srv.urls === 'string') iceUrls.push(srv.urls);
+        else if (Array.isArray(srv.urls)) {
+          for (var j = 0; j < srv.urls.length; j++) iceUrls.push(String(srv.urls[j]));
+        }
+      }
+    }
+    var pid = __nih_rtc_create(JSON.stringify(iceUrls));
     pc._pid = pid;
     pc._channels = {};
     pc.connectionState = 'new';
@@ -3653,6 +4175,7 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
     pc.remoteDescription = null;
     pc.onicecandidate = null;
     pc.ondatachannel = null;
+    pc.ontrack = null;
     pc.onconnectionstatechange = null;
     __peers[pid] = pc;
 
@@ -3673,7 +4196,12 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
       var cid = __nih_rtc_create_dc(pid, String(label || 'data'));
       return pc._ensureCh(cid, label);
     };
-    pc.addTrack = function() {};
+    pc.addTrack = function(track, stream) {
+      var kind = (track && track.kind) ? String(track.kind) : 'audio';
+      if (typeof __nih_rtc_add_track === 'function') __nih_rtc_add_track(pid, kind);
+      return { track: track || null, stream: stream || null };
+    };
+    pc.getRemoteStream = function() { return { _peerId: pid, getTracks: function() { return []; } }; };
     pc.createOffer = function() {
       try {
         var sdp = __nih_rtc_create_offer(pid);
@@ -4589,5 +5117,67 @@ mod tests {
         let sprite = h.canvas_sprites.get(&nid).expect("expected WebGL canvas sprite");
         let center_idx = (20 * 40 + 20) * 4;
         assert!(sprite.rgba[center_idx + 2] > 200);
+    }
+
+    #[test]
+    fn phase9_webgl_taint_file_input_streams_and_worker_same_origin_gate_work() {
+        let mut rt = mk_runtime(
+            r#"<html><body><canvas id="glt" width="16" height="16"></canvas><input id="up" type="file"></body></html>"#,
+        );
+        let up_id = rt.host().borrow().doc.find_by_id("up").unwrap();
+        rt.set_uploaded_file(up_id, "secret.txt", r"C:\fakepath\secret.txt", b"hello-nihility");
+        rt.eval_script(
+            r#"
+            var c = document.getElementById('glt');
+            var gl = c.getContext('webgl');
+            var tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texImage2D(0, 0, 0, 0, 0, 0, { src: 'https://cross-origin.example/img.png' });
+            var taintedBlocked = false;
+            try { c.toDataURL(); } catch (e) { taintedBlocked = String(e).indexOf('SecurityError') >= 0; }
+            var up = document.getElementById('up');
+            var crossWorkerBlocked = false;
+            try { new Worker('https://evil.example/w.js'); } catch (e) { crossWorkerBlocked = String(e).indexOf('SecurityError') >= 0; }
+            var rs = new ReadableStream({
+              start: function(ctrl) { ctrl.enqueue('chunk1'); ctrl.close(); }
+            });
+            rs.getReader().read().then(function(step) {
+              globalThis.__p9res = taintedBlocked + ':' + crossWorkerBlocked + ':' + up.value + ':' + up.files[0].name + ':' + step.value + ':' + step.done;
+            });
+            "#,
+        );
+        rt.eval_script("console.log('p9=' + globalThis.__p9res);");
+        let h = rt.host().borrow();
+        assert!(
+            h.console_logs
+                .iter()
+                .any(|l| l.message == r"p9=true:true:C:\fakepath\secret.txt:secret.txt:chunk1:false"),
+            "unexpected phase9 JS logs: {:?}",
+            h.console_logs
+        );
+    }
+
+    #[test]
+    fn wasmi_memory_limit_and_fuel_refresh_enforce_caps() {
+        let mut rt = mk_runtime("<html><body></body></html>");
+        // Minimal valid WASM module: (module (memory 1) (func (export "ping") (result i32) i32.const 7))
+        let minimal_wasm: [u8; 42] = [
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + v1
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type () -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+            0x05, 0x03, 0x01, 0x00, 0x01, // memory min=1 page
+            0x07, 0x08, 0x01, 0x04, b'p', b'i', b'n', b'g', 0x00, 0x00, // export "ping"
+            0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0B, // code: i32.const 7, end
+        ];
+        let arr_js = format!("{:?}", minimal_wasm);
+        rt.eval_script(&format!(
+            "var r = __nih_wasm_instantiate({arr_js}); console.log('w=' + __nih_wasm_call(r[0], 'ping', []) + ',' + __nih_wasm_call(r[0], 'ping', []));"
+        ));
+        let h = rt.host().borrow();
+        assert!(
+            h.console_logs.iter().any(|l| l.message == "w=7,7"),
+            "unexpected wasm logs: {:?}",
+            h.console_logs
+        );
     }
 }

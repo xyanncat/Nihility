@@ -179,7 +179,14 @@ pub fn is_private_or_loopback_host(host: Option<&str>) -> bool {
     let Some(h) = host else {
         return false;
     };
-    let clean = h.trim_end_matches('.').trim_matches(['[', ']']);
+    let clean = h.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+    if matches!(clean.as_str(), "local" | "internal" | "home.arpa")
+        || clean.ends_with(".local")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".home.arpa")
+    {
+        return true;
+    }
     let Ok(ip) = clean.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -189,10 +196,16 @@ pub fn is_private_or_loopback_host(host: Option<&str>) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_private_v4(mapped);
             }
+            let segs = v6.segments();
+            // Block NAT64 well-known prefix 64:ff9b::/96 (often embeds RFC1918 IPv4 in low 32 bits)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return true;
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || v6.is_multicast()
         }
     }
 }
@@ -336,6 +349,11 @@ mod tests {
             shield.check_url(&Url::parse("https://doubleclick.net./pixel").unwrap()),
             Err(BlockReason::AdOrTracker(_))
         ));
+        assert!(is_private_or_loopback_host(Some("printer.local")));
+        assert!(is_private_or_loopback_host(Some("metadata.internal")));
+        assert!(is_private_or_loopback_host(Some("router.home.arpa")));
+        assert!(is_private_or_loopback_host(Some("64:ff9b::10.0.0.1")));
+        assert!(is_private_or_loopback_host(Some("ff02::1")));
         assert!(matches!(
             shield.check_url(&Url::parse("https://coinhive.com./lib/coinhive.min.js").unwrap()),
             Err(BlockReason::MalwareOrPhishing(_))

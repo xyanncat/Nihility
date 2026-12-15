@@ -1040,6 +1040,12 @@ fn build_control_atom(
                 });
             (label, false)
         }
+        FormControlKind::File => {
+            let label = val
+                .and_then(|v| v.uploaded_file.as_ref().map(|(n, _)| format!("File: {n}")))
+                .unwrap_or_else(|| "Choose File...".to_string());
+            (label, val.and_then(|v| v.uploaded_file.as_ref()).is_none())
+        }
         FormControlKind::Password => {
             let raw = val
                 .map(|v| v.text.as_str())
@@ -1068,7 +1074,7 @@ fn build_control_atom(
     let (default_w, default_h) = match kind {
         FormControlKind::Checkbox => (16.0, 16.0),
         FormControlKind::Textarea => (260.0, 68.0),
-        FormControlKind::SubmitButton => {
+        FormControlKind::SubmitButton | FormControlKind::File => {
             let tw = measurer.measure(&display_text, 14.0, true, false);
             ((tw + 24.0).clamp(64.0, 320.0), 30.0)
         }

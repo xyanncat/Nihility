@@ -17,12 +17,13 @@ use crate::layout::{
 };
 use crate::media::{
     decode_media_bytes, discover_media_sources, is_hls_playlist, parse_hls_m3u8, DecodedMedia,
-    HlsPlaylist, MediaKind, PlaybackInit, TabMediaState, MAX_MEDIA_BYTES,
+    HlsPlaylist, MediaKind, MediaStreamUpdate, PlaybackInit, TabMediaState, MAX_MEDIA_BYTES,
+    MEDIA_STREAM_WINDOW_BYTES,
 };
 use crate::net::{
     encode_form_urlencoded, fetch_binary_subresource, fetch_document_with_options,
     fetch_media_range_progressive, fetch_stylesheets_checked, fetch_text_subresource,
-    normalize_url,
+    normalize_url, stream_media_range_chunks,
 };
 use crate::paint::{FontEngine, RgbaSprite};
 use crate::script::{JsMediaCommand, TabScriptRuntime};
@@ -113,7 +114,12 @@ impl std::fmt::Debug for StyleTree {
     }
 }
 
-type MediaJobOutcome = Result<Result<(Url, DecodedMedia), (Url, BlockReason)>, String>;
+type MediaStreamOutcome = Result<Result<(Url, MediaStreamUpdate), (Url, BlockReason)>, String>;
+
+enum MediaStreamEvent {
+    Full(MediaJobOutcome),
+    Chunk(MediaStreamOutcome),
+}
 
 struct InflightMediaJob {
     node_id: NodeId,
@@ -122,7 +128,7 @@ struct InflightMediaJob {
     pending_muted: bool,
     pending_volume: f32,
     pending_seek: Option<f32>,
-    rx: mpsc::Receiver<MediaJobOutcome>,
+    rx: mpsc::Receiver<MediaStreamEvent>,
 }
 
 pub struct TabState {
@@ -609,6 +615,21 @@ impl BrowserState {
                 }
                 let pass = Zeroizing::new(pass_raw);
                 let tab_idx = self.active_tab;
+                // Wipe passphrase bytes out of form controls and DOM attributes immediately.
+                for ctrl in self.tabs[tab_idx].forms.controls.values_mut() {
+                    if ctrl.kind == FormControlKind::Password {
+                        ctrl.text.zeroize();
+                    }
+                }
+                for node in &mut self.tabs[tab_idx].doc.nodes {
+                    if let crate::dom::NodeData::Element(el) = &mut node.data {
+                        if el.tag == "input"
+                            && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                        {
+                            el.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("value"));
+                        }
+                    }
+                }
                 self.cancel_pending_requests(tab_idx);
                 self.perform_vault_action(tab_idx, &action, pass, fonts, viewport_w);
                 return;
@@ -678,13 +699,70 @@ impl BrowserState {
                 self.relayout(fonts, viewport_w, viewport_h);
             }
             FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
-                let vault_snapshot = self.vault.clone();
-                let tab = self.active_mut();
+                let tab = &mut self.tabs[self.active_tab];
                 let url_clone = tab.current_url.clone();
                 tab.forms.focus_control(node_id);
                 tab.forms
-                    .update_autofill_offer(&tab.doc, &url_clone, &vault_snapshot);
+                    .update_autofill_offer(&tab.doc, &url_clone, &self.vault);
                 self.relayout(fonts, viewport_w, viewport_h);
+            }
+            FormControlKind::File => {
+                if let Some(res) = crate::drivers::pick_upload_file_with_rfd() {
+                    match res {
+                        Ok(picked) => {
+                            let fake_path = picked.fake_path.clone();
+                            let name = picked.display_name.clone();
+                            let bytes = picked.bytes;
+                            {
+                                let tab = &mut self.tabs[self.active_tab];
+                                tab.forms.set_uploaded_file(
+                                    node_id,
+                                    fake_path.clone(),
+                                    name.clone(),
+                                    bytes.clone(),
+                                );
+                                tab.doc.set_attribute(node_id, "value", &fake_path);
+                                tab.status_text = format!("Selected file: {name}");
+                                if let Some(rt) = &mut tab.script {
+                                    rt.set_uploaded_file(node_id, &name, &fake_path, &bytes);
+                                }
+                            }
+                            self.sync_form_node_to_script(
+                                node_id,
+                                Some(fake_path),
+                                None,
+                                "change",
+                                fonts,
+                                viewport_w,
+                                viewport_h,
+                            );
+                        }
+                        Err(err) => {
+                            self.active_mut().status_text = format!("File pick error: {err}");
+                        }
+                    }
+                    self.relayout(fonts, viewport_w, viewport_h);
+                }
+            }
+        }
+    }
+
+    pub fn export_active_tab_pdf(&mut self) {
+        let (title, layout) = {
+            let tab = self.active();
+            (tab.page_title.clone(), tab.layout.clone())
+        };
+        match crate::drivers::export_layout_to_pdf(&title, &layout)
+            .and_then(|bytes| crate::drivers::save_pdf_with_rfd(&title, &bytes))
+        {
+            Ok(Some(path)) => {
+                self.active_mut().status_text = format!("Exported PDF: {}", path.display());
+            }
+            Ok(None) => {
+                self.active_mut().status_text = "PDF export cancelled".to_string();
+            }
+            Err(err) => {
+                self.active_mut().status_text = format!("PDF export failed: {err}");
             }
         }
     }
@@ -974,6 +1052,43 @@ impl BrowserState {
                             self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
+                    "cycle-doh" => {
+                        let mut np = crate::doh::get_net_policy();
+                        np.doh = np.doh.cycle_next();
+                        crate::doh::set_net_policy(np);
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "toggle-tor" => {
+                        let mut np = crate::doh::get_net_policy();
+                        np.proxy = match np.proxy {
+                            crate::doh::ProxyMode::Direct => crate::doh::ProxyMode::Tor,
+                            _ => crate::doh::ProxyMode::Direct,
+                        };
+                        let allow_udp = np.proxy == crate::doh::ProxyMode::Direct;
+                        crate::doh::set_net_policy(np);
+                        for tab in &mut self.tabs {
+                            if let Some(rt) = &mut tab.script {
+                                rt.set_webrtc_udp_allowed(allow_udp);
+                                if !allow_udp {
+                                    let mut h = rt.host().borrow_mut();
+                                    h.rtc_manager.peers.clear();
+                                    h.rtc_manager.mic = None;
+                                }
+                            }
+                        }
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "export-pdf" => {
+                        self.export_active_tab_pdf();
+                    }
                     "clear-session" => {
                         for tab in &mut self.tabs {
                             tab.history.clear();
@@ -1007,6 +1122,7 @@ impl BrowserState {
                                 .to_string(),
                         ];
                         self.shield.recent_blocked.clear();
+                        crate::doh::clear_doh_cache();
                         fonts.sync_web_fonts(&[]);
                         let target = Url::parse("about:nihility").unwrap();
                         self.tabs[tab_idx].current_url = target.clone();
@@ -1161,7 +1277,7 @@ impl BrowserState {
     fn render_vault_html(&self) -> String {
         let mut items = String::new();
         if self.vault.is_empty() {
-            items.push_str("<p>No logins in memory. Export passwords as CSV from Chrome or Brave (Settings -> Password Manager -> Export passwords), then click Scan Downloads or enter <code>import-logins:C:\\path\\Passwords.csv</code> in the URL bar.</p>");
+            items.push_str("<p>No logins in memory. Export passwords as CSV/JSON from Chrome, Brave, Edge, Bitwarden, or KeePassXC, then click Scan Downloads or enter <code>import-logins:C:\\path\\Passwords.csv</code> in the URL bar.</p>");
         } else {
             items.push_str("<ul>");
             for entry in self.vault.iter().take(200) {
@@ -1218,8 +1334,8 @@ impl BrowserState {
             <p>Status: <strong>{disk_status}</strong>. Zero-log default: zero history or tracking ever touches disk.</p>
             <p><a href="nihility://import-logins-downloads">Scan Downloads for Chrome/Brave CSV</a> | <a href="nihility://toggle-vault-reveal">{toggle_label}</a> | <a href="nihility://vault-lock">Lock RAM Vault</a> | <a href="nihility://vault-wipe">Shred Disk Vault</a> | <a href="about:nihility">Home</a></p>
             <div class="card">
-              <form action="nihility://vault-save" method="GET"><label>Encrypt &amp; Save Bookmarks/Logins (Opt-In): </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Encrypt &amp; Save</button></form>
-              <form action="nihility://vault-unlock" method="GET"><label>Unlock Encrypted Disk Vault: </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Unlock</button></form>
+              <form action="nihility://vault-save" method="POST"><label>Encrypt &amp; Save Bookmarks/Logins (Opt-In): </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Encrypt &amp; Save</button></form>
+              <form action="nihility://vault-unlock" method="POST"><label>Unlock Encrypted Disk Vault: </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Unlock</button></form>
             </div>
             {notes}
             <div class="card">{items}</div>
@@ -1258,12 +1374,14 @@ impl BrowserState {
                 <li>Total blocked this session: <strong>{}</strong> (Ads/Trackers: {}, Malware: {}, Insecure HTTP: {})</li>
                 <li>HTTPS-Only Mode: <strong>{}</strong> (<a href="nihility://toggle-https-only">Toggle</a>)</li>
                 <li>Ad &amp; Tracker Blocker: <strong>{}</strong> (<a href="nihility://toggle-adblock">Toggle</a>)</li>
+                <li>Encrypted DNS (DoH): <strong>{}</strong> (<a href="nihility://cycle-doh">Switch Provider</a>)</li>
+                <li>Routing / Proxy Mode: <strong>{}</strong> (<a href="nihility://toggle-tor">Toggle Tor SOCKS5h</a>)</li>
                 <li>Malware Domain Blocker: <strong>ON</strong></li>
                 <li>In-Memory Session Cookies: <strong>{} active (RAM-only, wiped on clear/exit)</strong></li>
                 <li>Disk Logs / Persistent Cookies / Telemetry: <strong>DISABLED</strong></li>
               </ul>
             </div>
-            <p><a href="nihility://clear-session">Clear All Session Data</a> | <a href="about:nihility">Home</a></p>
+            <p><a href="nihility://clear-session">Clear All Session Data</a> | <a href="nihility://export-pdf">Export PDF</a> | <a href="about:nihility">Home</a></p>
             <div class="card"><h2>Recent Blocks (RAM only)</h2>{blocked_list}</div>
             </div></body></html>"#,
             self.shield.total_blocked(),
@@ -1272,6 +1390,8 @@ impl BrowserState {
             self.shield.blocked_http,
             if self.shield.policy.https_only { "ON" } else { "OFF" },
             if self.shield.policy.block_ads_and_trackers { "ON" } else { "OFF" },
+            escape_html(crate::doh::get_net_policy().doh.label()),
+            escape_html(&crate::doh::get_net_policy().proxy.label()),
             self.cookie_jar.len()
         )
     }
@@ -1590,7 +1710,6 @@ impl BrowserState {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let vault_snapshot = self.vault.clone();
         let tab = &mut self.tabs[self.active_tab];
         let ctrl_count = tab.layout.control_hits.len();
         let link_count = tab.layout.links.len();
@@ -1621,7 +1740,7 @@ impl BrowserState {
                 FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea
             ) {
                 tab.forms
-                    .update_autofill_offer(&tab.doc, &url_clone, &vault_snapshot);
+                    .update_autofill_offer(&tab.doc, &url_clone, &self.vault);
             } else {
                 tab.forms.autofill = None;
             }
@@ -1870,8 +1989,8 @@ impl BrowserState {
                     };
                     let base_url = tab.current_url.clone();
                     let p_clone = policy.clone();
-                    spawn_tab_media_job(tab, node_id, move || {
-                        fetch_and_decode_media_url(&base_url, &target_url, &p_clone)
+                    spawn_tab_media_stream_job(tab, node_id, move |tx| {
+                        stream_media_url_worker(&base_url, &target_url, &p_clone, tx);
                     });
                 }
                 JsMediaCommand::LoadBytes {
@@ -1880,11 +1999,12 @@ impl BrowserState {
                     bytes,
                 } => {
                     let base_url = tab.current_url.clone();
-                    spawn_tab_media_job(tab, node_id, move || {
-                        match crate::media::decode_media_bytes(&bytes, Some(&mime), None) {
+                    spawn_tab_media_stream_job(tab, node_id, move |tx| {
+                        let res = match crate::media::decode_media_bytes(&bytes, Some(&mime), None) {
                             Ok(dec) => Ok(Ok((base_url, dec))),
                             Err(e) => Err(e),
-                        }
+                        };
+                        let _ = tx.send(MediaStreamEvent::Full(res));
                     });
                 }
                 JsMediaCommand::AudioCue { bytes, gain } => {
@@ -1947,42 +2067,82 @@ impl BrowserState {
                         tab.media.set_volume(node_id, volume);
                     }
                 }
+                JsMediaCommand::LiveVideoFrame { node_id, sprite } => {
+                    tab.media.set_live_video_frame(node_id, sprite);
+                }
             }
         }
     }
 
     fn poll_inflight_media(&mut self, tab_idx: usize) -> bool {
-        let mut finished = Vec::new();
+        let mut drained = Vec::new();
         {
             let tab = &mut self.tabs[tab_idx];
             let mut i = 0usize;
             while i < tab.inflight_media_jobs.len() {
-                match tab.inflight_media_jobs[i].rx.try_recv() {
-                    Ok(outcome) => {
-                        let job = tab.inflight_media_jobs.remove(i);
-                        finished.push((
-                            job.node_id,
-                            job.kind,
-                            job.auto_play,
-                            job.pending_muted,
-                            job.pending_volume,
-                            job.pending_seek,
-                            outcome,
-                        ));
+                let mut remove_job = false;
+                loop {
+                    match tab.inflight_media_jobs[i].rx.try_recv() {
+                        Ok(MediaStreamEvent::Full(outcome)) => {
+                            let j = &tab.inflight_media_jobs[i];
+                            drained.push((
+                                j.node_id,
+                                j.kind,
+                                j.auto_play,
+                                j.pending_muted,
+                                j.pending_volume,
+                                j.pending_seek,
+                                MediaStreamEvent::Full(outcome),
+                            ));
+                            remove_job = true;
+                            break;
+                        }
+                        Ok(MediaStreamEvent::Chunk(outcome)) => {
+                            let is_terminal = match &outcome {
+                                Ok(Ok((_, upd))) => upd.eof,
+                                _ => true,
+                            };
+                            let j = &tab.inflight_media_jobs[i];
+                            drained.push((
+                                j.node_id,
+                                j.kind,
+                                j.auto_play,
+                                j.pending_muted,
+                                j.pending_volume,
+                                j.pending_seek,
+                                MediaStreamEvent::Chunk(outcome),
+                            ));
+                            if is_terminal {
+                                remove_job = true;
+                                break;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            remove_job = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        tab.inflight_media_jobs.remove(i);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => i += 1,
+                }
+                if remove_job {
+                    tab.inflight_media_jobs.remove(i);
+                } else {
+                    i += 1;
                 }
             }
         }
-        if finished.is_empty() {
+        if drained.is_empty() {
             return false;
         }
-        for (node_id, kind, auto_play, muted, volume, seek_secs, outcome) in finished {
-            match outcome {
-                Ok(Ok((url, decoded))) => {
+        for (node_id, kind, auto_play, muted, volume, seek_secs, ev) in drained {
+            let init = PlaybackInit {
+                auto_start: auto_play,
+                muted,
+                volume,
+                seek_secs,
+            };
+            match ev {
+                MediaStreamEvent::Full(Ok(Ok((url, decoded)))) => {
                     let tab = &mut self.tabs[tab_idx];
                     tab.network_log.push(NetworkEntry {
                         kind: "MEDIA",
@@ -1990,19 +2150,22 @@ impl BrowserState {
                         blocked: false,
                         url: url.as_str().to_string(),
                     });
-                    tab.media.set_decoded(
-                        node_id,
-                        kind,
-                        decoded,
-                        PlaybackInit {
-                            auto_start: auto_play,
-                            muted,
-                            volume,
-                            seek_secs,
-                        },
-                    );
+                    tab.media.set_decoded(node_id, kind, decoded, init);
                 }
-                Ok(Err((blocked_url, reason))) => {
+                MediaStreamEvent::Chunk(Ok(Ok((url, upd)))) => {
+                    let tab = &mut self.tabs[tab_idx];
+                    if !tab.network_log.iter().any(|e| e.kind == "MEDIA" && e.url == url.as_str()) {
+                        tab.network_log.push(NetworkEntry {
+                            kind: "MEDIA",
+                            status: "206".to_string(),
+                            blocked: false,
+                            url: url.as_str().to_string(),
+                        });
+                    }
+                    tab.media.append_stream_update(node_id, kind, upd, init);
+                }
+                MediaStreamEvent::Full(Ok(Err((blocked_url, reason))))
+                | MediaStreamEvent::Chunk(Ok(Err((blocked_url, reason)))) => {
                     self.shield.record_block(&blocked_url, &reason);
                     let msg = reason.to_string();
                     let tab = &mut self.tabs[tab_idx];
@@ -2018,7 +2181,7 @@ impl BrowserState {
                     });
                     tab.media.set_error(node_id, kind, &msg);
                 }
-                Err(err) => {
+                MediaStreamEvent::Full(Err(err)) | MediaStreamEvent::Chunk(Err(err)) => {
                     let tab = &mut self.tabs[tab_idx];
                     tab.console_logs.push(ConsoleEntry {
                         level: ConsoleLevel::Warn,
@@ -2880,9 +3043,11 @@ pub fn load_page_with_options(
     }
 }
 
-fn spawn_tab_media_job<F>(tab: &mut TabState, node_id: NodeId, work: F)
+type MediaJobOutcome = Result<Result<(Url, DecodedMedia), (Url, BlockReason)>, String>;
+
+fn spawn_tab_media_stream_job<F>(tab: &mut TabState, node_id: NodeId, work: F)
 where
-    F: FnOnce() -> MediaJobOutcome + Send + 'static,
+    F: FnOnce(mpsc::SyncSender<MediaStreamEvent>) + Send + 'static,
 {
     let kind = match tab.doc.tag_name(node_id).as_deref() {
         Some("VIDEO") => MediaKind::Video,
@@ -2895,11 +3060,10 @@ where
     }
     tab.inflight_media_jobs.retain(|j| j.node_id != node_id);
     ACTIVE_MEDIA_WORKERS.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
-        let out = work();
+        work(tx);
         ACTIVE_MEDIA_WORKERS.fetch_sub(1, Ordering::Relaxed);
-        let _ = tx.send(out);
     });
     tab.inflight_media_jobs.push(InflightMediaJob {
         node_id,
@@ -2910,6 +3074,222 @@ where
         pending_seek: None,
         rx,
     });
+}
+
+fn stream_media_url_worker(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    tx: mpsc::SyncSender<MediaStreamEvent>,
+) {
+    let mut ring_buf: Vec<u8> = Vec::new();
+    let mut emitted_initial = false;
+    let mut first_ct: Option<String> = None;
+    let mut first_final_url = target_url.clone();
+    let mut is_playlist_stream = false;
+    let mut sent_video_pts = -1.0f32;
+    let mut sent_audio_samples = 0usize;
+    let hint = target_url.as_str().to_string();
+
+    let stream_res = stream_media_range_chunks(
+        base_url,
+        target_url,
+        policy,
+        MEDIA_STREAM_WINDOW_BYTES,
+        |chunk| {
+            if first_ct.is_none() {
+                first_ct = chunk.content_type.clone();
+                first_final_url = chunk.final_url.clone();
+                if is_hls_playlist(
+                    &chunk.bytes,
+                    first_ct.as_deref(),
+                    Some(first_final_url.as_str()),
+                ) {
+                    is_playlist_stream = true;
+                }
+            }
+            if is_playlist_stream {
+                if ring_buf.len().saturating_add(chunk.bytes.len()) > MAX_MEDIA_BYTES {
+                    return Err("HLS playlist exceeded 32 MiB cap".to_string());
+                }
+                ring_buf.extend_from_slice(&chunk.bytes);
+                return Ok(!chunk.is_last);
+            }
+
+            ring_buf.extend_from_slice(&chunk.bytes);
+            if ring_buf.len() > MEDIA_STREAM_WINDOW_BYTES {
+                let drop_n = ring_buf.len() - MEDIA_STREAM_WINDOW_BYTES;
+                ring_buf.drain(..drop_n);
+            }
+
+            if !chunk.is_last && ring_buf.len() < 8 * 1024 * 1024 && !emitted_initial {
+                return Ok(true);
+            }
+
+            if let Ok(dec) = decode_media_bytes(&ring_buf, first_ct.as_deref(), Some(&hint)) {
+                emitted_initial = true;
+                let new_frames: Vec<_> = dec
+                    .video_frames
+                    .into_iter()
+                    .filter(|f| f.pts_secs > sent_video_pts + 0.0005)
+                    .collect();
+                if let Some(last) = new_frames.last() {
+                    sent_video_pts = last.pts_secs;
+                }
+                let audio_delta = dec.audio.map(|mut a| {
+                    let skip = sent_audio_samples.min(a.samples.len());
+                    sent_audio_samples = a.samples.len();
+                    if skip > 0 {
+                        a.samples.drain(..skip);
+                    }
+                    a
+                });
+                let upd = MediaStreamUpdate {
+                    video_frames: new_frames,
+                    audio: audio_delta,
+                    total_duration_secs: dec.duration_secs,
+                    label: dec.label,
+                    eof: chunk.is_last,
+                };
+                if tx
+                    .send(MediaStreamEvent::Chunk(Ok(Ok((
+                        first_final_url.clone(),
+                        upd,
+                    )))))
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            } else if chunk.is_last {
+                return Err("Unsupported or incomplete streamed media container".to_string());
+            }
+            Ok(true)
+        },
+    );
+
+    match stream_res {
+        Ok(Ok(())) => {}
+        Ok(Err(blocked)) => {
+            let _ = tx.send(MediaStreamEvent::Full(Ok(Err(blocked))));
+            return;
+        }
+        Err(e) => {
+            let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+            return;
+        }
+    }
+
+    if !is_playlist_stream {
+        return;
+    }
+
+    let text = String::from_utf8_lossy(&ring_buf);
+    let mut playlist = match parse_hls_m3u8(&first_final_url, &text) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+            return;
+        }
+    };
+    let mut playlist_base = first_final_url.clone();
+    if let HlsPlaylist::MasterVariants(variants) = playlist {
+        let Some((_, best_url)) = variants.last().cloned() else {
+            let _ = tx.send(MediaStreamEvent::Full(Err(
+                "HLS master playlist contains no variants".to_string(),
+            )));
+            return;
+        };
+        match fetch_media_range_progressive(&playlist_base, &best_url, policy, MAX_MEDIA_BYTES) {
+            Ok(Ok(sub_bin)) => {
+                playlist_base = sub_bin.final_url.clone();
+                let sub_text = String::from_utf8_lossy(&sub_bin.bytes);
+                match parse_hls_m3u8(&playlist_base, &sub_text) {
+                    Ok(p) => playlist = p,
+                    Err(e) => {
+                        let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+                        return;
+                    }
+                }
+            }
+            Ok(Err(b)) => {
+                let _ = tx.send(MediaStreamEvent::Full(Ok(Err(b))));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+                return;
+            }
+        }
+    }
+
+    let HlsPlaylist::MediaSegments { init_url, segments } = playlist else {
+        let _ = tx.send(MediaStreamEvent::Full(Err(
+            "Nested HLS master playlists not permitted".to_string(),
+        )));
+        return;
+    };
+    let mut init_bytes = Vec::new();
+    if let Some(init) = init_url {
+        match fetch_media_range_progressive(&playlist_base, &init, policy, 4 * 1024 * 1024) {
+            Ok(Ok(b)) => init_bytes = b.bytes,
+            Ok(Err(b)) => {
+                let _ = tx.send(MediaStreamEvent::Full(Ok(Err(b))));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+                return;
+            }
+        }
+    }
+    let mut pts_cursor = 0.0f32;
+    let seg_count = segments.len();
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let seg_hint = seg.as_str().to_string();
+        let seg_bin = match fetch_media_range_progressive(
+            &playlist_base,
+            &seg,
+            policy,
+            MEDIA_STREAM_WINDOW_BYTES,
+        ) {
+            Ok(Ok(b)) => b,
+            Ok(Err(b)) => {
+                let _ = tx.send(MediaStreamEvent::Full(Ok(Err(b))));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+                return;
+            }
+        };
+        let mut buf = init_bytes.clone();
+        buf.extend_from_slice(&seg_bin.bytes);
+        match decode_media_bytes(&buf, seg_bin.content_type.as_deref(), Some(&seg_hint)) {
+            Ok(mut dec) => {
+                for vf in &mut dec.video_frames {
+                    vf.pts_secs += pts_cursor;
+                }
+                pts_cursor += dec.duration_secs.max(0.5);
+                let upd = MediaStreamUpdate {
+                    video_frames: dec.video_frames,
+                    audio: dec.audio,
+                    total_duration_secs: pts_cursor,
+                    label: dec.label,
+                    eof: idx + 1 == seg_count,
+                };
+                if tx
+                    .send(MediaStreamEvent::Chunk(Ok(Ok((playlist_base.clone(), upd)))))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(MediaStreamEvent::Full(Err(e)));
+                return;
+            }
+        }
+    }
 }
 
 fn fetch_and_decode_media_url(

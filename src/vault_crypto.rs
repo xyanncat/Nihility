@@ -39,12 +39,21 @@ fn source_to_str(s: BrowserSource) -> &'static str {
     match s {
         BrowserSource::Chrome => "chrome",
         BrowserSource::Brave => "brave",
+        BrowserSource::Edge => "edge",
+        BrowserSource::Bitwarden => "bitwarden",
+        BrowserSource::KeePassXC => "keepassxc",
     }
 }
 
 fn source_from_str(s: &str) -> BrowserSource {
     if s.eq_ignore_ascii_case("brave") {
         BrowserSource::Brave
+    } else if s.eq_ignore_ascii_case("edge") {
+        BrowserSource::Edge
+    } else if s.eq_ignore_ascii_case("bitwarden") {
+        BrowserSource::Bitwarden
+    } else if s.eq_ignore_ascii_case("keepassxc") {
+        BrowserSource::KeePassXC
     } else {
         BrowserSource::Chrome
     }
@@ -75,7 +84,7 @@ pub fn encrypt_vault_payload(
             })
         })
         .collect();
-    let entries: Vec<Value> = logins
+    let mut entries: Vec<Value> = logins
         .iter()
         .map(|e| {
             json!({
@@ -92,6 +101,13 @@ pub fn encrypt_vault_payload(
         serde_json::to_vec(&json!({ "bookmarks": bms, "logins": entries }))
             .map_err(|e| format!("Vault encode failed: {e}"))?,
     );
+    for entry in &mut entries {
+        if let Some(obj) = entry.as_object_mut() {
+            if let Some(Value::String(pw)) = obj.get_mut("password") {
+                zeroize::Zeroize::zeroize(pw);
+            }
+        }
+    }
 
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())

@@ -9,6 +9,9 @@ pub const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;
 pub enum BrowserSource {
     Chrome,
     Brave,
+    Edge,
+    Bitwarden,
+    KeePassXC,
 }
 
 impl BrowserSource {
@@ -16,6 +19,9 @@ impl BrowserSource {
         match self {
             BrowserSource::Chrome => "Google Chrome",
             BrowserSource::Brave => "Brave",
+            BrowserSource::Edge => "Microsoft Edge",
+            BrowserSource::Bitwarden => "Bitwarden",
+            BrowserSource::KeePassXC => "KeePassXC",
         }
     }
 }
@@ -102,6 +108,10 @@ pub fn discover_bookmark_files() -> Vec<(BrowserSource, PathBuf)> {
                     .join(p)
                     .join("Bookmarks"),
             ));
+            roots.push((
+                BrowserSource::Edge,
+                base.join("Microsoft\\Edge\\User Data").join(p).join("Bookmarks"),
+            ));
         }
     }
 
@@ -122,6 +132,10 @@ pub fn discover_bookmark_files() -> Vec<(BrowserSource, PathBuf)> {
             roots.push((
                 BrowserSource::Brave,
                 cfg.join("BraveSoftware/Brave-Browser").join(p).join("Bookmarks"),
+            ));
+            roots.push((
+                BrowserSource::Edge,
+                cfg.join("microsoft-edge").join(p).join("Bookmarks"),
             ));
         }
     }
@@ -245,7 +259,12 @@ fn collect_bookmark_node(
     }
 }
 
-/// Import saved logins from Chrome or Brave exported `Passwords.csv`.
+fn is_safe_web_login_url(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_lowercase();
+    t.is_empty() || t.starts_with("https://") || t.starts_with("http://")
+}
+
+/// Import saved logins from Chrome/Brave/Edge CSV, KeePassXC CSV, or Bitwarden unencrypted JSON/CSV.
 pub fn import_logins_from_file(
     path: &Path,
     source: BrowserSource,
@@ -253,16 +272,87 @@ pub fn import_logins_from_file(
     let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
     if bytes.starts_with(b"SQLite format 3") {
         return Err(
-            "Encrypted Chromium 'Login Data' SQLite DB cannot be decrypted safely outside Chrome/Brave. Export passwords as CSV (Settings -> Password Manager -> Export passwords) and import the CSV file."
+            "Encrypted Chromium 'Login Data' SQLite DB cannot be decrypted safely outside Chrome/Brave/Edge. Export passwords as CSV and import the CSV file."
                 .to_string(),
         );
     }
     let text = String::from_utf8(bytes)
-        .map_err(|_| "Login import file is not valid UTF-8 CSV".to_string())?;
-    parse_passwords_csv(&text, source)
+        .map_err(|_| "Login import file is not valid UTF-8 text".to_string())?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        parse_bitwarden_json(trimmed)
+    } else {
+        parse_passwords_csv(&text, source)
+    }
 }
 
-/// Parse Chrome/Brave `Passwords.csv` (`name,url,username,password,note`) using RFC-4180 CSV rules.
+/// Parse unencrypted Bitwarden JSON vault export (`items[].login`), rejecting encrypted exports.
+pub fn parse_bitwarden_json(json_text: &str) -> Result<Vec<VaultEntry>, String> {
+    let root: Value =
+        serde_json::from_str(json_text).map_err(|e| format!("Invalid Bitwarden JSON: {e}"))?;
+    if root.get("encrypted").and_then(Value::as_bool) == Some(true) {
+        return Err(
+            "Encrypted Bitwarden JSON cannot be unlocked natively; export unencrypted JSON or CSV into RAM."
+                .to_string(),
+        );
+    }
+    let Some(items) = root.get("items").and_then(Value::as_array) else {
+        return Err("Bitwarden JSON missing 'items' array".to_string());
+    };
+    let mut entries = Vec::new();
+    for item in items.iter().take(20_000) {
+        let Some(login) = item.get("login").and_then(Value::as_object) else {
+            continue;
+        };
+        let url = login
+            .get("uris")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|u| u.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !is_safe_web_login_url(&url) {
+            continue;
+        }
+        let username = login
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let password = login
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if url.is_empty() && username.is_empty() {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&url)
+            .to_string();
+        let note = item
+            .get("notes")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        entries.push(VaultEntry {
+            name,
+            url,
+            username,
+            password,
+            note,
+            source: BrowserSource::Bitwarden,
+        });
+    }
+    Ok(entries)
+}
+
+/// Parse Chrome/Brave/Edge (`name,url,username,password,note`), KeePassXC (`Title,Username,Password,URL,Notes`), or Bitwarden CSV.
 pub fn parse_passwords_csv(
     csv_text: &str,
     source: BrowserSource,
@@ -273,16 +363,26 @@ pub fn parse_passwords_csv(
         return Err("Empty CSV file".to_string());
     };
 
-    let idx = |col: &str| {
-        header
-            .iter()
-            .position(|h| h.trim().eq_ignore_ascii_case(col))
+    let idx_any = |cols: &[&str]| {
+        header.iter().position(|h| {
+            let trimmed = h.trim();
+            cols.iter().any(|c| trimmed.eq_ignore_ascii_case(c))
+        })
     };
-    let url_col = idx("url").ok_or("CSV missing 'url' header column")?;
-    let user_col = idx("username").ok_or("CSV missing 'username' header column")?;
-    let pass_col = idx("password").ok_or("CSV missing 'password' header column")?;
-    let name_col = idx("name");
-    let note_col = idx("note");
+    let url_col = idx_any(&["url", "login_uri"]).ok_or("CSV missing 'url' header column")?;
+    let user_col =
+        idx_any(&["username", "login_username"]).ok_or("CSV missing 'username' header column")?;
+    let pass_col =
+        idx_any(&["password", "login_password"]).ok_or("CSV missing 'password' header column")?;
+    let name_col = idx_any(&["name", "title"]);
+    let note_col = idx_any(&["note", "notes"]);
+    let resolved_source = if idx_any(&["login_uri"]).is_some() {
+        BrowserSource::Bitwarden
+    } else if header.iter().any(|h| h.trim() == "Title") {
+        BrowserSource::KeePassXC
+    } else {
+        source
+    };
 
     let mut entries = Vec::new();
     for row in rows.iter().skip(1).take(20_000) {
@@ -295,6 +395,9 @@ pub fn parse_passwords_csv(
                 .unwrap_or_default()
         };
         let url = row.get(url_col).cloned().unwrap_or_default();
+        if !is_safe_web_login_url(&url) {
+            continue;
+        }
         let username = row.get(user_col).cloned().unwrap_or_default();
         let password = row.get(pass_col).cloned().unwrap_or_default();
         if url.trim().is_empty() && username.trim().is_empty() {
@@ -310,7 +413,7 @@ pub fn parse_passwords_csv(
             username,
             password,
             note: get(note_col),
-            source,
+            source: resolved_source,
         });
     }
     Ok(entries)
@@ -419,5 +522,21 @@ mod tests {
             percent_decode_path("C:/Users/My%20User/Downloads/Caf%C3%A9%231.csv"),
             "C:/Users/My User/Downloads/Café#1.csv"
         );
+    }
+
+    #[test]
+    fn imports_bitwarden_keepassxc_and_blocks_unsafe_login_schemes() {
+        let bw = r#"{"encrypted":false,"items":[{"name":"GitHub","login":{"username":"dev","password":"pw","uris":[{"uri":"https://github.com/login"}]},"notes":"oss"},{"name":"Bad","login":{"username":"x","password":"y","uris":[{"uri":"javascript:alert(1)"}]}}]}"#;
+        let parsed = parse_bitwarden_json(bw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source, BrowserSource::Bitwarden);
+
+        let bw_enc = r#"{"encrypted":true,"items":[]}"#;
+        assert!(parse_bitwarden_json(bw_enc).is_err());
+
+        let kp_csv = "Title,Username,Password,URL,Notes\r\nRouter,admin,sec,https://router.example,local\r\nBad,a,b,file:///etc/passwd,n\r\n";
+        let kp_rows = parse_passwords_csv(kp_csv, BrowserSource::KeePassXC).unwrap();
+        assert_eq!(kp_rows.len(), 1);
+        assert_eq!(kp_rows[0].source, BrowserSource::KeePassXC);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -17,17 +17,20 @@ argon2 = { version = "0.5", features = ["zeroize", "alloc"] }
 boa_engine = "0.22"
 boa_gc = "0.22"
 cpal = "0.15"
+flate2 = "1"
 fontdb = "0.24"
 fontdue = "0.9"
 getrandom = "0.4"
 html5ever = "0.39"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 matroska-demuxer = "0.8"
+naga = { version = "24", features = ["glsl-in", "wgsl-out"] }
 openh264 = { version = "0.6", optional = true }
 opus-decoder = "0.1"
 pollster = "0.4"
 rav1d-safe = "0.7"
 resvg = "0.47"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
 rodio = { version = "0.20", default-features = false }
 rusty-opus = "1"
 serde_json = "1"
@@ -38,18 +41,18 @@ taffy = "0.10"
 url = "2"
 vp9dec = "0.1"
 wasmi = "2.0"
-wgpu = "24"
+wgpu = { version = "24", features = ["glsl"] }
 winit = "0.30"
 wuff = "0.2"
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tungstenite = { version = "0.24", features = ["native-tls"] }
-ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "socks-proxy"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-ureq = { version = "3", features = ["gzip"] }
+ureq = { version = "3", features = ["gzip", "socks-proxy"] }
 
 [features]
 default = []

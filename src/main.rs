@@ -1,8 +1,10 @@
 mod browser;
 mod cookies;
 mod devtools;
+mod doh;
 mod dom;
 mod downloads;
+mod drivers;
 mod forms;
 mod gpu;
 mod image_cache;
@@ -239,7 +241,9 @@ impl NihilityApp {
                         FormControlKind::Text
                         | FormControlKind::Password
                         | FormControlKind::Textarea => CursorIcon::Text,
-                        FormControlKind::Checkbox | FormControlKind::SubmitButton => {
+                        FormControlKind::Checkbox
+                        | FormControlKind::SubmitButton
+                        | FormControlKind::File => {
                             CursorIcon::Pointer
                         }
                     };
@@ -810,6 +814,14 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     self.ui.find_open = false;
                     let url_now = self.browser.active().current_url.as_str().to_string();
                     self.ui.focus_url_bar(&url_now);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                if ctrl && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("p"))
+                {
+                    self.browser.export_active_tab_pdf();
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }

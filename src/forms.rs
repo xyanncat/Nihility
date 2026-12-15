@@ -12,6 +12,7 @@ pub enum FormControlKind {
     Textarea,
     Checkbox,
     SubmitButton,
+    File,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,7 @@ pub struct FormControlValue {
     pub checked: bool,
     pub placeholder: String,
     pub label: String,
+    pub uploaded_file: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,9 +93,10 @@ impl FormState {
             };
             let checked = el.attr("checked").is_some();
             let placeholder = el.attr("placeholder").unwrap_or("").to_string();
-            let merged_text = if let Some(existing) = self.controls.get(&id) {
-                if existing.kind == kind && text.is_empty() && self.focused == Some(id) {
-                    existing.text.clone()
+            let existing = self.controls.get(&id);
+            let merged_text = if let Some(prev) = existing {
+                if prev.kind == kind && text.is_empty() && self.focused == Some(id) {
+                    prev.text.clone()
                 } else {
                     text
                 }
@@ -108,6 +111,7 @@ impl FormState {
                     checked,
                     placeholder,
                     label,
+                    uploaded_file: existing.and_then(|e| e.uploaded_file.clone()),
                 },
             );
         }
@@ -122,6 +126,16 @@ impl FormState {
     pub fn focus_control(&mut self, node_id: NodeId) {
         if self.controls.contains_key(&node_id) {
             self.focused = Some(node_id);
+        }
+    }
+
+    pub fn set_uploaded_file(&mut self, node_id: NodeId, fake_path: String, name: String, bytes: Vec<u8>) {
+        if let Some(ctrl) = self.controls.get_mut(&node_id) {
+            if ctrl.kind == FormControlKind::File {
+                ctrl.text = fake_path;
+                ctrl.label = format!("File: {name}");
+                ctrl.uploaded_file = Some((name, bytes));
+            }
         }
     }
 
@@ -175,7 +189,10 @@ impl FormState {
         let ctrl = self.controls.get(&fid)?;
         match ctrl.kind {
             FormControlKind::Text | FormControlKind::Textarea => Some(ctrl.text.clone()),
-            FormControlKind::Password | FormControlKind::Checkbox | FormControlKind::SubmitButton => {
+            FormControlKind::Password
+            | FormControlKind::Checkbox
+            | FormControlKind::SubmitButton
+            | FormControlKind::File => {
                 None
             }
         }
@@ -325,7 +342,10 @@ impl FormState {
                             fields.push((name.to_string(), ctrl.label.clone()));
                         }
                     }
-                    FormControlKind::Text | FormControlKind::Password | FormControlKind::Textarea => {
+                    FormControlKind::Text
+                    | FormControlKind::Password
+                    | FormControlKind::Textarea
+                    | FormControlKind::File => {
                         fields.push((name.to_string(), ctrl.text.clone()));
                     }
                 }
@@ -358,6 +378,7 @@ pub fn classify_control(el: &ElementData) -> Option<FormControlKind> {
                 "password" => Some(FormControlKind::Password),
                 "checkbox" | "radio" => Some(FormControlKind::Checkbox),
                 "submit" | "button" => Some(FormControlKind::SubmitButton),
+                "file" => Some(FormControlKind::File),
                 _ => Some(FormControlKind::Text),
             }
         }

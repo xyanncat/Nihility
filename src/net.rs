@@ -1,4 +1,5 @@
 use crate::cookies::CookieJar;
+use crate::doh::{get_net_policy, resolve_ips_checked, PinningDohResolver, ProxyMode};
 use crate::downloads::{
     infer_download_filename, should_offer_download, PendingDownload, MAX_DOWNLOAD_BYTES,
 };
@@ -6,7 +7,6 @@ use crate::shield::{
     is_loopback_host, is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState,
 };
 use std::io::Read;
-use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::time::Duration;
 use url::Url;
@@ -132,27 +132,31 @@ fn sanitize_custom_headers(headers: &[(String, String)]) -> Vec<(String, String)
 }
 
 fn verify_http_dns_target(url: &Url, allow_private: bool) -> Result<(), BlockReason> {
-    if allow_private {
-        return Ok(());
-    }
     let Some(raw_host) = url.host_str() else {
         return Err(BlockReason::UnsafeOriginTransition(
             "URL missing host".to_string(),
         ));
     };
     let host = raw_host.trim_matches(['[', ']']);
-    let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = (host, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_private_or_loopback_host(Some(&addr.ip().to_string())) {
-                return Err(BlockReason::UnsafeOriginTransition(format!(
-                    "DNS resolved to private/loopback address {}",
-                    addr.ip()
-                )));
-            }
-        }
+    if !allow_private && is_private_or_loopback_host(Some(host)) {
+        return Err(BlockReason::UnsafeOriginTransition(format!(
+            "Blocked private/internal host target {host}"
+        )));
     }
-    Ok(())
+    let net_policy = get_net_policy();
+    if net_policy.proxy != ProxyMode::Direct {
+        // Under socks5h / Tor, never resolve DNS locally to avoid DNS leak.
+        return Ok(());
+    }
+    if allow_private {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    resolve_ips_checked(net_policy.doh, host, port, false).map(|_| ()).map_err(|e| {
+        BlockReason::UnsafeOriginTransition(format!(
+            "Fail-closed DNS check blocked {host}: {e}"
+        ))
+    })
 }
 
 fn header_list_contains(list_val: Option<&str>, target_lower: &str) -> bool {
@@ -230,13 +234,23 @@ pub fn normalize_url(input: &str) -> Result<Url, String> {
     Url::parse(&format!("https://{trimmed}")).map_err(|e| format!("Invalid URL: {e}"))
 }
 
-fn build_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+fn build_agent(allow_private: bool) -> Result<ureq::Agent, String> {
+    let net_policy = get_net_policy();
+    let builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(0)
-        .http_status_as_error(false)
-        .build();
-    config.into()
+        .http_status_as_error(false);
+    if let Some(socks_url) = net_policy.proxy.socks_uri() {
+        let proxy = ureq::Proxy::new(&socks_url)
+            .map_err(|e| format!("Invalid SOCKS5 proxy configuration ({socks_url}): {e}"))?;
+        return Ok(builder.proxy(Some(proxy)).build().into());
+    }
+    let config = builder.build();
+    Ok(ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PinningDohResolver::new(net_policy.doh, allow_private),
+    ))
 }
 
 pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -540,7 +554,18 @@ pub fn fetch_stylesheets_checked(
 
 const MEDIA_RANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEDIA_RANGE_CHUNKS: usize = 8;
+const MAX_STREAM_RANGE_CHUNKS: usize = 256;
 const MAX_DECLARED_MEDIA_TOTAL: usize = 2 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct MediaStreamChunk {
+    pub offset: usize,
+    pub total_bytes: Option<usize>,
+    pub final_url: Url,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+    pub is_last: bool,
+}
 
 struct HttpFetchedChunk {
     resource: BinaryResource,
@@ -555,7 +580,8 @@ fn preflight_subresource(
     resource_kind: &str,
 ) -> Result<ShieldState, (Url, BlockReason)> {
     let base_is_web = matches!(base_url.scheme(), "http" | "https");
-    if base_is_web && target_url.scheme() == "file" {
+    let base_is_file = base_url.scheme() == "file";
+    if (base_is_web || base_is_file) && target_url.scheme() == "file" && !base_is_file {
         return Err((
             target_url.clone(),
             BlockReason::UnsafeOriginTransition(format!(
@@ -563,14 +589,14 @@ fn preflight_subresource(
             )),
         ));
     }
-    if base_is_web
-        && !is_private_or_loopback_host(base_url.host_str())
+    if (base_is_web || base_is_file)
+        && !is_loopback_host(base_url.host_str())
         && is_private_or_loopback_host(target_url.host_str())
     {
         return Err((
             target_url.clone(),
             BlockReason::UnsafeOriginTransition(
-                "public origin cannot load private/loopback subresource".to_string(),
+                "public or local file origin cannot load private/loopback subresource".to_string(),
             ),
         ));
     }
@@ -842,6 +868,143 @@ pub fn fetch_media_range_progressive(
     }
 }
 
+/// Stream media via bounded 4 MiB HTTP `Range` chunks up to 1 GiB without buffering > 24 MiB at once.
+pub fn stream_media_range_chunks<F>(
+    base_url: &Url,
+    target_url: &Url,
+    policy: &ShieldPolicy,
+    max_chunk_window_bytes: usize,
+    mut on_chunk: F,
+) -> Result<Result<(), (Url, BlockReason)>, String>
+where
+    F: FnMut(MediaStreamChunk) -> Result<bool, String>,
+{
+    if target_url.scheme() == "data" || target_url.scheme() == "file" {
+        let single = fetch_media_range_progressive(base_url, target_url, policy, max_chunk_window_bytes)?;
+        return match single {
+            Ok(bin) => {
+                let total = Some(bin.bytes.len());
+                let _ = on_chunk(MediaStreamChunk {
+                    offset: 0,
+                    total_bytes: total,
+                    final_url: bin.final_url,
+                    content_type: bin.content_type,
+                    bytes: bin.bytes,
+                    is_last: true,
+                })?;
+                Ok(Ok(()))
+            }
+            Err(b) => Ok(Err(b)),
+        };
+    }
+
+    let checker = match preflight_subresource(base_url, target_url, policy, "media") {
+        Ok(c) => c,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    if !matches!(target_url.scheme(), "http" | "https") {
+        return Ok(Err((
+            target_url.clone(),
+            BlockReason::UnsupportedScheme(target_url.scheme().to_string()),
+        )));
+    }
+
+    let empty_jar = CookieJar::new();
+    let mut active_url = target_url.clone();
+    let mut expected_etag: Option<String> = None;
+    let mut initial_origin: Option<url::Origin> = None;
+    let mut offset = 0usize;
+
+    for chunk_idx in 0..MAX_STREAM_RANGE_CHUNKS {
+        let chunk_cap = MEDIA_RANGE_CHUNK_BYTES.min(max_chunk_window_bytes.max(1024));
+        let req_end = offset.saturating_add(chunk_cap).saturating_sub(1);
+        let range_hdr = format!("bytes={offset}-{req_end}");
+        let chunk = match fetch_http_bytes_with_range(
+            &active_url,
+            &checker,
+            "video/webm,video/mp4,audio/ogg,audio/webm,*/*;q=0.5",
+            max_chunk_window_bytes.max(chunk_cap),
+            &empty_jar,
+            true,
+            "GET",
+            &[],
+            None,
+            false,
+            false,
+            Some(&range_hdr),
+        )? {
+            Ok(c) => c,
+            Err(blocked) => return Ok(Err(blocked)),
+        };
+
+        let status = chunk.resource.status;
+        if status == 200 {
+            if chunk_idx == 0 {
+                let len = chunk.resource.bytes.len();
+                let _ = on_chunk(MediaStreamChunk {
+                    offset: 0,
+                    total_bytes: Some(len),
+                    final_url: chunk.resource.final_url,
+                    content_type: chunk.resource.content_type,
+                    bytes: chunk.resource.bytes,
+                    is_last: true,
+                })?;
+                return Ok(Ok(()));
+            }
+            return Err("Media server stopped honoring HTTP Range requests".to_string());
+        }
+        if status == 416 && chunk_idx > 0 {
+            break;
+        }
+        if status != 206 {
+            return Err(format!("Unexpected HTTP status {status} during streaming media Range"));
+        }
+
+        let cr_header = chunk
+            .content_range
+            .as_deref()
+            .ok_or_else(|| "HTTP 206 response missing Content-Range header".to_string())?;
+        let (start, end, total) = parse_content_range_strict(cr_header, offset, chunk_cap)?;
+        let expected_len = end - start + 1;
+        if chunk.resource.bytes.len() != expected_len {
+            return Err("HTTP 206 streamed chunk length mismatch".to_string());
+        }
+
+        if let Some(ref orig) = initial_origin {
+            if &chunk.resource.final_url.origin() != orig {
+                return Err("Media Range redirect crossed origin mid-stream".to_string());
+            }
+        } else {
+            initial_origin = Some(chunk.resource.final_url.origin());
+            active_url = chunk.resource.final_url.clone();
+            expected_etag = chunk.etag.clone();
+        }
+        if let (Some(exp), Some(got)) = (&expected_etag, &chunk.etag) {
+            if exp != got {
+                return Err("Media ETag changed mid-stream".to_string());
+            }
+        }
+
+        offset = end.saturating_add(1);
+        let at_eof = match total {
+            Some(t) => offset >= t,
+            None => expected_len < chunk_cap,
+        };
+        let keep_going = on_chunk(MediaStreamChunk {
+            offset: start,
+            total_bytes: total,
+            final_url: chunk.resource.final_url,
+            content_type: chunk.resource.content_type,
+            bytes: chunk.resource.bytes,
+            is_last: at_eof,
+        })?;
+        if at_eof || !keep_going {
+            break;
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// Fetch an image/binary subresource with Shield policy, origin isolation, and bounded payload size.
 pub fn fetch_binary_subresource(
     base_url: &Url,
@@ -1079,14 +1242,15 @@ fn fetch_http_bytes_with_range(
     is_top_level: bool,
     range_header: Option<&str>,
 ) -> Result<Result<HttpFetchedChunk, (Url, BlockReason)>, String> {
-    let agent = build_agent();
+    let origin_is_private = matches!(initial_url.scheme(), "http" | "https")
+        && is_private_or_loopback_host(initial_url.host_str());
+    let agent = build_agent(origin_is_private)?;
     let mut current_url = initial_url.clone();
     let mut local_jar = jar_snapshot.clone();
     let mut collected_cookies = Vec::new();
     let mut method = sanitize_fetch_method(initial_method)?;
     let mut post_body = initial_post_body.map(str::to_string);
     let allow_loopback = is_loopback_host(initial_url.host_str());
-    let origin_is_private = is_private_or_loopback_host(initial_url.host_str());
     let mut had_cross_origin_redirect = false;
     let is_cors_preflight = method == "OPTIONS"
         && custom_headers
@@ -1116,7 +1280,7 @@ fn fetch_http_bytes_with_range(
                     "PATCH" => agent.patch(current_url.as_str()),
                     _ => agent.post(current_url.as_str()),
                 }
-                .header("User-Agent", "Nihility/2.0 (Private; Rust)")
+                .header("User-Agent", "Nihility/2.1 (Private; Rust)")
                 .header("Accept", accept_header);
                 if !has_custom_ct {
                     req = req.header("Content-Type", "application/x-www-form-urlencoded");
@@ -1137,7 +1301,7 @@ fn fetch_http_bytes_with_range(
                     "OPTIONS" => agent.options(current_url.as_str()),
                     _ => agent.get(current_url.as_str()),
                 }
-                .header("User-Agent", "Nihility/2.0 (Private; Rust)")
+                .header("User-Agent", "Nihility/2.1 (Private; Rust)")
                 .header("Accept", accept_header);
                 for (k, v) in &active_headers {
                     req = req.header(k.as_str(), v.as_str());
@@ -1162,6 +1326,14 @@ fn fetch_http_bytes_with_range(
 
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if is_cors_preflight {
+                return Ok(Err((
+                    current_url,
+                    BlockReason::UnsafeOriginTransition(
+                        "CORS preflight response cannot follow redirects".to_string(),
+                    ),
+                )));
+            }
             if hop == MAX_REDIRECTS {
                 return Err(format!("Too many redirects fetching {initial_url}"));
             }
@@ -1384,9 +1556,9 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v2.0 • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v2.1 • ZERO LOGS • ZERO ADS • DoH + TOR READY</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">Lightweight pure-Rust browser with AV1 video &amp; audio playback, sandboxed JavaScript &amp; WebAssembly, CSS Flexbox &amp; Grid, interactive forms, RAM cookies, SVG/web images, multi-tab isolation, DevTools inspector, and Chrome/Brave import.</p>
+    <p class="lead">Lightweight pure-Rust browser with encrypted DoH DNS, Tor SOCKS5h routing, wgpu/Naga WebGL shaders, live WebRTC audio/video, streaming media, vector PDF export, WebAssembly limits, DevTools inspector, and Chrome/Brave/Edge/Bitwarden/KeePassXC import.</p>
 
     <div class="card">
       <h2>Privacy &amp; Import Controls</h2>

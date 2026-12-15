@@ -20,11 +20,11 @@
 
 Nihility is built from the ground up in pure Rust to stay **minimal, transparent, and private**:
 
-- **Zero Disk Logs & Zero Telemetry** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, imported bookmarks, and logins stay strictly in RAM and vanish on exit or `nihility://clear-session`.
-- **Built-In Privacy Shield** — Pre-dial and post-redirect blocking of ads, trackers, malware/cryptojacking, plaintext `http://`, and unsafe cross-origin leaks (`fetch()`, `<img>`, `<script>`, `<video>`/`<audio>`).
-- **Sandboxed Pure-Rust Web Engine** — Pure-Rust HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning/Rounded Corners/Opacity (`taffy`, `--*` vars, `@media`, `overflow` clipping, clipped `<iframe>`), `<canvas>` 2D rasterizer, animated GIF/WebP & SVG (`resvg` + `image`), sandboxed JS/ES-modules/WebAssembly (`boa_engine` + `wasmi` with step/fuel limits, multi-method `fetch()`, `WebSocket`, BOM/`crypto`/`Blob`/`DOMParser`/`indexedDB`), and progressive `Range` / HLS `.m3u8` / fragmented `MP4` / AV1/Opus/`Audio()` media playback (`rav1d-safe` + `opus-decoder` + `symphonia` + `rodio`, plus opt-in `--features h264`).
-- **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
-- **Chrome & Brave Import** — One-click RAM import for Chromium `Bookmarks` JSON and RFC-4180 exported `Passwords.csv` vaults.
+- **Zero Disk Logs & Encrypted DNS / Tor Ready** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, and DoH cache stay in memory and clear via `nihility://clear-session`. Supports encrypted DoH (`Quad9` / `Cloudflare` / `Mullvad`) with IP pinning and Tor `socks5h://` routing (`127.0.0.1:9050`).
+- **Built-In Privacy Shield** — Fail-closed DNS, `.local`/`.internal`/`.home.arpa`/NAT64 SSRF blocks, pre-dial & post-redirect blocking of ads, trackers, malware/cryptojacking, and plaintext `http://`.
+- **Sandboxed Pure-Rust Web Engine & Hardware Drivers** — HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`), `wgpu` + `naga` validated GLSL->WGSL WebGL shaders with cross-origin tainting, progressive `Range` / HLS streaming media ring buffer (`> 32 MiB`, `24` frames), live bidirectional `str0m` WebRTC audio + VP9/AV1 RX, sandboxed JS/`ReadableStream`/Web `Worker`s/`wasmi` (`StoreLimitsBuilder`), `rfd` `<input type="file">` picker, and pure-Rust Print-to-PDF 1.4 (`Ctrl+P`).
+- **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `wgpu`/`softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
+- **Free Cross-Browser & Vault Import** — RAM import for Chrome, Brave, and Edge `Bookmarks` / `Passwords.csv`, KeePassXC CSV, Bitwarden unencrypted JSON/CSV, plus optional `Argon2id` + `AES-256-GCM` encrypted `vault.nih` (`POST`).
 
 ---
 
@@ -51,17 +51,17 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| [`src/net.rs`](src/net.rs) & [`src/ws.rs`](src/ws.rs) | `about:`, `file://`, and `http(s)://` fetching (`ureq`) with HTTP methods/header sanitizer, progressive `Range` streaming, CORS, and shielded `WebSocket` (`wss://`) |
-| [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist (ads, trackers, malware), HTTPS-only enforcement, origin isolation |
+| [`src/doh.rs`](src/doh.rs), [`src/net.rs`](src/net.rs) & [`src/ws.rs`](src/ws.rs) | Encrypted DoH (`Quad9`/`Cloudflare`/`Mullvad`), custom `PinningDohResolver`, Tor `socks5h://`, fail-closed SSRF checks, progressive `Range` streaming, CORS, and shielded `WebSocket` (`wss://`) |
+| [`src/drivers.rs`](src/drivers.rs) & [`src/gpu.rs`](src/gpu.rs) | `rfd` (`xdg-portal` on Linux / COM on Windows) native file picker, vector Print-to-PDF 1.4 (`Ctrl+P`), `wgpu` + `naga` GLSL->WGSL WebGL shader compiler/validator & compositor |
+| [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist, `.local`/`.internal`/NAT64 blocks, HTTPS-only enforcement, origin isolation |
 | [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe discovery |
-| [`src/script.rs`](src/script.rs) | Per-tab sandboxed JS (`boa_engine`), ES `<script type="module">`, `wasmi`, async `fetch()`, `WebSocket`, `Audio()`, `crypto`/`URL`/`history`, `sessionStorage`/`document.cookie`, DOM/observers |
-| [`src/media.rs`](src/media.rs) | Bounded pure-Rust media pipeline: `rav1d-safe` AV1, `opus-decoder` Opus, `matroska-demuxer`, ISO-BMFF & fragmented `MP4` (`moof`/`traf`), HLS `.m3u8`, `symphonia`, `rodio`, CI-verified `--features h264` |
-| [`src/style.rs`](src/style.rs) | UA stylesheet, `--*`/`var()` custom properties, `@media` queries, selector specificity, Flexbox/Grid/position/table cascade |
-| [`src/layout.rs`](src/layout.rs) | `taffy` Flexbox/Grid, `relative`/`absolute`/`fixed` positioning, `z-index`, `<table>` layout, clipped sandboxed `<iframe>`, hitboxes |
+| [`src/script.rs`](src/script.rs) & [`src/webrtc.rs`](src/webrtc.rs) | Per-tab sandboxed JS (`boa_engine`), `ReadableStream`, Web `Worker`s, `wasmi` `StoreLimitsBuilder`, live `str0m` bidirectional Opus/VP9/AV1 WebRTC + STUN |
+| [`src/media.rs`](src/media.rs) | Bounded streaming media ring buffer (`24 MiB` window, `24` frames): `rav1d-safe` AV1, `vp9dec` VP9, `opus-decoder`, `matroska-demuxer`, fragmented `MP4`, HLS `.m3u8`, `symphonia`, `rodio`, opt-in `--features h264` |
+| [`src/style.rs`](src/style.rs) & [`src/layout.rs`](src/layout.rs) | UA stylesheet, `--*`/`var()` vars, `@media`, Flexbox/Grid (`taffy`), `position`, `z-index`, tables, clipped `<iframe>`, hitboxes |
 | [`src/image_cache.rs`](src/image_cache.rs) | Bounded RAM decoder/cache for PNG, JPEG, animated GIF/WebP sprites, and pure-Rust SVG (`resvg`) |
-| [`src/forms.rs`](src/forms.rs) & [`src/cookies.rs`](src/cookies.rs) | Interactive HTML form state, two-way JS bindings, Vault autofill, clipboard ops, and RAM-only `SameSite`/`Secure` cookies |
-| [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph cache, embedded logo, image/animated/video frame blitting, clipped `softbuffer` canvas |
-| [`src/devtools.rs`](src/devtools.rs) & [`src/importer.rs`](src/importer.rs) | Element Picker, computed styles, Network filter pills, Console REPL (`F12`), and Chrome/Brave `Bookmarks` + `Passwords.csv` RAM import |
+| [`src/forms.rs`](src/forms.rs) & [`src/cookies.rs`](src/cookies.rs) | Interactive form state (`<input type="file">`, Vault `POST` autofill), two-way JS bindings, RAM `SameSite`/`Secure` cookies |
+| [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph cache, embedded logo, image/animated/video frame blitting, clipped canvas |
+| [`src/devtools.rs`](src/devtools.rs), [`src/importer.rs`](src/importer.rs) & [`src/vault_crypto.rs`](src/vault_crypto.rs) | Element Picker, Network filter pills, Console REPL (`F12`), Chrome/Brave/Edge/Bitwarden/KeePassXC importers, opt-in Argon2id/AES-256-GCM `vault.nih` |
 | [`src/browser.rs`](src/browser.rs), [`src/ui.rs`](src/ui.rs) & [`src/main.rs`](src/main.rs) | Multi-tab session orchestration, async workers, custom dark toolbar, CLI flags, `winit` event loop |
 
 ---

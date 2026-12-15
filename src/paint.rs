@@ -991,8 +991,13 @@ pub fn paint_document(
                     );
                 }
             }
-            FormControlKind::SubmitButton => {
-                canvas.fill_rounded_rect(r, 6.0, Color::rgb(109, 76, 240));
+            FormControlKind::SubmitButton | FormControlKind::File => {
+                let bg = if ctrl.kind == FormControlKind::File {
+                    Color::rgb(46, 54, 78)
+                } else {
+                    Color::rgb(109, 76, 240)
+                };
+                canvas.fill_rounded_rect(r, 6.0, bg);
                 let tw = fonts.measure(&ctrl.display_text, 13.0, true, false);
                 let tx = r.x + ((r.width - tw) * 0.5).max(4.0);
                 let ty = r.y + ((r.height - 14.0) * 0.5).max(3.0);
@@ -1353,9 +1358,7 @@ mod tests {
         let toolbar = RgbaSprite::load_embedded_logo(30, true).expect("toolbar sprite decode failed");
         let opaque_pixels = toolbar
             .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
+            .chunks_exact(4)
             .filter(|p| p[3] > 200)
             .count();
         assert!(opaque_pixels > 100, "expected visible purple logo pixels");

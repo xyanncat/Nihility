@@ -24,11 +24,63 @@ use url::Url;
 use vp9dec::{Decoder as Vp9Decoder, Frame as Vp9Frame, PlaneData as Vp9PlaneData};
 
 pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+pub const MEDIA_STREAM_WINDOW_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_MEDIA_WIDTH: u32 = 1920;
 pub const MAX_MEDIA_HEIGHT: u32 = 1080;
 pub const MAX_VIDEO_FRAMES: usize = 600;
+pub const MAX_STREAM_DECODED_FRAMES: usize = 24;
 pub const MAX_VIDEO_RGBA_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 120;
+
+/// Stateful live frame decoder for VP9 and AV1 RTP payloads (used by WebRTC & progressive streams).
+pub struct LiveVideoDecoder {
+    vp9: Vp9Decoder,
+    av1: Option<Av1Decoder>,
+}
+
+impl Default for LiveVideoDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveVideoDecoder {
+    pub fn new() -> Self {
+        Self {
+            vp9: Vp9Decoder::new(),
+            av1: Av1Decoder::new().ok(),
+        }
+    }
+
+    pub fn decode_vp9(&mut self, pkt: &[u8]) -> Vec<RgbaSprite> {
+        let mut out = Vec::new();
+        if let Ok(decoded_list) = self.vp9.decode_frame(pkt) {
+            for d in decoded_list {
+                if let Some(frame) = d.frame {
+                    if let Ok(sprite) = vp9_frame_to_sprite(&frame) {
+                        out.push(sprite);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode_av1(&mut self, pkt: &[u8]) -> Option<RgbaSprite> {
+        let dec = self.av1.as_mut()?;
+        let frame = dec.decode(pkt).ok().flatten()?;
+        av1_frame_to_sprite(&frame).ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaStreamUpdate {
+    pub video_frames: Vec<DecodedVideoFrame>,
+    pub audio: Option<DecodedAudioTrack>,
+    pub total_duration_secs: f32,
+    pub label: String,
+    pub eof: bool,
+}
 
 fn push_video_frame_bounded(
     frames: &mut Vec<DecodedVideoFrame>,
@@ -2194,6 +2246,117 @@ impl TabMediaState {
         self.players.insert(node_id, entry);
     }
 
+    /// Incrementally append streamed video frames and audio chunks into a bounded ring buffer.
+    pub fn append_stream_update(
+        &mut self,
+        node_id: NodeId,
+        kind: MediaKind,
+        upd: MediaStreamUpdate,
+        init: PlaybackInit,
+    ) {
+        if !self.players.contains_key(&node_id) {
+            let decoded = DecodedMedia {
+                duration_secs: upd.total_duration_secs.max(0.0),
+                video_frames: upd.video_frames,
+                audio: upd.audio,
+                label: upd.label,
+            };
+            self.set_decoded(node_id, kind, decoded, init);
+            return;
+        }
+        let Some(p) = self.players.get_mut(&node_id) else {
+            return;
+        };
+        if p.playing {
+            self.ensure_audio_device();
+        }
+        let pos_cutoff = (p.position_secs - 1.5).max(0.0);
+        let decoded = p.decoded.get_or_insert_with(|| DecodedMedia {
+            duration_secs: 0.0,
+            video_frames: Vec::new(),
+            audio: None,
+            label: upd.label.clone(),
+        });
+        for vf in upd.video_frames {
+            decoded.video_frames.push(vf);
+        }
+        // Evict already-played frames first, then enforce hard sliding-window cap.
+        if decoded.video_frames.len() > MAX_STREAM_DECODED_FRAMES {
+            decoded.video_frames.retain(|f| f.pts_secs >= pos_cutoff);
+            if decoded.video_frames.len() > MAX_STREAM_DECODED_FRAMES {
+                let drop_n = decoded.video_frames.len() - MAX_STREAM_DECODED_FRAMES;
+                decoded.video_frames.drain(..drop_n);
+            }
+        }
+        if let Some(chunk_audio) = upd.audio {
+            if let Some(existing) = decoded.audio.as_mut() {
+                let remaining = MAX_AUDIO_SAMPLES.saturating_sub(existing.samples.len());
+                let take_n = chunk_audio.samples.len().min(remaining);
+                if take_n > 0 {
+                    existing.samples.extend_from_slice(&chunk_audio.samples[..take_n]);
+                    if let Some(sink) = &p.sink {
+                        sink.append(SamplesBuffer::new(
+                            chunk_audio.channels,
+                            chunk_audio.sample_rate,
+                            chunk_audio.samples[..take_n].to_vec(),
+                        ));
+                    }
+                }
+                existing.duration_secs = existing.duration_secs.max(chunk_audio.duration_secs);
+            } else {
+                decoded.audio = Some(chunk_audio);
+                if p.playing {
+                    Self::sync_audio_sink(p, self.audio_device.as_ref());
+                }
+            }
+        }
+        p.duration_secs = p.duration_secs.max(upd.total_duration_secs);
+        decoded.duration_secs = decoded.duration_secs.max(p.duration_secs);
+        if upd.eof {
+            p.status_label = upd.label;
+        }
+    }
+
+    /// Push a live WebRTC remote video frame onto a `<video>` element attached via `srcObject`.
+    pub fn set_live_video_frame(&mut self, node_id: NodeId, sprite: Arc<RgbaSprite>) {
+        if let Some(p) = self.players.get_mut(&node_id) {
+            let decoded = p.decoded.get_or_insert_with(|| DecodedMedia {
+                duration_secs: 0.0,
+                video_frames: Vec::new(),
+                audio: None,
+                label: "WebRTC live video".to_string(),
+            });
+            decoded.video_frames.clear();
+            decoded.video_frames.push(DecodedVideoFrame {
+                pts_secs: p.position_secs,
+                sprite,
+            });
+            p.status_label = "WebRTC Live".to_string();
+        } else {
+            let mut frames = Vec::with_capacity(1);
+            frames.push(DecodedVideoFrame {
+                pts_secs: 0.0,
+                sprite,
+            });
+            self.set_decoded(
+                node_id,
+                MediaKind::Video,
+                DecodedMedia {
+                    duration_secs: 0.0,
+                    video_frames: frames,
+                    audio: None,
+                    label: "WebRTC Live".to_string(),
+                },
+                PlaybackInit {
+                    auto_start: true,
+                    muted: false,
+                    volume: 1.0,
+                    seek_secs: None,
+                },
+            );
+        }
+    }
+
     pub fn set_error(&mut self, node_id: NodeId, kind: MediaKind, err_msg: &str) {
         if let Some(old) = self.players.remove(&node_id) {
             if let Some(sink) = old.sink {
@@ -2767,5 +2930,49 @@ mod tests {
         let (audio_es, hint, _) = extract_mpegts_elementary_streams(&ts);
         assert_eq!(hint, Some("aac"));
         assert!(audio_es.starts_with(b"RIFF"));
+    }
+
+    #[test]
+    fn streaming_ring_buffer_caps_decoded_frames_during_long_stream() {
+        let mut media = TabMediaState::default();
+        let node_id: NodeId = 42;
+        let blank = Arc::new(RgbaSprite {
+            width: 4,
+            height: 4,
+            rgba: vec![255u8; 64],
+        });
+        for chunk_idx in 0..10 {
+            let mut frames = Vec::new();
+            for j in 0..8 {
+                let pts = (chunk_idx * 8 + j) as f32 * 0.5;
+                frames.push(DecodedVideoFrame {
+                    pts_secs: pts,
+                    sprite: Arc::clone(&blank),
+                });
+            }
+            media.append_stream_update(
+                node_id,
+                MediaKind::Video,
+                MediaStreamUpdate {
+                    video_frames: frames,
+                    audio: None,
+                    total_duration_secs: 40.0,
+                    label: format!("Stream chunk {chunk_idx}"),
+                    eof: chunk_idx == 9,
+                },
+                PlaybackInit {
+                    auto_start: false,
+                    muted: true,
+                    volume: 1.0,
+                    seek_secs: None,
+                },
+            );
+            if let Some(entry) = media.players.get_mut(&node_id) {
+                entry.position_secs = (chunk_idx * 4) as f32;
+            }
+        }
+        let stored = &media.players[&node_id].decoded.as_ref().unwrap().video_frames;
+        assert!(stored.len() <= MAX_STREAM_DECODED_FRAMES);
+        assert!(stored.last().unwrap().pts_secs >= 39.0);
     }
 }

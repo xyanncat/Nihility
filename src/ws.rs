@@ -1,8 +1,9 @@
+use crate::doh::{get_net_policy, resolve_ips_checked};
 use crate::shield::{
     is_loopback_host, is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState,
 };
-use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 use tungstenite::client::IntoClientRequest;
@@ -56,11 +57,11 @@ pub fn validate_ws_url(
         other => return Err(BlockReason::UnsupportedScheme(other.to_string())),
     };
 
-    let base_is_public_web = matches!(base_url.scheme(), "http" | "https")
-        && !is_private_or_loopback_host(base_url.host_str());
-    if base_is_public_web && is_private_or_loopback_host(target_url.host_str()) {
+    let base_allows_private = matches!(base_url.scheme(), "http" | "https")
+        && is_loopback_host(base_url.host_str());
+    if !base_allows_private && is_private_or_loopback_host(target_url.host_str()) {
         return Err(BlockReason::UnsafeOriginTransition(
-            "public origin cannot open private/loopback WebSocket".to_string(),
+            "public or file origin cannot open private/loopback WebSocket".to_string(),
         ));
     }
 
@@ -85,24 +86,84 @@ fn resolve_checked_ws_addr(target_url: &Url, origin_is_private: bool) -> Result<
     let port = target_url
         .port_or_known_default()
         .ok_or_else(|| "WebSocket URL missing port".to_string())?;
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .collect();
-    if !origin_is_private {
-        for addr in &addrs {
-            if is_private_or_loopback_host(Some(&addr.ip().to_string())) {
-                return Err(format!(
-                    "Blocked WebSocket connection to resolved private/loopback address {}",
-                    addr.ip()
-                ));
-            }
-        }
+    if !origin_is_private && is_private_or_loopback_host(Some(host)) {
+        return Err(format!("Blocked WebSocket connection to internal/private host {host}"));
     }
-    addrs
+    let policy = get_net_policy();
+    let ips = resolve_ips_checked(policy.doh, host, port, origin_is_private)?;
+    ips.into_iter()
+        .next()
+        .map(|ip| SocketAddr::new(ip, port))
+        .ok_or_else(|| format!("No socket addresses resolved for {host}"))
+}
+
+fn dial_socks5h_ws_tunnel(
+    proxy_host: &str,
+    proxy_port: u16,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let proxy_addrs: Vec<SocketAddr> = (proxy_host, proxy_port)
+        .to_socket_addrs()
+        .map_err(|e| format!("SOCKS5 proxy lookup failed: {e}"))?
+        .collect();
+    let proxy_sa = proxy_addrs
         .into_iter()
         .next()
-        .ok_or_else(|| format!("No socket addresses resolved for {host}"))
+        .ok_or_else(|| "SOCKS5 proxy resolved to zero addresses".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&proxy_sa, Duration::from_secs(8))
+        .map_err(|e| format!("SOCKS5 proxy connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("SOCKS5 greeting write failed: {e}"))?;
+    let mut greet_resp = [0u8; 2];
+    stream
+        .read_exact(&mut greet_resp)
+        .map_err(|e| format!("SOCKS5 greeting read failed: {e}"))?;
+    if greet_resp != [0x05, 0x00] {
+        return Err("SOCKS5 proxy rejected no-auth method".to_string());
+    }
+
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.is_empty() || host_bytes.len() > 255 {
+        return Err("SOCKS5 target host invalid length".to_string());
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("SOCKS5 connect write failed: {e}"))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("SOCKS5 connect reply failed: {e}"))?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(format!("SOCKS5 connect rejected with status {}", hdr[1]));
+    }
+    match hdr[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            stream.read_exact(&mut rest).map_err(|e| format!("SOCKS5 v4 drain: {e}"))?;
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            stream.read_exact(&mut rest).map_err(|e| format!("SOCKS5 v6 drain: {e}"))?;
+        }
+        0x03 => {
+            let mut len_b = [0u8; 1];
+            stream.read_exact(&mut len_b).map_err(|e| format!("SOCKS5 dom len: {e}"))?;
+            let mut rest = vec![0u8; len_b[0] as usize + 2];
+            stream.read_exact(&mut rest).map_err(|e| format!("SOCKS5 dom drain: {e}"))?;
+        }
+        other => return Err(format!("Unknown SOCKS5 atyp {other}")),
+    }
+    Ok(stream)
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -120,26 +181,35 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WsCommand>();
     let (event_tx, event_rx) = mpsc::sync_channel::<WsEvent>(MAX_WS_QUEUED_EVENTS);
-    let origin_is_private = !matches!(base_url.scheme(), "http" | "https")
-        || is_private_or_loopback_host(base_url.host_str());
+    let origin_is_private = matches!(base_url.scheme(), "http" | "https")
+        && is_loopback_host(base_url.host_str());
     let origin_hdr = base_url.origin().ascii_serialization();
     let worker_url = target_url.clone();
 
     std::thread::spawn(move || {
-        let addr = match resolve_checked_ws_addr(&worker_url, origin_is_private) {
-            Ok(a) => a,
-            Err(e) => {
-                let _ = event_tx.send(WsEvent::Error(e));
-                let _ = event_tx.send(WsEvent::Close(1006, "DNS/SSRF check failed".to_string()));
-                return;
+        let net_policy = get_net_policy();
+        let stream_res = if let Some((proxy_host, proxy_port)) = net_policy.proxy.host_port() {
+            let raw_host = worker_url.host_str().unwrap_or("").trim_matches(['[', ']']);
+            let port = worker_url.port_or_known_default().unwrap_or(443);
+            if !origin_is_private && (is_private_or_loopback_host(Some(raw_host)) || raw_host.parse::<IpAddr>().is_ok_and(|ip| is_private_or_loopback_host(Some(&ip.to_string())))) {
+                Err(format!(
+                    "Blocked SOCKS5h WebSocket to internal/private target {raw_host}"
+                ))
+            } else {
+                dial_socks5h_ws_tunnel(&proxy_host, proxy_port, raw_host, port)
             }
+        } else {
+            resolve_checked_ws_addr(&worker_url, origin_is_private).and_then(|addr| {
+                TcpStream::connect_timeout(&addr, Duration::from_secs(8))
+                    .map_err(|e| format!("WebSocket TCP connect failed: {e}"))
+            })
         };
 
-        let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
+        let stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
-                let _ = event_tx.send(WsEvent::Error(format!("WebSocket TCP connect failed: {e}")));
-                let _ = event_tx.send(WsEvent::Close(1006, "Connect failed".to_string()));
+                let _ = event_tx.send(WsEvent::Error(e));
+                let _ = event_tx.send(WsEvent::Close(1006, "Connect/DNS check failed".to_string()));
                 return;
             }
         };
@@ -158,7 +228,7 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
             req.headers_mut().insert("origin", val);
         }
         req.headers_mut()
-            .insert("user-agent", HeaderValue::from_static("Nihility/0.10 (Private; Rust)"));
+            .insert("user-agent", HeaderValue::from_static("Nihility/2.1 (Private; Rust)"));
 
         let cfg = WebSocketConfig {
             max_message_size: Some(MAX_WS_MESSAGE_BYTES),

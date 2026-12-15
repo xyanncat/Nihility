@@ -1,3 +1,6 @@
+use crate::doh::{get_net_policy, resolve_ips_checked};
+use crate::media::LiveVideoDecoder;
+use crate::paint::RgbaSprite;
 use crate::shield::is_private_or_loopback_host;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus_decoder::OpusDecoder;
@@ -5,11 +8,13 @@ use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use rusty_opus::{Application, OpusEncoder};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::Receive;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use url::Url;
@@ -42,6 +47,41 @@ pub enum RtcJsEvent {
         peer_id: i32,
         state: &'static str,
     },
+    IceCandidate {
+        peer_id: i32,
+        candidate: String,
+    },
+    VideoFrame {
+        peer_id: i32,
+        sprite: Arc<RgbaSprite>,
+    },
+}
+
+/// Downmix interleaved `channels` PCM samples and linearly resample `src_rate -> 48_000 Hz` mono.
+pub fn resample_to_48k_mono(input: &[f32], src_rate: u32, channels: u16) -> Vec<f32> {
+    let ch = (channels as usize).max(1);
+    let src_frames = input.len() / ch;
+    if src_frames == 0 || src_rate == 0 {
+        return Vec::new();
+    }
+    let mut mono = Vec::with_capacity(src_frames);
+    for frame in input.chunks_exact(ch) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+    }
+    if src_rate == 48_000 {
+        return mono;
+    }
+    let dst_frames = ((src_frames as u64).saturating_mul(48_000) / (src_rate as u64)).max(1) as usize;
+    let mut out = Vec::with_capacity(dst_frames);
+    for i in 0..dst_frames {
+        let src_pos = (i as f64) * (src_rate as f64) / 48_000.0;
+        let idx = (src_pos.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = (src_pos - idx as f64) as f32;
+        out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
+    }
+    out
 }
 
 pub struct MicCaptureHandle {
@@ -62,9 +102,20 @@ impl MicCaptureHandle {
     fn try_start_cpal(queue: &Arc<Mutex<Vec<Vec<u8>>>>) -> Option<cpal::Stream> {
         let host = cpal::default_host();
         let device = host.default_input_device()?;
+        let default_cfg = device.default_input_config().ok();
+        let src_rate = default_cfg
+            .as_ref()
+            .map(|c| c.sample_rate().0)
+            .unwrap_or(48_000)
+            .clamp(8_000, 192_000);
+        let src_channels = default_cfg
+            .as_ref()
+            .map(|c| c.channels())
+            .unwrap_or(1)
+            .clamp(1, 8);
         let config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: cpal::SampleRate(48_000),
+            channels: src_channels,
+            sample_rate: cpal::SampleRate(src_rate),
             buffer_size: cpal::BufferSize::Default,
         };
         let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).ok()?;
@@ -77,7 +128,8 @@ impl MicCaptureHandle {
             .build_input_stream(
                 &config,
                 move |samples: &[f32], _| {
-                    pcm_acc.extend_from_slice(samples);
+                    let mono_48k = resample_to_48k_mono(samples, src_rate, src_channels);
+                    pcm_acc.extend_from_slice(&mono_48k);
                     while pcm_acc.len() >= 960 {
                         let frame: Vec<f32> = pcm_acc.drain(..960).collect();
                         let mut pkt = [0u8; 1500];
@@ -149,36 +201,186 @@ impl AudioPlayback {
     }
 }
 
+fn probe_local_interface_ip() -> Option<IpAddr> {
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("198.51.100.1:443").ok()?;
+    let addr = probe.local_addr().ok()?;
+    (!addr.ip().is_unspecified()).then_some(addr.ip())
+}
+
+pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("stun:") {
+        (3478u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("stuns:") {
+        (5349u16, r)
+    } else {
+        return Err(format!("Unsupported ICE server scheme: {trimmed}"));
+    };
+    let host_port = rest.split(['?', ';']).next().unwrap_or(rest).trim();
+    let (host, port) = if let Some(bracket_end) = host_port.strip_prefix('[').and_then(|s| s.find(']').map(|i| (&s[..i], &s[i + 1..]))) {
+        let p = bracket_end
+            .1
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (bracket_end.0.to_string(), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| "Invalid STUN port".to_string())?;
+        (h.to_string(), p)
+    } else {
+        (host_port.to_string(), default_port)
+    };
+    if host.is_empty() || host.len() > 253 {
+        return Err("Empty or oversized STUN hostname".to_string());
+    }
+    let origin_local = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"));
+    if !origin_local && is_private_or_loopback_host(Some(&host)) {
+        return Err("Blocked private/loopback STUN server for public origin".to_string());
+    }
+    Ok((host, port))
+}
+
+pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Option<SocketAddr> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let magic = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != 0x0101 || magic != 0x2112_A442 || &pkt[8..20] != expected_txid {
+        return None;
+    }
+    let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let end = (20 + declared_len).min(pkt.len());
+    let mut off = 20usize;
+    let mut mapped_fallback: Option<SocketAddr> = None;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > end {
+            break;
+        }
+        let val = &pkt[off..off + attr_len];
+        if attr_type == 0x0020 && val.len() >= 8 {
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ 0x2112;
+            if family == 0x01 {
+                let raw_ip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ 0x2112_A442;
+                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(raw_ip)), xport));
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut xor_mask = [0u8; 16];
+                xor_mask[0..4].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+                xor_mask[4..16].copy_from_slice(expected_txid);
+                let mut ip_bytes = [0u8; 16];
+                for i in 0..16 {
+                    ip_bytes[i] = val[4 + i] ^ xor_mask[i];
+                }
+                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
+            }
+        } else if attr_type == 0x0001 && val.len() >= 8 && val[1] == 0x01 {
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        let padded = (attr_len + 3) & !3;
+        off = off.saturating_add(padded);
+    }
+    mapped_fallback
+}
+
+fn gather_stun_srflx(
+    sock: &UdpSocket,
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Option<SocketAddr> {
+    let provider = get_net_policy().doh;
+    let ips = resolve_ips_checked(provider, host, port, allow_private).ok()?;
+    let target_ip = ips.into_iter().find(|ip| {
+        ip.is_ipv4() && (allow_private || !is_private_or_loopback_host(Some(&ip.to_string())))
+    })?;
+    let target = SocketAddr::new(target_ip, port);
+    let mut tx_id = [0u8; 12];
+    getrandom::fill(&mut tx_id).ok()?;
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    req[2..4].copy_from_slice(&0u16.to_be_bytes());
+    req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+    req[8..20].copy_from_slice(&tx_id);
+
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = sock.set_nonblocking(false);
+    let send_res = sock.send_to(&req, target);
+    let mut buf = [0u8; 512];
+    let out = if send_res.is_ok() {
+        sock.recv_from(&mut buf)
+            .ok()
+            .and_then(|(n, _)| parse_stun_binding_response(&buf[..n], &tx_id))
+            .filter(|addr| allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+    } else {
+        None
+    };
+    let _ = sock.set_nonblocking(true);
+    out
+}
+
 pub struct RtcPeer {
     pub rtc: Rtc,
     pub socket: Option<UdpSocket>,
     pub local_addr: Option<SocketAddr>,
+    pub allow_private_ice: bool,
     pub pending_offer: Option<SdpPendingOffer>,
     pub queued_channels: Vec<(i32, String)>,
+    pub queued_candidates: Vec<String>,
+    pub wants_audio_tx: bool,
+    pub audio_mid: Option<Mid>,
+    pub media_tx_samples: u64,
     pub channels: HashMap<i32, ChannelId>,
     pub channel_ids_rev: HashMap<ChannelId, (i32, String)>,
     pub next_ch_id: i32,
     audio_out: Option<AudioPlayback>,
+    video_decoder: LiveVideoDecoder,
 }
 
 impl RtcPeer {
-    fn new(_now: Instant, origin: &Url) -> Self {
+    fn new(_now: Instant, origin: &Url, stun_targets: &[(String, u16)]) -> Self {
         let mut rtc = Rtc::new();
         let socket = UdpSocket::bind("0.0.0.0:0").ok();
+        let is_local_origin = matches!(
+            origin.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        );
         let mut local_addr = None;
+        let mut queued_candidates = Vec::new();
         if let Some(sock) = &socket {
             let _ = sock.set_nonblocking(true);
             if let Ok(mut addr) = sock.local_addr() {
                 if addr.ip().is_unspecified() {
-                    let is_local_origin = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"));
                     if is_local_origin {
+                        addr.set_ip(IpAddr::from([127, 0, 0, 1]));
+                    } else if let Some(iface_ip) = probe_local_interface_ip() {
+                        addr.set_ip(iface_ip);
+                    } else {
                         addr.set_ip(IpAddr::from([127, 0, 0, 1]));
                     }
                 }
-                if !addr.ip().is_unspecified() {
+                local_addr = Some(addr);
+                if is_local_origin {
                     if let Ok(cand) = Candidate::host(addr, "udp") {
-                        rtc.add_local_candidate(cand);
-                        local_addr = Some(addr);
+                        rtc.add_local_candidate(cand.clone());
+                        queued_candidates.push(cand.to_sdp_string());
+                    }
+                } else {
+                    // Only advertise STUN server-reflexive candidates on public origins to protect LAN IP.
+                    for (host, port) in stun_targets.iter().take(2) {
+                        if let Some(srflx) = gather_stun_srflx(sock, host, *port, false) {
+                            if let Ok(cand) = Candidate::server_reflexive(srflx, addr, "udp") {
+                                rtc.add_local_candidate(cand.clone());
+                                queued_candidates.push(cand.to_sdp_string());
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -187,26 +389,73 @@ impl RtcPeer {
             rtc,
             socket,
             local_addr,
+            allow_private_ice: is_local_origin,
             pending_offer: None,
             queued_channels: Vec::new(),
+            queued_candidates,
+            wants_audio_tx: false,
+            audio_mid: None,
+            media_tx_samples: 0,
             channels: HashMap::new(),
             channel_ids_rev: HashMap::new(),
             next_ch_id: 1,
             audio_out: None,
+            video_decoder: LiveVideoDecoder::new(),
         }
     }
 
-    fn poll_once(&mut self, peer_id: i32, now: Instant, events: &mut Vec<RtcJsEvent>) {
+    fn poll_once(
+        &mut self,
+        peer_id: i32,
+        now: Instant,
+        mic_frames: &[Vec<u8>],
+        events: &mut Vec<RtcJsEvent>,
+    ) {
+        for cand_sdp in self.queued_candidates.drain(..) {
+            events.push(RtcJsEvent::IceCandidate {
+                peer_id,
+                candidate: cand_sdp,
+            });
+        }
         let mut rx_buf = [0u8; 2048];
         if let (Some(sock), Some(local)) = (&self.socket, self.local_addr) {
             for _ in 0..16 {
                 match sock.recv_from(&mut rx_buf) {
                     Ok((len, src)) => {
-                        if let Ok(recv) = Receive::new(str0m::net::Protocol::Udp, src, local, &rx_buf[..len]) {
+                        if let Ok(recv) =
+                            Receive::new(str0m::net::Protocol::Udp, src, local, &rx_buf[..len])
+                        {
                             let _ = self.rtc.handle_input(Input::Receive(now, recv));
                         }
                     }
                     Err(_) => break,
+                }
+            }
+        }
+        if let Some(mid) = self.audio_mid {
+            if !mic_frames.is_empty() {
+                if let Some(writer) = self.rtc.writer(mid) {
+                    if let Some(pt) = writer
+                        .payload_params()
+                        .find(|p| p.spec().codec == Codec::Opus)
+                        .map(|p| p.pt())
+                    {
+                        for pkt in mic_frames {
+                            let mt = MediaTime::new(
+                                self.media_tx_samples,
+                                Frequency::FORTY_EIGHT_KHZ,
+                            );
+                            if self
+                                .rtc
+                                .writer(mid)
+                                .and_then(|w| w.write(pt, now, mt, pkt.clone()).ok())
+                                .is_none()
+                            {
+                                break;
+                            }
+                            self.media_tx_samples = self.media_tx_samples.saturating_add(960);
+                        }
+                    }
                 }
             }
         }
@@ -217,8 +466,13 @@ impl RtcPeer {
             };
             match out {
                 Output::Transmit(tx) => {
-                    if let Some(sock) = &self.socket {
-                        let _ = sock.send_to(&tx.contents, tx.destination);
+                    let allowed = self.allow_private_ice
+                        || (!is_private_or_loopback_host(Some(&tx.destination.ip().to_string()))
+                            && tx.destination.port() >= 1024);
+                    if allowed {
+                        if let Some(sock) = &self.socket {
+                            let _ = sock.send_to(&tx.contents, tx.destination);
+                        }
                     }
                 }
                 Output::Event(ev) => match ev {
@@ -258,14 +512,38 @@ impl RtcPeer {
                         };
                         events.push(RtcJsEvent::ConnectionState { peer_id, state: label });
                     }
-                    Event::MediaData(md) if md.params.pt() == 111.into() || !md.data.is_empty() => {
-                        if self.audio_out.is_none() {
-                            self.audio_out = AudioPlayback::try_new();
-                        }
-                        if let Some(pb) = &mut self.audio_out {
-                            pb.push_opus_packet(&md.data);
+                    Event::MediaAdded(added) => {
+                        if added.kind == MediaKind::Audio && self.audio_mid.is_none() {
+                            self.audio_mid = Some(added.mid);
                         }
                     }
+                    Event::MediaData(md) if !md.data.is_empty() => match md.params.spec().codec {
+                        Codec::Opus => {
+                            if self.audio_out.is_none() {
+                                self.audio_out = AudioPlayback::try_new();
+                            }
+                            if let Some(pb) = &mut self.audio_out {
+                                pb.push_opus_packet(&md.data);
+                            }
+                        }
+                        Codec::Vp9 => {
+                            for sprite in self.video_decoder.decode_vp9(&md.data) {
+                                events.push(RtcJsEvent::VideoFrame {
+                                    peer_id,
+                                    sprite: Arc::new(sprite),
+                                });
+                            }
+                        }
+                        Codec::Av1 => {
+                            if let Some(sprite) = self.video_decoder.decode_av1(&md.data) {
+                                events.push(RtcJsEvent::VideoFrame {
+                                    peer_id,
+                                    sprite: Arc::new(sprite),
+                                });
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 },
                 Output::Timeout(_) => break,
@@ -295,14 +573,39 @@ impl RtcManager {
         }
     }
 
-    pub fn create_peer(&mut self, origin: &Url) -> Result<i32, String> {
+    pub fn create_peer(
+        &mut self,
+        origin: &Url,
+        allow_udp: bool,
+        ice_servers: &[String],
+    ) -> Result<i32, String> {
+        if !allow_udp {
+            return Err("WebRTC UDP blocked while Tor/SOCKS5 proxy mode is active".to_string());
+        }
         if self.peers.len() >= MAX_RTC_PEERS {
             return Err("RTCPeerConnection limit exceeded (max 4)".to_string());
         }
+        let mut stun_targets = Vec::new();
+        for raw in ice_servers.iter().take(4) {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            stun_targets.push(validate_ice_server_url(origin, raw)?);
+        }
         let id = self.next_peer_id;
         self.next_peer_id += 1;
-        self.peers.insert(id, RtcPeer::new(Instant::now(), origin));
+        self.peers
+            .insert(id, RtcPeer::new(Instant::now(), origin, &stun_targets));
         Ok(id)
+    }
+
+    pub fn enable_audio_track(&mut self, peer_id: i32) -> Result<(), String> {
+        let peer = self
+            .peers
+            .get_mut(&peer_id)
+            .ok_or_else(|| "Unknown peer connection".to_string())?;
+        peer.wants_audio_tx = true;
+        Ok(())
     }
 
     pub fn create_data_channel(&mut self, peer_id: i32, label: &str) -> Result<i32, String> {
@@ -335,6 +638,10 @@ impl RtcManager {
             let cid = change.add_channel(label.clone());
             peer.channels.insert(js_id, cid);
             peer.channel_ids_rev.insert(cid, (js_id, label));
+        }
+        if peer.wants_audio_tx && peer.audio_mid.is_none() {
+            let mid = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            peer.audio_mid = Some(mid);
         }
         let (offer, pending) = change
             .apply()
@@ -432,12 +739,14 @@ impl RtcManager {
     }
 
     pub fn poll_all(&mut self, now: Instant) -> Vec<RtcJsEvent> {
-        if let Some(mic) = &self.mic {
-            let _frames = mic.drain_encoded_frames();
-        }
+        let mic_frames = self
+            .mic
+            .as_ref()
+            .map(|mic| mic.drain_encoded_frames())
+            .unwrap_or_default();
         let mut events = Vec::new();
         for (&peer_id, peer) in &mut self.peers {
-            peer.poll_once(peer_id, now, &mut events);
+            peer.poll_once(peer_id, now, &mic_frames, &mut events);
         }
         events
     }
@@ -537,5 +846,39 @@ mod tests {
         let answer = pc2.sdp_api().accept_offer(parsed_offer).unwrap();
         let parsed_answer = SdpAnswer::from_sdp_string(&answer.to_sdp_string()).unwrap();
         pc1.sdp_api().accept_answer(pending, parsed_answer).unwrap();
+    }
+
+    #[test]
+    fn resamples_44100_stereo_to_48k_mono_and_parses_stun_xor_mapped() {
+        let stereo_441: Vec<f32> = (0..4410 * 2).map(|i| ((i / 2) as f32 * 0.05).sin()).collect();
+        let mono_48k = resample_to_48k_mono(&stereo_441, 44_100, 2);
+        assert_eq!(mono_48k.len(), 4800);
+
+        let public = Url::parse("https://discord.com").unwrap();
+        assert!(validate_ice_server_url(&public, "stun:stun.l.google.com:19302").is_ok());
+        assert!(validate_ice_server_url(&public, "stun:127.0.0.1:3478").is_err());
+
+        let txid = [7u8; 12];
+        let mut pkt = [0u8; 32];
+        pkt[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+        pkt[2..4].copy_from_slice(&12u16.to_be_bytes());
+        pkt[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        pkt[8..20].copy_from_slice(&txid);
+        pkt[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&8u16.to_be_bytes());
+        pkt[25] = 0x01;
+        pkt[26..28].copy_from_slice(&(51234u16 ^ 0x2112).to_be_bytes());
+        let raw_ip = u32::from_be_bytes([93, 184, 216, 34]) ^ 0x2112_A442;
+        pkt[28..32].copy_from_slice(&raw_ip.to_be_bytes());
+        let addr = parse_stun_binding_response(&pkt, &txid).unwrap();
+        assert_eq!(addr, "93.184.216.34:51234".parse::<SocketAddr>().unwrap());
+
+        let mut mgr = RtcManager::new();
+        assert!(mgr.create_peer(&public, false, &[]).is_err());
+        let pid = mgr.create_peer(&public, true, &[]).unwrap();
+        assert!(mgr.peers[&pid].local_addr.is_some());
+        mgr.enable_audio_track(pid).unwrap();
+        let audio_sdp = mgr.create_offer_sdp(pid).unwrap();
+        assert!(audio_sdp.contains("m=audio"));
     }
 }

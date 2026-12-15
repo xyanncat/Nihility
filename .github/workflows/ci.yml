@@ -24,8 +24,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-gnu
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --features h264 --all-targets -- -D warnings
+      - run: cargo check --target x86_64-pc-windows-gnu
+      - run: cargo check --features h264 --target x86_64-pc-windows-gnu
       - run: cargo test
       - run: cargo test --features h264 mp4
       - run: cargo run -- --headless-check about:nihility
