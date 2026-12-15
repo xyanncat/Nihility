@@ -852,7 +852,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     self.ui.find_open = true;
                     self.ui.update_find_matches(&self.browser.active().layout.texts);
                     if let Some(first) = self.ui.find_matches.first().copied() {
-                        let (vw, vh) = self.viewport_dims();
+                        let (_, vh) = self.viewport_dims();
                         self.browser.scroll_rect_into_view(first.y, first.height, vh);
                     }
                     if let Some(win) = &self.window {
@@ -863,7 +863,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 if event.logical_key == Key::Named(NamedKey::F3) {
                     if !self.ui.find_matches.is_empty() {
                         if let Some(hit) = self.ui.step_find(!shift) {
-                            let (vw, vh) = self.viewport_dims();
+                            let (_, vh) = self.viewport_dims();
                             self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
                         }
                         if let Some(win) = &self.window {
@@ -1004,7 +1004,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             self.ui.append_find_text(&pasted);
                             self.ui.update_find_matches(&self.browser.active().layout.texts);
                             if let Some(first) = self.ui.find_matches.first().copied() {
-                                let (vw, vh) = self.viewport_dims();
+                                let (_, vh) = self.viewport_dims();
                                 self.browser.scroll_rect_into_view(first.y, first.height, vh);
                             }
                             if let Some(win) = &self.window {
@@ -1083,7 +1083,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         Key::Named(NamedKey::Enter) => {
                             if let Some(hit) = self.ui.step_find(!shift) {
-                                let (vw, vh) = self.viewport_dims();
+                                let (_, vh) = self.viewport_dims();
                                 self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
                             }
                             if let Some(win) = &self.window {
@@ -1104,7 +1104,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                     self.ui
                                         .update_find_matches(&self.browser.active().layout.texts);
                                     if let Some(first) = self.ui.find_matches.first().copied() {
-                                        let (vw, vh) = self.viewport_dims();
+                                        let (_, vh) = self.viewport_dims();
                                         self.browser
                                             .scroll_rect_into_view(first.y, first.height, vh);
                                     }

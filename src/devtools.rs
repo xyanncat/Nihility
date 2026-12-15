@@ -517,6 +517,7 @@ pub fn paint_devtools_drawer(
                         PositionKind::Relative => "relative",
                         PositionKind::Absolute => "absolute",
                         PositionKind::Fixed => "fixed",
+                        PositionKind::Sticky => "sticky",
                     };
                     let tag_name = match &doc.nodes[nid].data {
                         NodeData::Element(e) => e.tag.as_str(),

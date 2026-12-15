@@ -4456,7 +4456,7 @@ mod tests {
     #[test]
     fn get_bounding_client_rect_and_intersection_observer_reflect_geometry() {
         let mut rt = mk_runtime(r#"<html><body><div id="box">hi</div></body></html>"#);
-        let box_id = rt.host().borrow().doc.get_element_by_id("box").unwrap();
+        let box_id = rt.host().borrow().doc.find_by_id("box").unwrap();
         let mut rects = HashMap::new();
         rects.insert(box_id, ([10.0, 120.0, 200.0, 40.0], false));
         rt.set_style_context(Vec::new(), 800.0, 600.0);
@@ -4581,7 +4581,7 @@ mod tests {
             "#,
         );
         let h = rt.host().borrow();
-        let nid = h.doc.get_element_by_id("glc").unwrap();
+        let nid = h.doc.find_by_id("glc").unwrap();
         let sprite = h.canvas_sprites.get(&nid).expect("expected WebGL canvas sprite");
         let center_idx = (20 * 40 + 20) * 4;
         assert!(sprite.rgba[center_idx + 2] > 200);

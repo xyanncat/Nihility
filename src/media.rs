@@ -1644,6 +1644,7 @@ fn decode_mpegts_ts(bytes: &[u8]) -> Result<DecodedMedia, String> {
 
     #[cfg(not(feature = "h264"))]
     let _ = &video_es;
+    #[cfg_attr(not(feature = "h264"), allow(unused_mut))]
     let mut video_frames: Vec<DecodedVideoFrame> = Vec::new();
     #[cfg(feature = "h264")]
     if !video_es.is_empty() {

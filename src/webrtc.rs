@@ -9,8 +9,9 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::ChannelId;
 use str0m::net::Receive;
-use str0m::{Candidate, ChannelId, Event, Input, Output, Rtc};
+use str0m::{Candidate, Event, Input, Output, Rtc};
 use url::Url;
 
 pub const MAX_RTC_PEERS: usize = 4;
@@ -160,8 +161,8 @@ pub struct RtcPeer {
 }
 
 impl RtcPeer {
-    fn new(now: Instant, origin: &Url) -> Self {
-        let mut rtc = Rtc::new(now);
+    fn new(_now: Instant, origin: &Url) -> Self {
+        let mut rtc = Rtc::new();
         let socket = UdpSocket::bind("0.0.0.0:0").ok();
         let mut local_addr = None;
         if let Some(sock) = &socket {
@@ -521,9 +522,8 @@ mod tests {
 
     #[test]
     fn str0m_in_memory_offer_answer_negotiates_datachannel() {
-        let now = Instant::now();
-        let mut pc1 = Rtc::new(now);
-        let mut pc2 = Rtc::new(now);
+        let mut pc1 = Rtc::new();
+        let mut pc2 = Rtc::new();
         let addr1: SocketAddr = "127.0.0.1:41001".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
         pc1.add_local_candidate(Candidate::host(addr1, "udp").unwrap());
