@@ -406,7 +406,7 @@ impl TabScriptRuntime {
         let reply = match self.context.eval(Source::from_bytes(trimmed.as_bytes())) {
             Ok(val) => {
                 let s = val
-                    .to_string(&mut *self.context)
+                    .to_string(&mut self.context)
                     .map(|js| js.to_std_string_escaped())
                     .unwrap_or_else(|_| "<object>".to_string());
                 self.host.borrow_mut().console_logs.push(ConsoleEntry {
