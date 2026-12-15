@@ -30,7 +30,7 @@ opus-decoder = "0.1"
 pollster = "0.4"
 rav1d-safe = "0.7"
 resvg = "0.47"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 rodio = { version = "0.20", default-features = false }
 rusty-opus = "1"
 serde_json = "1"
