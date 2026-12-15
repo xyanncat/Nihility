@@ -281,6 +281,7 @@ pub struct BrowserState {
     pub vault_reveal_passwords: bool,
     pub vault_disk_enabled: bool,
     pub vault_disk_path: Option<PathBuf>,
+    pub lan_sync: Option<crate::sync::LanSyncHandle>,
     pub import_notes: Vec<String>,
     pub image_cache: ImageCache,
     pub cookie_jar: CookieJar,
@@ -304,6 +305,7 @@ impl BrowserState {
             vault_reveal_passwords: false,
             vault_disk_enabled: false,
             vault_disk_path: crate::vault_crypto::default_vault_path(),
+            lan_sync: None,
             import_notes: Vec::new(),
             image_cache: ImageCache::new(),
             cookie_jar: CookieJar::new(),
@@ -617,25 +619,24 @@ impl BrowserState {
             );
             return;
         }
-        if sub.action_url.scheme() == "nihility" {
+        if sub.action_url.scheme() == "nihility" && base_url.scheme() == "about" && base_url.path() == "vault" {
             let action = sub
                 .action_url
                 .host_str()
                 .unwrap_or(sub.action_url.path())
                 .to_string();
-            if action == "vault-save" || action == "vault-unlock" {
+            if matches!(
+                action.as_str(),
+                "vault-save"
+                    | "vault-unlock"
+                    | "sync-webdav-push"
+                    | "sync-webdav-pull"
+                    | "sync-lan-host"
+                    | "sync-lan-pull"
+            ) {
                 let mut fields = sub.fields;
-                let mut pass_raw = String::new();
-                for (k, v) in &mut fields {
-                    if k == "passphrase" {
-                        pass_raw = std::mem::take(v);
-                    } else {
-                        v.zeroize();
-                    }
-                }
-                let pass = Zeroizing::new(pass_raw);
                 let tab_idx = self.active_tab;
-                // Wipe passphrase bytes out of form controls and DOM attributes immediately.
+                // Wipe sensitive field bytes out of form controls and DOM attributes immediately.
                 for ctrl in self.tabs[tab_idx].forms.controls.values_mut() {
                     if ctrl.kind == FormControlKind::Password {
                         ctrl.text.zeroize();
@@ -651,7 +652,10 @@ impl BrowserState {
                     }
                 }
                 self.cancel_pending_requests(tab_idx);
-                self.perform_vault_action(tab_idx, &action, pass, fonts, viewport_w);
+                self.perform_vault_and_sync_action(tab_idx, &action, &mut fields, fonts, viewport_w);
+                for (_, mut v) in fields {
+                    v.zeroize();
+                }
                 return;
             }
         }
@@ -890,6 +894,111 @@ impl BrowserState {
         });
     }
 
+    fn perform_vault_and_sync_action(
+        &mut self,
+        tab_idx: usize,
+        action: &str,
+        fields: &mut [(String, String)],
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) {
+        let mut take_field = |key: &str| -> Zeroizing<String> {
+            for (k, v) in fields.iter_mut() {
+                if k == key {
+                    return Zeroizing::new(std::mem::take(v));
+                }
+            }
+            Zeroizing::new(String::new())
+        };
+        let pass = take_field("passphrase");
+        match action {
+            "vault-save" | "vault-unlock" => {
+                self.perform_vault_action(tab_idx, action, pass, fonts, viewport_w);
+                return;
+            }
+            "sync-webdav-push" => {
+                let ep = take_field("endpoint");
+                let user = take_field("webdav_user");
+                let wd_pass = take_field("webdav_pass");
+                match crate::sync::sync_webdav_push(
+                    &ep,
+                    &user,
+                    wd_pass,
+                    &pass,
+                    &self.bookmarks,
+                    &self.vault,
+                ) {
+                    Ok(bytes) => {
+                        self.import_notes = vec![format!(
+                            "E2EE Sync Pushed {bytes} ciphertext bytes to BYO WebDAV endpoint."
+                        )];
+                    }
+                    Err(e) => self.import_notes = vec![format!("WebDAV push failed: {e}")],
+                }
+            }
+            "sync-webdav-pull" => {
+                let ep = take_field("endpoint");
+                let user = take_field("webdav_user");
+                let wd_pass = take_field("webdav_pass");
+                match crate::sync::sync_webdav_pull(&ep, &user, wd_pass, &pass) {
+                    Ok((bms, logins)) => {
+                        let (ab, al) = crate::sync::merge_synced_items(
+                            &mut self.bookmarks,
+                            &mut self.vault,
+                            bms,
+                            logins,
+                        );
+                        self.import_notes = vec![format!(
+                            "E2EE WebDAV Pull decrypted and merged {ab} bookmark(s) and {al} login(s)."
+                        )];
+                    }
+                    Err(e) => self.import_notes = vec![format!("WebDAV pull failed: {e}")],
+                }
+            }
+            "sync-lan-host" => {
+                if let Some(old) = self.lan_sync.take() {
+                    old.stop();
+                }
+                match crate::sync::start_lan_sync_host(false, &pass, &self.bookmarks, &self.vault) {
+                    Ok(handle) => {
+                        let msg = format!(
+                            "LAN E2EE Sync Host listening on port {} with one-time pairing token: {}",
+                            handle.port, handle.pair_token
+                        );
+                        self.lan_sync = Some(handle);
+                        self.import_notes = vec![msg];
+                    }
+                    Err(e) => self.import_notes = vec![format!("LAN Sync host failed: {e}")],
+                }
+            }
+            "sync-lan-pull" => {
+                let peer_url = take_field("peer_url");
+                let pair_tok = take_field("pair_token");
+                match crate::sync::sync_lan_peer_pull(&peer_url, &pair_tok, &pass) {
+                    Ok((bms, logins)) => {
+                        let (ab, al) = crate::sync::merge_synced_items(
+                            &mut self.bookmarks,
+                            &mut self.vault,
+                            bms,
+                            logins,
+                        );
+                        self.import_notes = vec![format!(
+                            "LAN Peer Sync merged {ab} bookmark(s) and {al} login(s)."
+                        )];
+                    }
+                    Err(e) => self.import_notes = vec![format!("LAN Sync pull failed: {e}")],
+                }
+            }
+            _ => {}
+        }
+        drop(pass);
+        let target = Url::parse("about:vault").unwrap();
+        self.tabs[tab_idx].current_url = target.clone();
+        if let Some(outcome) = self.render_internal_about(&target) {
+            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+        }
+    }
+
     fn perform_vault_action(
         &mut self,
         tab_idx: usize,
@@ -1017,10 +1126,16 @@ impl BrowserState {
                         self.perform_vault_action(tab_idx, action, pass, fonts, viewport_w);
                     }
                     "vault-lock" => {
+                        if let Some(h) = self.lan_sync.take() {
+                            h.stop();
+                        }
                         for entry in &mut self.vault {
                             entry.wipe_secret();
                         }
                         self.vault.clear();
+                        if let Some(h) = self.lan_sync.take() {
+                            h.stop();
+                        }
                         self.bookmarks.clear();
                         self.vault_reveal_passwords = false;
                         self.vault_disk_enabled = false;
@@ -1272,6 +1387,17 @@ impl BrowserState {
                             self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
+                    "sync-lan-stop" => {
+                        if let Some(h) = self.lan_sync.take() {
+                            h.stop();
+                        }
+                        self.import_notes = vec!["Stopped LAN E2EE Sync listener.".to_string()];
+                        let target = Url::parse("about:vault").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
                     "export-pdf" => {
                         self.export_active_tab_pdf();
                     }
@@ -1309,6 +1435,9 @@ impl BrowserState {
                         self.image_cache.clear();
                         self.cookie_jar.clear();
                         self.local_storage.clear();
+                        if let Some(h) = self.lan_sync.take() {
+                            h.stop();
+                        }
                         self.bookmarks.clear();
                         for entry in &mut self.vault {
                             entry.wipe_secret();
@@ -1522,6 +1651,14 @@ impl BrowserState {
         } else {
             "Zero-Log RAM-Only Default (No Disk File Created)"
         };
+        let lan_status = match &self.lan_sync {
+            Some(h) => format!(
+                "LAN E2EE Host ACTIVE on port <code>{}</code> · Pair Token: <code>{}</code> (<a href=\"nihility://sync-lan-stop\">Stop Host</a>)",
+                h.port,
+                escape_html(&h.pair_token)
+            ),
+            None => "LAN Sync Host: Offline (zero-account E2EE on demand)".to_string(),
+        };
         format!(
             r#"<!doctype html><html><head><title>In-Memory Vault — Nihility</title><style>
             body {{ background-color: #0e1017; color: #e4e7f0; padding: 36px 24px; }}
@@ -1537,6 +1674,14 @@ impl BrowserState {
             <div class="card">
               <form action="nihility://vault-save" method="POST"><label>Encrypt &amp; Save Bookmarks/Logins (Opt-In): </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Encrypt &amp; Save</button></form>
               <form action="nihility://vault-unlock" method="POST"><label>Unlock Encrypted Disk Vault: </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Unlock</button></form>
+            </div>
+            <div class="card">
+              <h2>Zero-Account E2EE Sync (LAN Peer &amp; BYO WebDAV)</h2>
+              <p>{lan_status}</p>
+              <form action="nihility://sync-lan-host" method="POST"><label>Start LAN Sync Host: </label><input type="password" name="passphrase" placeholder="E2EE passphrase"><button type="submit">Start LAN Host</button></form>
+              <form action="nihility://sync-lan-pull" method="POST"><label>Pull from LAN Peer: </label><input type="text" name="peer_url" placeholder="http://192.168.1.10:PORT"><input type="text" name="pair_token" placeholder="Pair token"><input type="password" name="passphrase" placeholder="E2EE passphrase"><button type="submit">Pull &amp; Decrypt</button></form>
+              <form action="nihility://sync-webdav-push" method="POST"><label>Push to BYO WebDAV (HTTPS): </label><input type="text" name="endpoint" placeholder="https://dav.example/nihility/vault.nih"><input type="text" name="webdav_user" placeholder="User"><input type="password" name="webdav_pass" placeholder="WebDAV pass"><input type="password" name="passphrase" placeholder="E2EE passphrase"><button type="submit">Encrypt &amp; Push</button></form>
+              <form action="nihility://sync-webdav-pull" method="POST"><label>Pull from BYO WebDAV (HTTPS): </label><input type="text" name="endpoint" placeholder="https://dav.example/nihility/vault.nih"><input type="text" name="webdav_user" placeholder="User"><input type="password" name="webdav_pass" placeholder="WebDAV pass"><input type="password" name="passphrase" placeholder="E2EE passphrase"><button type="submit">Pull &amp; Decrypt</button></form>
             </div>
             {notes}
             <div class="card">{items}</div>

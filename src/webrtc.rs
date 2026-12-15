@@ -209,17 +209,32 @@ fn probe_local_interface_ip() -> Option<IpAddr> {
     (!addr.ip().is_unspecified()).then_some(addr.ip())
 }
 
-pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(String, u16), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceScheme {
+    Stun,
+    Stuns,
+    Turn,
+    Turns,
+}
+
+pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(IceScheme, String, u16), String> {
     let trimmed = raw.trim();
-    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("stun:") {
-        (3478u16, r)
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("stun:") {
+        (IceScheme::Stun, 3478u16, r)
     } else if let Some(r) = trimmed.strip_prefix("stuns:") {
-        (5349u16, r)
+        (IceScheme::Stuns, 5349u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("turn:") {
+        (IceScheme::Turn, 3478u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("turns:") {
+        (IceScheme::Turns, 5349u16, r)
     } else {
         return Err(format!("Unsupported ICE server scheme: {trimmed}"));
     };
     let host_port = rest.split(['?', ';']).next().unwrap_or(rest).trim();
-    let (host, port) = if let Some(bracket_end) = host_port.strip_prefix('[').and_then(|s| s.find(']').map(|i| (&s[..i], &s[i + 1..]))) {
+    let (host, port) = if let Some(bracket_end) = host_port
+        .strip_prefix('[')
+        .and_then(|s| s.find(']').map(|i| (&s[..i], &s[i + 1..])))
+    {
         let p = bracket_end
             .1
             .strip_prefix(':')
@@ -227,19 +242,166 @@ pub fn validate_ice_server_url(origin: &Url, raw: &str) -> Result<(String, u16),
             .unwrap_or(default_port);
         (bracket_end.0.to_string(), p)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        let p = p_str.parse::<u16>().map_err(|_| "Invalid STUN port".to_string())?;
+        let p = p_str.parse::<u16>().map_err(|_| "Invalid ICE server port".to_string())?;
         (h.to_string(), p)
     } else {
         (host_port.to_string(), default_port)
     };
     if host.is_empty() || host.len() > 253 {
-        return Err("Empty or oversized STUN hostname".to_string());
+        return Err("Empty or oversized ICE server hostname".to_string());
     }
     let origin_local = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"));
     if !origin_local && is_private_or_loopback_host(Some(&host)) {
-        return Err("Blocked private/loopback STUN server for public origin".to_string());
+        return Err("Blocked private/loopback ICE server for public origin".to_string());
     }
-    Ok((host, port))
+    Ok((scheme, host, port))
+}
+
+fn decode_stun_xor_addr(attr_val: &[u8], tx_id: &[u8; 12]) -> Option<SocketAddr> {
+    if attr_val.len() < 4 {
+        return None;
+    }
+    let family = attr_val[1];
+    let xport = u16::from_be_bytes([attr_val[2], attr_val[3]]) ^ 0x2112;
+    if family == 0x01 && attr_val.len() >= 8 {
+        let raw_ip = u32::from_be_bytes([attr_val[4], attr_val[5], attr_val[6], attr_val[7]]) ^ 0x2112_A442;
+        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(raw_ip)), xport));
+    }
+    if family == 0x02 && attr_val.len() >= 20 {
+        let mut mask = [0u8; 16];
+        mask[0..4].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        mask[4..16].copy_from_slice(tx_id);
+        let mut ip_bytes = [0u8; 16];
+        for i in 0..16 {
+            ip_bytes[i] = attr_val[4 + i] ^ mask[i];
+        }
+        return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
+    }
+    None
+}
+
+fn encode_stun_xor_addr(addr: SocketAddr, tx_id: &[u8; 12]) -> Vec<u8> {
+    let mut val = Vec::new();
+    val.push(0);
+    let xport = addr.port() ^ 0x2112;
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            val.push(0x01);
+            val.extend_from_slice(&xport.to_be_bytes());
+            let xip = u32::from_be_bytes(v4.octets()) ^ 0x2112_A442;
+            val.extend_from_slice(&xip.to_be_bytes());
+        }
+        IpAddr::V6(v6) => {
+            val.push(0x02);
+            val.extend_from_slice(&xport.to_be_bytes());
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+            mask[4..16].copy_from_slice(tx_id);
+            let octets = v6.octets();
+            for i in 0..16 {
+                val.push(octets[i] ^ mask[i]);
+            }
+        }
+    }
+    val
+}
+
+pub fn build_turn_allocate_request(tx_id: &[u8; 12]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(28);
+    pkt.extend_from_slice(&0x0003u16.to_be_bytes()); // Allocate Request
+    pkt.extend_from_slice(&8u16.to_be_bytes()); // Attribute length (header 4 + value 4)
+    pkt.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+    pkt.extend_from_slice(tx_id);
+    pkt.extend_from_slice(&0x0019u16.to_be_bytes()); // REQUESTED-TRANSPORT
+    pkt.extend_from_slice(&4u16.to_be_bytes());
+    pkt.extend_from_slice(&[17, 0, 0, 0]); // UDP (protocol 17)
+    pkt
+}
+
+pub fn parse_turn_allocate_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Option<SocketAddr> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let magic = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != 0x0103 || magic != 0x2112_A442 || &pkt[8..20] != expected_txid {
+        return None;
+    }
+    let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let end = (20 + declared_len).min(pkt.len());
+    let mut tx_arr = [0u8; 12];
+    tx_arr.copy_from_slice(&pkt[8..20]);
+    let mut off = 20usize;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > end {
+            break;
+        }
+        if attr_type == 0x0016 {
+            if let Some(addr) = decode_stun_xor_addr(&pkt[off..off + attr_len], &tx_arr) {
+                return Some(addr);
+            }
+        }
+        off += (attr_len + 3) & !3;
+    }
+    None
+}
+
+pub fn build_turn_send_indication(tx_id: &[u8; 12], peer: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let xpeer = encode_stun_xor_addr(peer, tx_id);
+    let padded_data_len = (payload.len() + 3) & !3;
+    let attr_total = (4 + xpeer.len()) + (4 + padded_data_len);
+    let mut pkt = Vec::with_capacity(20 + attr_total);
+    pkt.extend_from_slice(&0x0016u16.to_be_bytes()); // Send Indication
+    pkt.extend_from_slice(&(attr_total as u16).to_be_bytes());
+    pkt.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+    pkt.extend_from_slice(tx_id);
+    pkt.extend_from_slice(&0x0012u16.to_be_bytes()); // XOR-PEER-ADDRESS
+    pkt.extend_from_slice(&(xpeer.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&xpeer);
+    pkt.extend_from_slice(&0x0013u16.to_be_bytes()); // DATA
+    pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(payload);
+    while pkt.len() < 20 + attr_total {
+        pkt.push(0);
+    }
+    pkt
+}
+
+pub fn parse_turn_data_indication(pkt: &[u8]) -> Option<(SocketAddr, &[u8])> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let magic = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != 0x0017 || magic != 0x2112_A442 {
+        return None;
+    }
+    let declared_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let end = (20 + declared_len).min(pkt.len());
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&pkt[8..20]);
+    let mut off = 20usize;
+    let mut peer_addr = None;
+    let mut data_slice = None;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > end {
+            break;
+        }
+        let val = &pkt[off..off + attr_len];
+        if attr_type == 0x0012 {
+            peer_addr = decode_stun_xor_addr(val, &tx_id);
+        } else if attr_type == 0x0013 {
+            data_slice = Some(val);
+        }
+        off += (attr_len + 3) & !3;
+    }
+    Some((peer_addr?, data_slice?))
 }
 
 pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Option<SocketAddr> {
@@ -326,10 +488,43 @@ fn gather_stun_srflx(
     out
 }
 
+fn gather_turn_relayed(
+    sock: &UdpSocket,
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Option<(SocketAddr, SocketAddr)> {
+    let provider = get_net_policy().doh;
+    let ips = resolve_ips_checked(provider, host, port, allow_private).ok()?;
+    let target_ip = ips.into_iter().find(|ip| {
+        ip.is_ipv4() && (allow_private || !is_private_or_loopback_host(Some(&ip.to_string())))
+    })?;
+    let server = SocketAddr::new(target_ip, port);
+    let mut tx_id = [0u8; 12];
+    getrandom::fill(&mut tx_id).ok()?;
+    let req = build_turn_allocate_request(&tx_id);
+
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = sock.set_nonblocking(false);
+    let send_res = sock.send_to(&req, server);
+    let mut buf = [0u8; 512];
+    let relayed = if send_res.is_ok() {
+        sock.recv_from(&mut buf)
+            .ok()
+            .and_then(|(n, _)| parse_turn_allocate_response(&buf[..n], &tx_id))
+            .filter(|addr| allow_private || !is_private_or_loopback_host(Some(&addr.ip().to_string())))
+    } else {
+        None
+    };
+    let _ = sock.set_nonblocking(true);
+    relayed.map(|r| (server, r))
+}
+
 pub struct RtcPeer {
     pub rtc: Rtc,
     pub socket: Option<UdpSocket>,
     pub local_addr: Option<SocketAddr>,
+    pub turn_server: Option<SocketAddr>,
     pub allow_private_ice: bool,
     pub pending_offer: Option<SdpPendingOffer>,
     pub queued_channels: Vec<(i32, String)>,
@@ -348,7 +543,7 @@ pub struct RtcPeer {
 }
 
 impl RtcPeer {
-    fn new(_now: Instant, origin: &Url, stun_targets: &[(String, u16)]) -> Self {
+    fn new(_now: Instant, origin: &Url, ice_targets: &[(IceScheme, String, u16)]) -> Self {
         let mut rtc = Rtc::new();
         let socket = UdpSocket::bind("0.0.0.0:0").ok();
         let is_local_origin = matches!(
@@ -356,6 +551,7 @@ impl RtcPeer {
             Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
         );
         let mut local_addr = None;
+        let mut turn_server = None;
         let mut queued_candidates = Vec::new();
         if let Some(sock) = &socket {
             let _ = sock.set_nonblocking(true);
@@ -376,13 +572,26 @@ impl RtcPeer {
                         queued_candidates.push(cand.to_sdp_string());
                     }
                 } else {
-                    // Only advertise STUN server-reflexive candidates on public origins to protect LAN IP.
-                    for (host, port) in stun_targets.iter().take(2) {
-                        if let Some(srflx) = gather_stun_srflx(sock, host, *port, false) {
-                            if let Ok(cand) = Candidate::server_reflexive(srflx, addr, "udp") {
-                                rtc.add_local_candidate(cand.clone());
-                                queued_candidates.push(cand.to_sdp_string());
-                                break;
+                    for (scheme, host, port) in ice_targets.iter().take(4) {
+                        match scheme {
+                            IceScheme::Stun | IceScheme::Stuns => {
+                                if let Some(srflx) = gather_stun_srflx(sock, host, *port, false) {
+                                    if let Ok(cand) = Candidate::server_reflexive(srflx, addr, "udp") {
+                                        rtc.add_local_candidate(cand.clone());
+                                        queued_candidates.push(cand.to_sdp_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            IceScheme::Turn | IceScheme::Turns => {
+                                if let Some((srv, relayed)) = gather_turn_relayed(sock, host, *port, false) {
+                                    if let Ok(cand) = Candidate::relayed(relayed, addr, "udp") {
+                                        turn_server = Some(srv);
+                                        rtc.add_local_candidate(cand.clone());
+                                        queued_candidates.push(cand.to_sdp_string());
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -393,6 +602,7 @@ impl RtcPeer {
             rtc,
             socket,
             local_addr,
+            turn_server,
             allow_private_ice: is_local_origin,
             pending_offer: None,
             queued_channels: Vec::new(),
@@ -430,9 +640,17 @@ impl RtcPeer {
             for _ in 0..16 {
                 match sock.recv_from(&mut rx_buf) {
                     Ok((len, src)) => {
-                        if let Ok(recv) =
-                            Receive::new(str0m::net::Protocol::Udp, src, local, &rx_buf[..len])
-                        {
+                        let pkt = &rx_buf[..len];
+                        let (eff_src, eff_bytes) = if self.turn_server == Some(src) {
+                            if let Some((peer, inner)) = parse_turn_data_indication(pkt) {
+                                (peer, inner)
+                            } else {
+                                (src, pkt)
+                            }
+                        } else {
+                            (src, pkt)
+                        };
+                        if let Ok(recv) = Receive::new(str0m::net::Protocol::Udp, eff_src, local, eff_bytes) {
                             let _ = self.rtc.handle_input(Input::Receive(now, recv));
                         }
                     }
@@ -620,17 +838,17 @@ impl RtcManager {
         if self.peers.len() >= MAX_RTC_PEERS {
             return Err("RTCPeerConnection limit exceeded (max 4)".to_string());
         }
-        let mut stun_targets = Vec::new();
+        let mut ice_targets = Vec::new();
         for raw in ice_servers.iter().take(4) {
             if raw.trim().is_empty() {
                 continue;
             }
-            stun_targets.push(validate_ice_server_url(origin, raw)?);
+            ice_targets.push(validate_ice_server_url(origin, raw)?);
         }
         let id = self.next_peer_id;
         self.next_peer_id += 1;
         self.peers
-            .insert(id, RtcPeer::new(Instant::now(), origin, &stun_targets));
+            .insert(id, RtcPeer::new(Instant::now(), origin, &ice_targets));
         Ok(id)
     }
 
@@ -942,7 +1160,36 @@ mod tests {
 
         let public = Url::parse("https://discord.com").unwrap();
         assert!(validate_ice_server_url(&public, "stun:stun.l.google.com:19302").is_ok());
+        assert!(validate_ice_server_url(&public, "turn:relay.metered.ca:3478").is_ok());
+        assert!(validate_ice_server_url(&public, "turns:relay.metered.ca:5349").is_ok());
         assert!(validate_ice_server_url(&public, "stun:127.0.0.1:3478").is_err());
+        assert!(validate_ice_server_url(&public, "turn:10.0.0.5:3478").is_err());
+
+        // RFC 5766 TURN Allocate + XOR-RELAYED-ADDRESS + Send/Data Indication roundtrip
+        let txid = [7u8; 12];
+        let alloc_req = build_turn_allocate_request(&txid);
+        assert_eq!(&alloc_req[0..2], &0x0003u16.to_be_bytes());
+        let mut alloc_resp = [0u8; 32];
+        alloc_resp[0..2].copy_from_slice(&0x0103u16.to_be_bytes());
+        alloc_resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+        alloc_resp[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        alloc_resp[8..20].copy_from_slice(&txid);
+        alloc_resp[20..22].copy_from_slice(&0x0016u16.to_be_bytes());
+        alloc_resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+        alloc_resp[25] = 0x01;
+        alloc_resp[26..28].copy_from_slice(&(60000u16 ^ 0x2112).to_be_bytes());
+        let relay_xip = u32::from_be_bytes([198, 51, 100, 42]) ^ 0x2112_A442;
+        alloc_resp[28..32].copy_from_slice(&relay_xip.to_be_bytes());
+        let rel_addr = parse_turn_allocate_response(&alloc_resp, &txid).unwrap();
+        assert_eq!(rel_addr, "198.51.100.42:60000".parse::<SocketAddr>().unwrap());
+
+        let peer_sock: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let mut send_ind = build_turn_send_indication(&txid, peer_sock, b"hello-turn");
+        assert_eq!(&send_ind[0..2], &0x0016u16.to_be_bytes());
+        send_ind[0..2].copy_from_slice(&0x0017u16.to_be_bytes()); // convert to Data Indication
+        let (parsed_peer, parsed_data) = parse_turn_data_indication(&send_ind).unwrap();
+        assert_eq!(parsed_peer, peer_sock);
+        assert_eq!(parsed_data, b"hello-turn");
 
         let txid = [7u8; 12];
         let mut pkt = [0u8; 32];

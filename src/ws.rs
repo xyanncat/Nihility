@@ -228,7 +228,7 @@ pub fn spawn_ws_worker(id: i32, base_url: Url, target_url: Url) -> WsHandle {
             req.headers_mut().insert("origin", val);
         }
         req.headers_mut()
-            .insert("user-agent", HeaderValue::from_static("Nihility/2.4 (Private; Rust)"));
+            .insert("user-agent", HeaderValue::from_static("Nihility/3.0 (Private; Rust)"));
 
         let cfg = WebSocketConfig {
             max_message_size: Some(MAX_WS_MESSAGE_BYTES),

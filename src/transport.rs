@@ -110,7 +110,7 @@ fn build_http_request(
     let mut builder = Request::builder()
         .method(parsed_method)
         .uri(url.as_str())
-        .header("user-agent", "Nihility/2.4 (Private; Rust)");
+        .header("user-agent", "Nihility/3.0 (Private; Rust)");
     for (k, v) in extra_headers {
         let lower_k = k.to_ascii_lowercase();
         if matches!(lower_k.as_str(), "host" | "user-agent" | "content-length") {

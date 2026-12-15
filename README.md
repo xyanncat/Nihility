@@ -20,9 +20,9 @@
 
 Nihility is built from the ground up in pure Rust to stay **minimal, transparent, and private**:
 
-- **Zero Disk Logs & Encrypted DNS / Tor Ready** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, and DoH cache stay in memory and clear via `nihility://clear-session`. Supports encrypted DoH (`Quad9` / `Cloudflare` / `Mullvad`) with IP pinning and Tor `socks5h://` routing (`127.0.0.1:9050`).
-- **Built-In Privacy Shield** — Fail-closed DNS, `.local`/`.internal`/`.home.arpa`/NAT64 SSRF blocks, pre-dial & post-redirect blocking of ads, trackers, malware/cryptojacking, and plaintext `http://`.
-- **Sandboxed Pure-Rust Web Engine & Hardware Drivers** — HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`), `wgpu` + `naga` validated GLSL->WGSL WebGL shaders with cross-origin tainting, progressive `Range` / HLS streaming media ring buffer (`> 32 MiB`, `24` frames), live bidirectional `str0m` WebRTC audio + VP9/AV1 RX, sandboxed JS/`ReadableStream`/Web `Worker`s/`wasmi` (`StoreLimitsBuilder`), `rfd` `<input type="file">` picker, and pure-Rust Print-to-PDF 1.4 (`Ctrl+P`).
+- **Zero Disk Logs, Encrypted DNS / Tor & E2EE Sync** — Browsing history, blocked-domain counters, RAM cookies, `localStorage`, and DoH cache stay in memory and clear via `nihility://clear-session`. Supports encrypted DoH (`Quad9` / `Cloudflare` / `Mullvad` over HTTP/2 + HTTP/1.1 with bootstrap IP pinning), Tor `socks5h://` routing (`127.0.0.1:9050`), and zero-account **E2EE Sync** (LAN peer pairing or BYO HTTPS WebDAV using Argon2id + AES-256-GCM ciphertext).
+- **Built-In Privacy Shield & Filterlists** — EasyList/uBlock static & cosmetic `FilterEngine`, `.local`/`.internal`/`.home.arpa`/NAT64 SSRF blocks, pre-dial & post-redirect blocking of ads, trackers, malware/cryptojacking, and plaintext `http://`.
+- **Sandboxed Pure-Rust Web Engine & Extensions** — HTML5 (`html5ever`), CSS Flexbox/Grid/Tables/Positioning (`taffy`), direct **HTTP/3 (QUIC) & HTTP/2**, `wgpu` + `naga` WebGPU & WebGL shaders with cross-origin tainting, progressive `Range` / HLS streaming media ring buffer, live bidirectional `str0m` WebRTC audio/video + **STUN/TURN relays**, sandboxed JS / ES Module DAG / Shadow DOM `<slot>` / `ReadableStream` / Web `Worker`s / `wasmi`, **sandboxed MV2/MV3 WebExtensions** (`.zip`, `.xpi`, `.crx`, unpacked) & `*.user.js` userscripts, Auto Dark Mode (`Alt+D`), Reader Mode (`Alt+R`), `rfd` `<input type="file">` picker, and Print-to-PDF 1.4 (`Ctrl+P`).
 - **Developer Tools & Multi-Tab Shell** — Tabbed desktop shell (`winit` + `wgpu`/`softbuffer`) with Element Picker, Network filter pills, and interactive JS Console REPL (`F12`).
 - **Free Cross-Browser & Vault Import** — RAM import for Chrome, Brave, and Edge `Bookmarks` / `Passwords.csv`, KeePassXC CSV, Bitwarden unencrypted JSON/CSV, plus optional `Argon2id` + `AES-256-GCM` encrypted `vault.nih` (`POST`).
 
@@ -51,17 +51,19 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| [`src/doh.rs`](src/doh.rs), [`src/net.rs`](src/net.rs) & [`src/ws.rs`](src/ws.rs) | Encrypted DoH (`Quad9`/`Cloudflare`/`Mullvad`), custom `PinningDohResolver`, Tor `socks5h://`, fail-closed SSRF checks, progressive `Range` streaming, CORS, and shielded `WebSocket` (`wss://`) |
-| [`src/drivers.rs`](src/drivers.rs) & [`src/gpu.rs`](src/gpu.rs) | `rfd` (`xdg-portal` on Linux / COM on Windows) native file picker, vector Print-to-PDF 1.4 (`Ctrl+P`), `wgpu` + `naga` GLSL->WGSL WebGL shader compiler/validator & compositor |
-| [`src/shield.rs`](src/shield.rs) | Pre-dial & post-redirect domain blocklist, `.local`/`.internal`/NAT64 blocks, HTTPS-only enforcement, origin isolation |
-| [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe discovery |
-| [`src/script.rs`](src/script.rs) & [`src/webrtc.rs`](src/webrtc.rs) | Per-tab sandboxed JS (`boa_engine`), `ReadableStream`, Web `Worker`s, `wasmi` `StoreLimitsBuilder`, live `str0m` bidirectional Opus/VP9/AV1 WebRTC + STUN |
+| [`src/transport.rs`](src/transport.rs), [`src/doh.rs`](src/doh.rs), [`src/net.rs`](src/net.rs) & [`src/ws.rs`](src/ws.rs) | Pure-Rust HTTP/3 (`quinn`/`h3`) & HTTP/2 (`h2`) transport with `rustls` `ring`, DoH (`Quad9` over H2 / `Cloudflare` / `Mullvad`), Tor `socks5h://`, fail-closed SSRF checks, progressive `Range` streaming, CORS, and shielded `WebSocket` (`wss://`) |
+| [`src/extensions.rs`](src/extensions.rs) & [`src/userscripts.rs`](src/userscripts.rs) | Sandboxed MV2/MV3 WebExtension engine (`.zip`, `.xpi`, `.crx`, unpacked) with isolated `FilterEngine` DNR & `chrome`/`browser` APIs, plus `*.user.js` runner |
+| [`src/sync.rs`](src/sync.rs), [`src/importer.rs`](src/importer.rs) & [`src/vault_crypto.rs`](src/vault_crypto.rs) | Zero-account Argon2id + AES-256-GCM E2EE Sync (LAN peer + BYO WebDAV), Chrome/Brave/Edge/Bitwarden/KeePassXC importers, and opt-in encrypted `vault.nih` |
+| [`src/drivers.rs`](src/drivers.rs) & [`src/gpu.rs`](src/gpu.rs) | `rfd` (`xdg-portal` on Linux / COM on Windows) native file picker, vector Print-to-PDF 1.4 (`Ctrl+P`), `wgpu` + `naga` WebGPU & WebGL shader validator & compositor |
+| [`src/shield.rs`](src/shield.rs) | EasyList/uBlock `FilterEngine`, per-extension DNR scopes, `.local`/`.internal`/NAT64 blocks, HTTPS-only enforcement, origin isolation |
+| [`src/dom.rs`](src/dom.rs) | Flat arena DOM (`NodeId`) via `html5ever`, selector queries, `classList`/DOM mutations, CSS/JS/media/iframe & Reader distillation |
+| [`src/script.rs`](src/script.rs) & [`src/webrtc.rs`](src/webrtc.rs) | Per-tab sandboxed JS (`boa_engine`), ES Module DAG, Shadow DOM `<slot>`, `ReadableStream`, Web `Worker`s, `wasmi`, live `str0m` bidirectional WebRTC + STUN/TURN |
 | [`src/media.rs`](src/media.rs) | Bounded streaming media ring buffer (`24 MiB` window, `24` frames): `rav1d-safe` AV1, `vp9dec` VP9, `opus-decoder`, `matroska-demuxer`, fragmented `MP4`, HLS `.m3u8`, `symphonia`, `rodio`, opt-in `--features h264` |
-| [`src/style.rs`](src/style.rs) & [`src/layout.rs`](src/layout.rs) | UA stylesheet, `--*`/`var()` vars, `@media`, Flexbox/Grid (`taffy`), `position`, `z-index`, tables, clipped `<iframe>`, hitboxes |
+| [`src/style.rs`](src/style.rs) & [`src/layout.rs`](src/layout.rs) | UA stylesheet, Auto Dark Mode, `--*`/`var()` vars, `@media`, Flexbox/Grid (`taffy`), `position`, `z-index`, tables, clipped `<iframe>`, hitboxes |
 | [`src/image_cache.rs`](src/image_cache.rs) | Bounded RAM decoder/cache for PNG, JPEG, animated GIF/WebP sprites, and pure-Rust SVG (`resvg`) |
 | [`src/forms.rs`](src/forms.rs) & [`src/cookies.rs`](src/cookies.rs) | Interactive form state (`<input type="file">`, Vault `POST` autofill), two-way JS bindings, RAM `SameSite`/`Secure` cookies |
 | [`src/paint.rs`](src/paint.rs) | `fontdb` + `fontdue` glyph cache, embedded logo, image/animated/video frame blitting, clipped canvas |
-| [`src/devtools.rs`](src/devtools.rs), [`src/importer.rs`](src/importer.rs) & [`src/vault_crypto.rs`](src/vault_crypto.rs) | Element Picker, Network filter pills, Console REPL (`F12`), Chrome/Brave/Edge/Bitwarden/KeePassXC importers, opt-in Argon2id/AES-256-GCM `vault.nih` |
+| [`src/devtools.rs`](src/devtools.rs) | Element Picker, Network filter pills, Perf/Memory tab, Console REPL (`F12`) |
 | [`src/browser.rs`](src/browser.rs), [`src/ui.rs`](src/ui.rs) & [`src/main.rs`](src/main.rs) | Multi-tab session orchestration, async workers, custom dark toolbar, CLI flags, `winit` event loop |
 
 ---
@@ -143,21 +145,21 @@ Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipy
 ## Releases & Packaging
 
 - **GitHub Releases:** Prebuilt pure-Rust Linux/Windows (`nihility-linux-x86_64`, `nihility-windows-x86_64.exe`) and opt-in H.264 (`nihility-linux-x86_64-h264`, `nihility-windows-x86_64-h264.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v2.0.0`, `MIT` license).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v3.0.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`2.0.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`3.0.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 
 ## Current Scope & Codec Policy
 
-- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position: static/relative/absolute/fixed/sticky`, `@font-face` WOFF/WOFF2/TTF, `@keyframes`, `z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), `wgpu` surface presenter + WebGL & 2D `<canvas>`, animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()` + `WebSocket` (`wss://`) + `CacheStorage` + same-origin `ServiceWorker` + `RTCPeerConnection` WebRTC + prompt-gated `getUserMedia` + `Blob`/`DOMParser`/`indexedDB`/`IntersectionObserver`, Element Picker + Console REPL DevTools, opt-in `Argon2id`+`AES-256-GCM` vault persistence, and bounded progressive / HLS `.m3u8` + MPEG-TS `.ts` / fragmented `MP4` / AV1 + Opus playback.
-- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4/MPEG-TS decoding.
-- **Not Implemented (Proprietary Boundary):** DRM Content Decryption Modules (Widevine/PlayReady/FairPlay) and third-party browser extension stores.
+- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position: static/relative/absolute/fixed/sticky`, `@font-face` WOFF/WOFF2/TTF, `@keyframes`, `z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), HTTP/3 (`quinn`/`h3`) & HTTP/2 (`h2`) transport, `wgpu` + `naga` WebGPU & WebGL & 2D `<canvas>`, animated GIF/WebP & SVG, sandboxed JS + ES Module DAG + Shadow DOM `<slot>` + WASM + `ReadableStream` + Web `Worker`s + `str0m` WebRTC (Opus/VP9/AV1 + All-I H.264 + STUN/TURN), EasyList/uBlock `FilterEngine`, MV2/MV3 WebExtensions (`.zip`/`.xpi`/`.crx`/unpacked), `*.user.js` userscripts, Auto Dark Mode, Reader Mode, E2EE LAN/WebDAV Sync, and DevTools.
+- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4/MPEG-TS decoding and WebRTC hardware video TX.
+- **Not Implemented (Proprietary Boundary):** DRM Content Decryption Modules (Widevine/PlayReady/FairPlay) and closed-source cloud sync accounts.
 
 ---
 

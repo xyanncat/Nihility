@@ -1329,7 +1329,7 @@ fn fetch_http_bytes_with_range(
                         "PATCH" => agent.patch(current_url.as_str()),
                         _ => agent.post(current_url.as_str()),
                     }
-                    .header("User-Agent", "Nihility/2.4 (Private; Rust)")
+                    .header("User-Agent", "Nihility/3.0 (Private; Rust)")
                     .header("Accept", accept_header);
                     if !has_custom_ct && !had_cross_origin_redirect {
                         req = req.header("Content-Type", "application/x-www-form-urlencoded");
@@ -1350,7 +1350,7 @@ fn fetch_http_bytes_with_range(
                         "OPTIONS" => agent.options(current_url.as_str()),
                         _ => agent.get(current_url.as_str()),
                     }
-                    .header("User-Agent", "Nihility/2.4 (Private; Rust)")
+                    .header("User-Agent", "Nihility/3.0 (Private; Rust)")
                     .header("Accept", accept_header);
                     for (k, v) in &active_headers {
                         req = req.header(k.as_str(), v.as_str());
@@ -1634,9 +1634,9 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v2.4 • SANDBOXED EXTENSIONS • ZERO LOGS • ZERO ADS</p>
+    <p class="badge">NIHILITY ENGINE v3.0 • COMPLETE RUST REPLACEMENT • ZERO LOGS • ZERO ADS</p>
     <h1>Welcome to Nihility</h1>
-    <p class="lead">Lightweight pure-Rust browser with encrypted DoH DNS, Tor SOCKS5h routing, wgpu/Naga WebGL shaders, live WebRTC audio/video, streaming media, sandboxed WebExtensions, vector PDF export, WebAssembly limits, DevTools inspector, and Chrome/Brave/Edge/Bitwarden/KeePassXC import.</p>
+    <p class="lead">Lightweight pure-Rust replacement browser with HTTP/3 &amp; HTTP/2 transport, encrypted DoH &amp; Tor SOCKS5h routing, WebGPU + WebGL shaders, live WebRTC + TURN relays, streaming media, sandboxed WebExtensions, zero-account E2EE Sync, DevTools, Print-to-PDF, and Chrome/Brave/Edge import.</p>
 
     <div class="card">
       <h2>Privacy &amp; Import Controls</h2>

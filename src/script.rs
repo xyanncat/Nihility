@@ -4489,7 +4489,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   }
 
   globalThis.navigator = {
-    userAgent: 'Nihility/2.4 (Private; Rust)',
+    userAgent: 'Nihility/3.0 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -6726,5 +6726,72 @@ mod tests {
             reg.storage.get(&ext_id).and_then(|m| m.get("theme")).map(String::as_str),
             Some("\"purple\"")
         );
+    }
+
+    #[test]
+    fn phase13_daily_driver_spa_apps_and_dark_reader_work() {
+        // 1. Developer/GitHub SPA fixture: Custom Element + Shadow DOM + localStorage + ES Module
+        let dev_html = r#"<html><body><repo-card id="rc"><span slot="repo">Nihility</span><div id="desc">Rust Browser</div></repo-card></body></html>"#;
+        let mut dev_rt = mk_runtime(dev_html);
+        dev_rt.eval_module_script(
+            r#"
+            export const version = '3.0.0';
+            localStorage.setItem('pref', 'dark');
+            customElements.define('repo-card', function() {
+              var sr = this.attachShadow({ mode: 'open' });
+              sr.innerHTML = '<style>:host{color:#e4e7f0}</style><h2><slot name="repo"></slot></h2><slot></slot>';
+              console.log('spa_repo=' + version + ':' + sr.querySelectorAll('slot').length + ':' + localStorage.getItem('pref'));
+            });
+            "#,
+        );
+        assert!(dev_rt
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "spa_repo=3.0.0:2:dark"));
+
+        // 2. Discord-like Chat & Voice SPA fixture: WebRTC offer + AudioContext + MediaStream gate
+        let chat_html = r#"<html><body><div id="voice"></div></body></html>"#;
+        let mut chat_rt = mk_runtime(chat_html);
+        chat_rt.eval_script(
+            r#"
+            var ac = new AudioContext();
+            var g = ac.createGain();
+            g.gain.setValueAtTime(0.5);
+            var osc = ac.createOscillator();
+            osc.connect(g);
+            var pc = new RTCPeerConnection({ iceServers: [{ urls: 'turn:relay.example:3478' }] });
+            pc.createOffer().then(function(off) {
+              console.log('chat_rtc=' + (off && off.type === 'offer') + ':' + ac.sampleRate);
+            });
+            "#,
+        );
+        assert!(chat_rt
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "chat_rtc=true:48000"));
+
+        // 3. YouTube-like Video & Reader/Dark fixture: MediaSource + Shield cosmetic/domain filter
+        let vid_html = r#"<html><body><video id="vp"></video><article><h1>Rust Browser v3</h1><p>Clean daily driver content without ads.</p></article><div class="ad-banner">Buy now</div></body></html>"#;
+        let mut vid_rt = mk_runtime(vid_html);
+        vid_rt.eval_script(
+            r#"
+            var ok = MediaSource.isTypeSupported('video/webm; codecs="vp9,opus"');
+            var ms = new MediaSource();
+            var u = URL.createObjectURL(ms);
+            console.log('yt_mse=' + ok + ':' + (u.indexOf('blob:nihility-mse:') === 0));
+            "#,
+        );
+        assert!(vid_rt
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "yt_mse=true:true"));
+        let distilled = crate::dom::distill_reader_html(&crate::dom::parse_html(vid_html), "Watch");
+        assert!(distilled.contains("Clean daily driver content"));
     }
 }

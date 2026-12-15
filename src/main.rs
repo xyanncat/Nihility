@@ -17,6 +17,7 @@ mod paint;
 mod script;
 mod shield;
 mod style;
+mod sync;
 mod transport;
 mod ui;
 mod userscripts;
