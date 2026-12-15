@@ -21,9 +21,9 @@ pub const MAX_EXT_STORAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtRunAt {
-    DocumentStart,
-    DocumentEnd,
-    DocumentIdle,
+    Start,
+    End,
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,8 +378,8 @@ impl ExtensionRegistry {
                 let perms = ext.manifest.permissions.clone();
                 let item = (ext.id.clone(), ext.manifest.name.clone(), perms, combined_js);
                 match rule.run_at {
-                    ExtRunAt::DocumentStart => bundle.start_scripts.push(item),
-                    ExtRunAt::DocumentEnd | ExtRunAt::DocumentIdle => bundle.end_scripts.push(item),
+                    ExtRunAt::Start => bundle.start_scripts.push(item),
+                    ExtRunAt::End | ExtRunAt::Idle => bundle.end_scripts.push(item),
                 }
             }
         }
@@ -974,9 +974,9 @@ pub fn parse_manifest_json(json_str: &str) -> Result<ExtensionManifest, String> 
                 .unwrap_or_default();
             let run_at = match cs.get("run_at").and_then(|v| v.as_str()).unwrap_or("document_idle")
             {
-                "document_start" => ExtRunAt::DocumentStart,
-                "document_end" => ExtRunAt::DocumentEnd,
-                _ => ExtRunAt::DocumentIdle,
+                "document_start" => ExtRunAt::Start,
+                "document_end" => ExtRunAt::End,
+                _ => ExtRunAt::Idle,
             };
             content_scripts.push(ContentScriptRule {
                 matches,
