@@ -131,23 +131,25 @@ fn build_http_request(
         .map_err(|e| format!("Failed constructing HTTP request: {e}"))
 }
 
-async fn send_h2_pinned_async(
+struct PinnedRequest<'a> {
     pinned_ip: IpAddr,
     port: u16,
-    sni_host: &str,
-    url: &Url,
-    method: &str,
-    extra_headers: &[(String, String)],
-    body: Option<&[u8]>,
+    sni_host: &'a str,
+    url: &'a Url,
+    method: &'a str,
+    extra_headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
     max_bytes: usize,
-) -> Result<TransportResponse, String> {
-    let tcp = TcpStream::connect(SocketAddr::new(pinned_ip, port))
+}
+
+async fn send_h2_pinned_async(req_cfg: &PinnedRequest<'_>) -> Result<TransportResponse, String> {
+    let tcp = TcpStream::connect(SocketAddr::new(req_cfg.pinned_ip, req_cfg.port))
         .await
         .map_err(|e| format!("TCP connect failed: {e}"))?;
     let tls_cfg = Arc::new(build_rustls_client_config(&[b"h2"])?);
     let connector = TlsConnector::from(tls_cfg);
-    let sni = ServerName::try_from(sni_host.to_string())
-        .map_err(|e| format!("Invalid SNI host {sni_host}: {e}"))?;
+    let sni = ServerName::try_from(req_cfg.sni_host.to_string())
+        .map_err(|e| format!("Invalid SNI host {}: {e}", req_cfg.sni_host))?;
     let tls = connector
         .connect(sni, tcp)
         .await
@@ -162,12 +164,17 @@ async fn send_h2_pinned_async(
         let _ = h2_conn.await;
     });
 
-    let req = build_http_request(url, method, extra_headers, body)?;
-    let has_body = body.is_some_and(|b| !b.is_empty());
+    let req = build_http_request(
+        req_cfg.url,
+        req_cfg.method,
+        req_cfg.extra_headers,
+        req_cfg.body,
+    )?;
+    let has_body = req_cfg.body.is_some_and(|b| !b.is_empty());
     let (resp_fut, mut send_stream) = client
         .send_request(req, !has_body)
         .map_err(|e| format!("H2 send_request failed: {e}"))?;
-    if let Some(payload) = body.filter(|b| !b.is_empty()) {
+    if let Some(payload) = req_cfg.body.filter(|b| !b.is_empty()) {
         send_stream
             .send_data(Bytes::copy_from_slice(payload), true)
             .map_err(|e| format!("H2 send_data failed: {e}"))?;
@@ -181,18 +188,18 @@ async fn send_h2_pinned_async(
         if let Ok(val_str) = v.to_str() {
             let k_lower = k.as_str().to_ascii_lowercase();
             if k_lower == "alt-svc" {
-                record_alt_svc_h3(sni_host, port, val_str);
+                record_alt_svc_h3(req_cfg.sni_host, req_cfg.port, val_str);
             }
             hdrs.push((k_lower, val_str.to_string()));
         }
     }
     let mut out = Vec::new();
-    if method != "HEAD" && !matches!(status, 301 | 302 | 303 | 307 | 308) {
+    if req_cfg.method != "HEAD" && !matches!(status, 301 | 302 | 303 | 307 | 308) {
         let mut recv_body = resp.into_body();
         while let Some(chunk_res) = recv_body.data().await {
             let chunk = chunk_res.map_err(|e| format!("H2 stream read error: {e}"))?;
             let chunk_len = chunk.len();
-            if out.len().saturating_add(chunk_len) > max_bytes {
+            if out.len().saturating_add(chunk_len) > req_cfg.max_bytes {
                 return Err("Response exceeded maximum allowed byte limit".to_string());
             }
             out.extend_from_slice(&chunk);
@@ -206,17 +213,8 @@ async fn send_h2_pinned_async(
     })
 }
 
-async fn send_h3_pinned_async(
-    pinned_ip: IpAddr,
-    port: u16,
-    sni_host: &str,
-    url: &Url,
-    method: &str,
-    extra_headers: &[(String, String)],
-    body: Option<&[u8]>,
-    max_bytes: usize,
-) -> Result<TransportResponse, String> {
-    let bind_addr = if pinned_ip.is_ipv6() {
+async fn send_h3_pinned_async(req_cfg: &PinnedRequest<'_>) -> Result<TransportResponse, String> {
+    let bind_addr = if req_cfg.pinned_ip.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -230,7 +228,7 @@ async fn send_h3_pinned_async(
     endpoint.set_default_client_config(client_cfg);
 
     let conn = endpoint
-        .connect(SocketAddr::new(pinned_ip, port), sni_host)
+        .connect(SocketAddr::new(req_cfg.pinned_ip, req_cfg.port), req_cfg.sni_host)
         .map_err(|e| format!("QUIC connect setup failed: {e}"))?
         .await
         .map_err(|e| format!("QUIC handshake failed: {e}"))?;
@@ -242,12 +240,17 @@ async fn send_h3_pinned_async(
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
-    let req = build_http_request(url, method, extra_headers, body)?;
+    let req = build_http_request(
+        req_cfg.url,
+        req_cfg.method,
+        req_cfg.extra_headers,
+        req_cfg.body,
+    )?;
     let mut stream = send_req
         .send_request(req)
         .await
         .map_err(|e| format!("H3 send_request failed: {e}"))?;
-    if let Some(payload) = body.filter(|b| !b.is_empty()) {
+    if let Some(payload) = req_cfg.body.filter(|b| !b.is_empty()) {
         stream
             .send_data(Bytes::copy_from_slice(payload))
             .await
@@ -268,20 +271,20 @@ async fn send_h3_pinned_async(
         if let Ok(val_str) = v.to_str() {
             let k_lower = k.as_str().to_ascii_lowercase();
             if k_lower == "alt-svc" {
-                record_alt_svc_h3(sni_host, port, val_str);
+                record_alt_svc_h3(req_cfg.sni_host, req_cfg.port, val_str);
             }
             hdrs.push((k_lower, val_str.to_string()));
         }
     }
     let mut out = Vec::new();
-    if method != "HEAD" && !matches!(status, 301 | 302 | 303 | 307 | 308) {
+    if req_cfg.method != "HEAD" && !matches!(status, 301 | 302 | 303 | 307 | 308) {
         while let Some(mut chunk) = stream
             .recv_data()
             .await
             .map_err(|e| format!("H3 body read error: {e}"))?
         {
             let remaining = chunk.remaining();
-            if out.len().saturating_add(remaining) > max_bytes {
+            if out.len().saturating_add(remaining) > req_cfg.max_bytes {
                 return Err("Response exceeded maximum allowed byte limit".to_string());
             }
             out.extend_from_slice(chunk.chunk());
@@ -317,40 +320,29 @@ pub fn fetch_direct_h3_or_h2(
     let try_h3 = has_cached_h3(&host, port);
 
     let res = rt.block_on(async move {
+        let req_cfg = PinnedRequest {
+            pinned_ip,
+            port,
+            sni_host: &host,
+            url,
+            method: &method_s,
+            extra_headers: &headers_v,
+            body: body_v.as_deref(),
+            max_bytes,
+        };
         if try_h3 {
             if let Ok(Ok(r)) = tokio::time::timeout(
                 timeout.min(Duration::from_secs(3)),
-                send_h3_pinned_async(
-                    pinned_ip,
-                    port,
-                    &host,
-                    url,
-                    &method_s,
-                    &headers_v,
-                    body_v.as_deref(),
-                    max_bytes,
-                ),
+                send_h3_pinned_async(&req_cfg),
             )
             .await
             {
                 return Ok(r);
             }
         }
-        tokio::time::timeout(
-            timeout,
-            send_h2_pinned_async(
-                pinned_ip,
-                port,
-                &host,
-                url,
-                &method_s,
-                &headers_v,
-                body_v.as_deref(),
-                max_bytes,
-            ),
-        )
-        .await
-        .map_err(|_| "H2 request timed out".to_string())?
+        tokio::time::timeout(timeout, send_h2_pinned_async(&req_cfg))
+            .await
+            .map_err(|_| "H2 request timed out".to_string())?
     });
 
     let idempotent = matches!(method, "GET" | "HEAD" | "OPTIONS");
@@ -387,21 +379,19 @@ pub fn fetch_doh_h2(
     ];
     let payload = wire_req.to_vec();
     let resp = rt.block_on(async move {
-        tokio::time::timeout(
-            Duration::from_secs(4),
-            send_h2_pinned_async(
-                bootstrap_ip,
-                port,
-                &host,
-                &url,
-                "POST",
-                &hdrs,
-                Some(&payload),
-                16 * 1024,
-            ),
-        )
-        .await
-        .map_err(|_| "DoH H2 request timed out".to_string())?
+        let req_cfg = PinnedRequest {
+            pinned_ip: bootstrap_ip,
+            port,
+            sni_host: &host,
+            url: &url,
+            method: "POST",
+            extra_headers: &hdrs,
+            body: Some(&payload),
+            max_bytes: 16 * 1024,
+        };
+        tokio::time::timeout(Duration::from_secs(4), send_h2_pinned_async(&req_cfg))
+            .await
+            .map_err(|_| "DoH H2 request timed out".to_string())?
     })?;
     Ok((resp.status, resp.body))
 }

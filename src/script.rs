@@ -3163,14 +3163,9 @@ fn coalesce_esm_lines(source: &str) -> Vec<String> {
         if in_multiline_esm {
             acc.push(' ');
             acc.push_str(raw.trim());
-            if raw.contains(" from ") || raw.contains(';') || raw.contains('}') {
-                if !raw.contains(" from ") && raw.contains('}') {
-                    lines.push(std::mem::take(&mut acc));
-                    in_multiline_esm = false;
-                } else if raw.contains(" from ") {
-                    lines.push(std::mem::take(&mut acc));
-                    in_multiline_esm = false;
-                }
+            if raw.contains(" from ") || (raw.contains('}') && !raw.contains(" from ")) {
+                lines.push(std::mem::take(&mut acc));
+                in_multiline_esm = false;
             }
             continue;
         }
@@ -3198,14 +3193,14 @@ fn compile_module_recursive(
             raw_line
         };
         let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") {
+        if let Some(after_import) = trimmed.strip_prefix("import ") {
             if let Some(spec) = extract_import_specifier(trimmed) {
                 let dep_id = match resolve_and_fetch_module(&spec, base_url, mctx, depth) {
                     Ok(k) => k,
                     Err(e) => format!("__NIH_ERR__:{e}"),
                 };
                 let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
-                let clause = trimmed["import ".len()..].split(" from ").next().unwrap_or("").trim();
+                let clause = after_import.split(" from ").next().unwrap_or("").trim();
                 if clause.is_empty() || trimmed.starts_with("import '") || trimmed.starts_with("import \"") {
                     body.push_str(&format!("__req({dep_json});\n"));
                 } else if let Some(ns_name) = clause.strip_prefix("* as ") {
@@ -3264,14 +3259,14 @@ fn compile_module_recursive(
                 let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
                 body.push_str(&format!("Object.assign(exports, __req({dep_json}));\n"));
             }
-        } else if trimmed.starts_with("export {") {
+        } else if let Some(after_export) = trimmed.strip_prefix("export {") {
             if let Some(spec) = extract_import_specifier(trimmed) {
                 let dep_id = match resolve_and_fetch_module(&spec, base_url, mctx, depth) {
                     Ok(k) => k,
                     Err(e) => format!("__NIH_ERR__:{e}"),
                 };
                 let dep_json = serde_json::to_string(&dep_id).unwrap_or_else(|_| "\"\"".to_string());
-                let inner = trimmed["export {".len()..].split('}').next().unwrap_or("");
+                let inner = after_export.split('}').next().unwrap_or("");
                 tmp_idx += 1;
                 body.push_str(&format!("var __re{tmp_idx} = __req({dep_json});\n"));
                 for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {

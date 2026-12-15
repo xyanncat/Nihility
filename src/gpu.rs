@@ -1119,7 +1119,7 @@ impl WebGpuState {
         let cg = (clear_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
         let cb = (clear_rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
         let ca = (clear_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-        for px in self.rgba.chunks_exact_mut(4) {
+        for px in self.rgba.as_chunks_mut::<4>().0 {
             px[0] = cr;
             px[1] = cg;
             px[2] = cb;
