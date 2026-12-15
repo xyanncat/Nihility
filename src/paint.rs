@@ -1368,20 +1368,23 @@ mod tests {
         assert!(fonts.register_web_font("", b"bad").is_err());
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        let font_path = db
-            .faces()
-            .next()
-            .and_then(|face| match &face.source {
-                fontdb::Source::File(path) => Some(path.clone()),
-                _ => None,
-            });
-        if let Some(path) = font_path {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if fontdue::Font::from_bytes(bytes.clone(), fontdue::FontSettings::default()).is_ok() {
-                    fonts.register_web_font("NihilityTestSans", &bytes).unwrap();
-                    assert!(fonts.measure_family("Hello", 16.0, false, false, Some("NihilityTestSans")) > 0.0);
-                }
+        let small_font_bytes = db.faces().find_map(|face| {
+            let fontdb::Source::File(path) = &face.source else {
+                return None;
+            };
+            let bytes = std::fs::read(path).ok()?;
+            if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+                return None;
             }
+            fontdue::Font::from_bytes(bytes.clone(), fontdue::FontSettings::default()).ok()?;
+            Some(bytes)
+        });
+        if let Some(bytes) = small_font_bytes {
+            fonts.register_web_font("NihilityTestSans", &bytes).unwrap();
+            assert!(
+                fonts.measure_family("Hello", 16.0, false, false, Some("NihilityTestSans"))
+                    > 0.0
+            );
         }
     }
 }

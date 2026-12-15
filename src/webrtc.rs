@@ -154,6 +154,7 @@ pub struct RtcPeer {
     pub socket: Option<UdpSocket>,
     pub local_addr: Option<SocketAddr>,
     pub pending_offer: Option<SdpPendingOffer>,
+    pub queued_channels: Vec<(i32, String)>,
     pub channels: HashMap<i32, ChannelId>,
     pub channel_ids_rev: HashMap<ChannelId, (i32, String)>,
     pub next_ch_id: i32,
@@ -187,6 +188,7 @@ impl RtcPeer {
             socket,
             local_addr,
             pending_offer: None,
+            queued_channels: Vec::new(),
             channels: HashMap::new(),
             channel_ids_rev: HashMap::new(),
             next_ch_id: 1,
@@ -308,20 +310,12 @@ impl RtcManager {
             .peers
             .get_mut(&peer_id)
             .ok_or_else(|| "Unknown peer connection".to_string())?;
-        if peer.channels.len() >= MAX_DATA_CHANNELS {
+        if peer.channels.len() + peer.queued_channels.len() >= MAX_DATA_CHANNELS {
             return Err("DataChannel limit exceeded".to_string());
         }
-        let mut change = peer.rtc.sdp_api();
-        let cid = change.add_channel(label.to_string());
-        let (offer, pending) = change
-            .apply()
-            .ok_or_else(|| "Unable to allocate DataChannel offer".to_string())?;
-        let _ = offer;
-        peer.pending_offer = Some(pending);
         let js_id = peer.next_ch_id;
         peer.next_ch_id += 1;
-        peer.channels.insert(js_id, cid);
-        peer.channel_ids_rev.insert(cid, (js_id, label.to_string()));
+        peer.queued_channels.push((js_id, label.to_string()));
         Ok(js_id)
     }
 
@@ -331,13 +325,16 @@ impl RtcManager {
             .get_mut(&peer_id)
             .ok_or_else(|| "Unknown peer connection".to_string())?;
         let mut change = peer.rtc.sdp_api();
-        if peer.channels.is_empty() {
-            let cid = change.add_channel("nihility-default".to_string());
+        let mut drained = std::mem::take(&mut peer.queued_channels);
+        if drained.is_empty() && peer.channels.is_empty() {
             let js_id = peer.next_ch_id;
             peer.next_ch_id += 1;
+            drained.push((js_id, "nihility-default".to_string()));
+        }
+        for (js_id, label) in drained {
+            let cid = change.add_channel(label.clone());
             peer.channels.insert(js_id, cid);
-            peer.channel_ids_rev
-                .insert(cid, (js_id, "nihility-default".to_string()));
+            peer.channel_ids_rev.insert(cid, (js_id, label));
         }
         let (offer, pending) = change
             .apply()

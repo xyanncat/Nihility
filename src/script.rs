@@ -4489,8 +4489,10 @@ mod tests {
               function() { globalThis.__swOut = 'BAD_CROSS_ORIGIN'; },
               function(err) {
                 var blockedCross = String(err.message || err).indexOf('SecurityError') >= 0;
+                var big = 'x';
+                for (var bi = 0; bi < 24; bi++) big = big + big;
                 caches.open('v1').then(function(cache) {
-                  return cache.put('/huge.txt', new Response('x'.repeat(9 * 1024 * 1024))).then(
+                  return cache.put('/huge.txt', new Response(big)).then(
                     function() { globalThis.__swOut = 'BAD_QUOTA'; },
                     function() {
                       return cache.put('/api/hello', new Response('cached-world')).then(function() {
