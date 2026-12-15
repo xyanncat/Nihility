@@ -5241,6 +5241,56 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
     }
   }
 
+  function __shadowMatchSimple(el, part) {
+    var t = part.trim();
+    if (!t) return false;
+    var tag = String(el.tagName || '').toLowerCase();
+    var eid = String(el.id || '');
+    var clsList = String(el.className || '').split(/\s+/).filter(Boolean);
+    if (t.charAt(0) === '#') return eid === t.slice(1);
+    if (t.charAt(0) === '.') {
+      var req = t.slice(1).split('.');
+      for (var r = 0; r < req.length; r++) {
+        if (req[r] && clsList.indexOf(req[r]) < 0) return false;
+      }
+      return req.length > 0;
+    }
+    var hashPos = t.indexOf('#');
+    if (hashPos > 0) return tag === t.slice(0, hashPos).toLowerCase() && eid === t.slice(hashPos + 1);
+    var dotPos = t.indexOf('.');
+    if (dotPos > 0) {
+      if (tag !== t.slice(0, dotPos).toLowerCase()) return false;
+      var clsReq = t.slice(dotPos + 1).split('.');
+      for (var c = 0; c < clsReq.length; c++) {
+        if (clsReq[c] && clsList.indexOf(clsReq[c]) < 0) return false;
+      }
+      return true;
+    }
+    return tag === t.toLowerCase();
+  }
+  function __shadowQueryAll(rootEl, selStr) {
+    var parts = String(selStr || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+    var out = [];
+    if (!parts.length) return out;
+    function walk(node) {
+      var ch = node.children || [];
+      for (var i = 0; i < ch.length; i++) {
+        var el = ch[i];
+        if (!el) continue;
+        if (el.getAttribute && el.getAttribute('data-shadow-host') === '1') continue;
+        for (var p = 0; p < parts.length; p++) {
+          if (__shadowMatchSimple(el, parts[p]) && out.indexOf(el) < 0) {
+            out.push(el);
+            break;
+          }
+        }
+        walk(el);
+      }
+    }
+    walk(rootEl);
+    return out;
+  }
+
   function __makeShadowRoot(hostEl, modeStr) {
     __shadowSeq++;
     var sid = 'sh' + __shadowSeq;
@@ -5269,14 +5319,16 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
         return res;
       },
       getElementById: function(id) {
-        var list = sDiv.children || [];
-        for (var i = 0; i < list.length; i++) {
-          if (list[i].id === String(id)) return list[i];
-        }
-        return null;
+        var matches = __shadowQueryAll(sDiv, '#' + String(id || ''));
+        return matches.length ? matches[0] : null;
       },
-      querySelector: function(sel) { return sDiv.querySelector ? sDiv.querySelector(String(sel)) : document.querySelector('[data-shadow-root="' + sid + '"] ' + String(sel)); },
-      querySelectorAll: function(sel) { return sDiv.querySelectorAll ? sDiv.querySelectorAll(String(sel)) : document.querySelectorAll('[data-shadow-root="' + sid + '"] ' + String(sel)); }
+      querySelector: function(sel) {
+        var matches = __shadowQueryAll(sDiv, sel);
+        return matches.length ? matches[0] : null;
+      },
+      querySelectorAll: function(sel) {
+        return __shadowQueryAll(sDiv, sel);
+      }
     };
   }
   function __installElementExtensions(proto) {
