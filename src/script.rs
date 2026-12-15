@@ -2550,7 +2550,7 @@ fn native_dyn_import(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
         match fetch_text_subresource(&base, &resolved, &policy, &mod_jar, "module") {
             Ok(Ok(res)) => {
                 if res.final_url.origin() != base.origin()
-                    && !check_cors(&base, &res.final_url, res.access_control_allow_origin.as_deref())
+                    && !check_cors(&base.origin(), &res.final_url, res.access_control_allow_origin.as_deref())
                 {
                     return Err(JsNativeError::error()
                         .with_message("TypeError: CORS blocked cross-origin module import")
@@ -3097,8 +3097,8 @@ fn resolve_and_fetch_module(spec: &str, base_url: &Url, mctx: &mut ModuleBundleC
         let jar = if same_origin { mctx.jar } else { &empty_jar };
         match fetch_text_subresource(base_url, &resolved, mctx.policy, jar, "module") {
             Ok(Ok(res)) => {
-                if !same_origin
-                    && !check_cors(base_url, &res.final_url, res.access_control_allow_origin.as_deref())
+                if res.final_url.origin() != base_url.origin()
+                    && !check_cors(&base_url.origin(), &res.final_url, res.access_control_allow_origin.as_deref())
                 {
                     return Err("TypeError: CORS blocked cross-origin module".to_string());
                 }

@@ -85,6 +85,7 @@ pub fn clear_alt_svc_cache() {
 }
 
 pub fn build_rustls_client_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig, String> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

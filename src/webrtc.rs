@@ -807,6 +807,7 @@ impl RtcManager {
                     peer.wants_video_tx = false;
                 }
             }
+            CapturePromptKind::ClipboardRead => {}
         }
     }
 
