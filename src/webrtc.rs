@@ -256,14 +256,12 @@ impl RtcPeer {
                         };
                         events.push(RtcJsEvent::ConnectionState { peer_id, state: label });
                     }
-                    Event::MediaData(md) => {
-                        if md.params.pt() == 111.into() || !md.data.is_empty() {
-                            if self.audio_out.is_none() {
-                                self.audio_out = AudioPlayback::try_new();
-                            }
-                            if let Some(pb) = &mut self.audio_out {
-                                pb.push_opus_packet(&md.data);
-                            }
+                    Event::MediaData(md) if md.params.pt() == 111.into() || !md.data.is_empty() => {
+                        if self.audio_out.is_none() {
+                            self.audio_out = AudioPlayback::try_new();
+                        }
+                        if let Some(pb) = &mut self.audio_out {
+                            pb.push_opus_packet(&md.data);
                         }
                     }
                     _ => {}

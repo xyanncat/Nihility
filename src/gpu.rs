@@ -2,7 +2,6 @@ use crate::paint::RgbaSprite;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 pub const MAX_GL_DIM: usize = 1920;
@@ -376,7 +375,7 @@ impl WebGlContextState {
         let w = width.clamp(1, MAX_GL_DIM);
         let h = height.clamp(1, MAX_GL_DIM);
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 0, 0, 255]);
         }
         Self {
@@ -412,7 +411,7 @@ impl WebGlContextState {
 
     pub fn clear(&mut self) {
         let c = self.clear_rgba;
-        for px in self.rgba.chunks_exact_mut(4) {
+        for px in self.rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&c);
         }
     }
@@ -532,14 +531,6 @@ fn rasterize_triangle_rgba(
             }
         }
     }
-}
-
-pub fn create_identity_uniform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nihility-gl-uniform"),
-        contents: &[0u8; 16],
-        usage: wgpu::BufferUsages::UNIFORM,
-    })
 }
 
 #[cfg(test)]

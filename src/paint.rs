@@ -196,10 +196,6 @@ impl FontEngine {
         self.pick_font(bold, mono)
     }
 
-    pub fn ascent(&self, font_size: f32, bold: bool, mono: bool) -> f32 {
-        self.ascent_for(font_size, bold, mono, None)
-    }
-
     pub fn ascent_for(
         &self,
         font_size: f32,

@@ -1633,6 +1633,7 @@ fn build_taffy_tree<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_taffy_fragments(
     tree: &taffy::TaffyTree<usize>,
     handle: &TaffyHandle<'_>,
