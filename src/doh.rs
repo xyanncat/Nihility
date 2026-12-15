@@ -111,7 +111,7 @@ pub struct NetPolicy {
 impl Default for NetPolicy {
     fn default() -> Self {
         Self {
-            doh: DohProvider::Quad9,
+            doh: DohProvider::Cloudflare,
             proxy: ProxyMode::Direct,
         }
     }
@@ -283,6 +283,9 @@ fn query_doh_wire(provider: DohProvider, host: &str, qtype: u16) -> Result<(Vec<
         .header("Content-Type", "application/dns-message")
         .send(&wire_req[..])
         .map_err(|e| format!("DoH HTTP error: {e}"))?;
+    if resp.status().as_u16() == 505 && provider != DohProvider::Cloudflare {
+        return query_doh_wire(DohProvider::Cloudflare, host, qtype);
+    }
     if resp.status().as_u16() != 200 {
         return Err(format!("DoH HTTP status {}", resp.status().as_u16()));
     }
