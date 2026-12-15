@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
-use ureq::{Agent, Config};
+use ureq::config::Config;
+use ureq::Agent;
 
 const MAX_DNS_CACHE_ENTRIES: usize = 256;
 const MIN_DNS_TTL_SECS: u64 = 15;
 const MAX_DNS_TTL_SECS: u64 = 600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DohProvider {
     Quad9,
     Cloudflare,

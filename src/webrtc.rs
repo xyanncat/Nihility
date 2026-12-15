@@ -434,27 +434,26 @@ impl RtcPeer {
         }
         if let Some(mid) = self.audio_mid {
             if !mic_frames.is_empty() {
-                if let Some(writer) = self.rtc.writer(mid) {
-                    if let Some(pt) = writer
-                        .payload_params()
+                let pt_opt = self.rtc.writer(mid).and_then(|w| {
+                    w.payload_params()
                         .find(|p| p.spec().codec == Codec::Opus)
                         .map(|p| p.pt())
-                    {
-                        for pkt in mic_frames {
-                            let mt = MediaTime::new(
-                                self.media_tx_samples,
-                                Frequency::FORTY_EIGHT_KHZ,
-                            );
-                            if self
-                                .rtc
-                                .writer(mid)
-                                .and_then(|w| w.write(pt, now, mt, pkt.clone()).ok())
-                                .is_none()
-                            {
-                                break;
-                            }
-                            self.media_tx_samples = self.media_tx_samples.saturating_add(960);
+                });
+                if let Some(pt) = pt_opt {
+                    for pkt in mic_frames {
+                        let mt = MediaTime::new(
+                            self.media_tx_samples,
+                            Frequency::FORTY_EIGHT_KHZ,
+                        );
+                        if self
+                            .rtc
+                            .writer(mid)
+                            .and_then(|w| w.write(pt, now, mt, pkt.clone()).ok())
+                            .is_none()
+                        {
+                            break;
                         }
+                        self.media_tx_samples = self.media_tx_samples.saturating_add(960);
                     }
                 }
             }

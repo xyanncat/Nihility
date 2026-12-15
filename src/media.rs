@@ -2264,54 +2264,61 @@ impl TabMediaState {
             self.set_decoded(node_id, kind, decoded, init);
             return;
         }
+        if self.players.get(&node_id).is_some_and(|p| p.playing) {
+            self.ensure_audio_device();
+        }
+        let audio_device = self.audio_device.as_ref();
         let Some(p) = self.players.get_mut(&node_id) else {
             return;
         };
-        if p.playing {
-            self.ensure_audio_device();
-        }
         let pos_cutoff = (p.position_secs - 1.5).max(0.0);
-        let decoded = p.decoded.get_or_insert_with(|| DecodedMedia {
-            duration_secs: 0.0,
-            video_frames: Vec::new(),
-            audio: None,
-            label: upd.label.clone(),
-        });
-        for vf in upd.video_frames {
-            decoded.video_frames.push(vf);
-        }
-        // Evict already-played frames first, then enforce hard sliding-window cap.
-        if decoded.video_frames.len() > MAX_STREAM_DECODED_FRAMES {
-            decoded.video_frames.retain(|f| f.pts_secs >= pos_cutoff);
+        let next_dur = p.duration_secs.max(upd.total_duration_secs);
+        let is_playing = p.playing;
+        let mut need_sync_sink = false;
+        {
+            let decoded = p.decoded.get_or_insert_with(|| DecodedMedia {
+                duration_secs: 0.0,
+                video_frames: Vec::new(),
+                audio: None,
+                label: upd.label.clone(),
+            });
+            for vf in upd.video_frames {
+                decoded.video_frames.push(vf);
+            }
+            // Evict already-played frames first, then enforce hard sliding-window cap.
             if decoded.video_frames.len() > MAX_STREAM_DECODED_FRAMES {
-                let drop_n = decoded.video_frames.len() - MAX_STREAM_DECODED_FRAMES;
-                decoded.video_frames.drain(..drop_n);
+                decoded.video_frames.retain(|f| f.pts_secs >= pos_cutoff);
+                if decoded.video_frames.len() > MAX_STREAM_DECODED_FRAMES {
+                    let drop_n = decoded.video_frames.len() - MAX_STREAM_DECODED_FRAMES;
+                    decoded.video_frames.drain(..drop_n);
+                }
             }
-        }
-        if let Some(chunk_audio) = upd.audio {
-            if let Some(existing) = decoded.audio.as_mut() {
-                let remaining = MAX_AUDIO_SAMPLES.saturating_sub(existing.samples.len());
-                let take_n = chunk_audio.samples.len().min(remaining);
-                if take_n > 0 {
-                    existing.samples.extend_from_slice(&chunk_audio.samples[..take_n]);
-                    if let Some(sink) = &p.sink {
-                        sink.append(SamplesBuffer::new(
-                            chunk_audio.channels,
-                            chunk_audio.sample_rate,
-                            chunk_audio.samples[..take_n].to_vec(),
-                        ));
+            if let Some(chunk_audio) = upd.audio {
+                if let Some(existing) = decoded.audio.as_mut() {
+                    let remaining = MAX_AUDIO_SAMPLES.saturating_sub(existing.samples.len());
+                    let take_n = chunk_audio.samples.len().min(remaining);
+                    if take_n > 0 {
+                        existing.samples.extend_from_slice(&chunk_audio.samples[..take_n]);
+                        if let Some(sink) = &p.sink {
+                            sink.append(SamplesBuffer::new(
+                                chunk_audio.channels,
+                                chunk_audio.sample_rate,
+                                chunk_audio.samples[..take_n].to_vec(),
+                            ));
+                        }
                     }
-                }
-                existing.duration_secs = existing.duration_secs.max(chunk_audio.duration_secs);
-            } else {
-                decoded.audio = Some(chunk_audio);
-                if p.playing {
-                    Self::sync_audio_sink(p, self.audio_device.as_ref());
+                    existing.duration_secs = existing.duration_secs.max(chunk_audio.duration_secs);
+                } else {
+                    decoded.audio = Some(chunk_audio);
+                    need_sync_sink = is_playing;
                 }
             }
+            decoded.duration_secs = decoded.duration_secs.max(next_dur);
         }
-        p.duration_secs = p.duration_secs.max(upd.total_duration_secs);
-        decoded.duration_secs = decoded.duration_secs.max(p.duration_secs);
+        p.duration_secs = next_dur;
+        if need_sync_sink {
+            Self::sync_audio_sink(p, audio_device);
+        }
         if upd.eof {
             p.status_label = upd.label;
         }

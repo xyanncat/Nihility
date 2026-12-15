@@ -68,7 +68,7 @@ impl WebGlGpuDevice {
             None,
         ))
         .ok()?;
-        device.on_uncaptured_error(Arc::new(|_err| {}));
+        device.on_uncaptured_error(Box::new(|_err| {}));
         Some(Self {
             device,
             _queue: queue,
@@ -76,16 +76,16 @@ impl WebGlGpuDevice {
     }
 
     pub fn validate_wgsl_module(&self, wgsl: &str) -> Result<(), String> {
-        let val_guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let oom_guard = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nihility-webgl-shader"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),
         });
-        if let Some(err) = pollster::block_on(oom_guard.pop()) {
+        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
             return Err(format!("WebGL GPU out of memory: {err}"));
         }
-        if let Some(err) = pollster::block_on(val_guard.pop()) {
+        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
             return Err(format!("WebGL GPU validation error: {err}"));
         }
         Ok(())
