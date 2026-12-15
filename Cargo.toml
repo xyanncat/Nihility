@@ -76,6 +76,15 @@ opt-level = 2
 [profile.dev.package.boa_parser]
 opt-level = 2
 
+[profile.dev.package.boa_ast]
+opt-level = 2
+
+[profile.dev.package.boa_interner]
+opt-level = 2
+
+[profile.dev.package.boa_gc]
+opt-level = 2
+
 [profile.dev.package.html5ever]
 opt-level = 2
 

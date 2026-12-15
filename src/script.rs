@@ -153,7 +153,7 @@ pub struct ScriptHostState {
 struct HostBridge(#[unsafe_ignore_trace] Rc<RefCell<ScriptHostState>>);
 
 pub struct TabScriptRuntime {
-    context: Context,
+    context: Box<Context>,
     host: Rc<RefCell<ScriptHostState>>,
 }
 
@@ -168,6 +168,90 @@ fn random_hex_token() -> String {
     s
 }
 
+#[inline(never)]
+fn init_script_host_state(
+    doc: Document,
+    current_url: &Url,
+    policy: ShieldPolicy,
+    cookie_jar: CookieJar,
+    origin_storage: HashMap<String, String>,
+    capture_cap_token: String,
+) -> Rc<RefCell<ScriptHostState>> {
+    Rc::new(RefCell::new(ScriptHostState {
+        doc,
+        current_url: current_url.clone(),
+        policy,
+        cookie_jar,
+        origin_storage,
+        session_storage: HashMap::new(),
+        external_css: Vec::new(),
+        viewport_w: 1120.0,
+        viewport_h: 760.0,
+        scroll_y: 0.0,
+        element_rects: HashMap::new(),
+        console_logs: Vec::new(),
+        network_log: Vec::new(),
+        blocked_subresources: Vec::new(),
+        dom_dirty: false,
+        pending_history_urls: Vec::new(),
+        pending_timers: Vec::new(),
+        pending_media_cmds: Vec::new(),
+        media_status: HashMap::new(),
+        cookie_writes: Vec::new(),
+        canvas_sprites: HashMap::new(),
+        webgl_states: HashMap::new(),
+        webgpu_states: HashMap::new(),
+        pending_window_opens: Vec::new(),
+        pending_opener_msgs: Vec::new(),
+        pending_clipboard_write: None,
+        user_activation_until: None,
+        mse_buffers: HashMap::new(),
+        next_timer_id: 1,
+        inflight_fetches: Vec::new(),
+        completed_fetches: HashMap::new(),
+        next_fetch_id: 1,
+        websockets: Vec::new(),
+        next_ws_id: 1,
+        started_at: Instant::now(),
+        wasm_instances: Vec::new(),
+        mic_permission: MicPermissionState::Idle,
+        cam_permission: MicPermissionState::Idle,
+        screen_permission: MicPermissionState::Idle,
+        clipboard_read_permission: MicPermissionState::Idle,
+        capture_cap_token,
+        rtc_track_tokens: HashMap::new(),
+        gm_cap_tokens: HashMap::new(),
+        rtc_manager: RtcManager::new(),
+        rtc_video_nodes: HashMap::new(),
+        webrtc_udp_allowed: crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct,
+        uploaded_files: HashMap::new(),
+        web_workers: Vec::new(),
+        next_worker_id: 1,
+    }))
+}
+
+#[inline(never)]
+fn init_script_context(host: &Rc<RefCell<ScriptHostState>>) -> Box<Context> {
+    let mut context = Box::new(Context::default());
+    context
+        .runtime_limits_mut()
+        .set_loop_iteration_limit(MAX_JS_LOOP_ITERATIONS);
+    context
+        .runtime_limits_mut()
+        .set_stack_size_limit(MAX_JS_STACK_SIZE);
+    context
+        .realm()
+        .host_defined_mut()
+        .insert(HostBridge(host.clone()));
+    register_natives(&mut context);
+    context
+}
+
+#[inline(never)]
+fn eval_bootstrap_chunk(context: &mut Context, chunk: &str) {
+    let _ = context.eval(Source::from_bytes(chunk.as_bytes()));
+}
+
 impl TabScriptRuntime {
     pub fn new(
         doc: Document,
@@ -177,87 +261,32 @@ impl TabScriptRuntime {
         origin_storage: HashMap<String, String>,
     ) -> Self {
         let capture_cap_token = random_hex_token();
-        let host = Rc::new(RefCell::new(ScriptHostState {
+        let host = init_script_host_state(
             doc,
-            current_url: current_url.clone(),
+            &current_url,
             policy,
             cookie_jar,
             origin_storage,
-            session_storage: HashMap::new(),
-            external_css: Vec::new(),
-            viewport_w: 1120.0,
-            viewport_h: 760.0,
-            scroll_y: 0.0,
-            element_rects: HashMap::new(),
-            console_logs: Vec::new(),
-            network_log: Vec::new(),
-            blocked_subresources: Vec::new(),
-            dom_dirty: false,
-            pending_history_urls: Vec::new(),
-            pending_timers: Vec::new(),
-            pending_media_cmds: Vec::new(),
-            media_status: HashMap::new(),
-            cookie_writes: Vec::new(),
-            canvas_sprites: HashMap::new(),
-            webgl_states: HashMap::new(),
-            webgpu_states: HashMap::new(),
-            pending_window_opens: Vec::new(),
-            pending_opener_msgs: Vec::new(),
-            pending_clipboard_write: None,
-            user_activation_until: None,
-            mse_buffers: HashMap::new(),
-            next_timer_id: 1,
-            inflight_fetches: Vec::new(),
-            completed_fetches: HashMap::new(),
-            next_fetch_id: 1,
-            websockets: Vec::new(),
-            next_ws_id: 1,
-            started_at: Instant::now(),
-            wasm_instances: Vec::new(),
-            mic_permission: MicPermissionState::Idle,
-            cam_permission: MicPermissionState::Idle,
-            screen_permission: MicPermissionState::Idle,
-            clipboard_read_permission: MicPermissionState::Idle,
-            capture_cap_token: capture_cap_token.clone(),
-            rtc_track_tokens: HashMap::new(),
-            gm_cap_tokens: HashMap::new(),
-            rtc_manager: RtcManager::new(),
-            rtc_video_nodes: HashMap::new(),
-            webrtc_udp_allowed: crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct,
-            uploaded_files: HashMap::new(),
-            web_workers: Vec::new(),
-            next_worker_id: 1,
-        }));
-
-        let mut context = Context::default();
-        context
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(MAX_JS_LOOP_ITERATIONS);
-        context
-            .runtime_limits_mut()
-            .set_stack_size_limit(MAX_JS_STACK_SIZE);
-        context
-            .realm()
-            .host_defined_mut()
-            .insert(HostBridge(host.clone()));
-
-        register_natives(&mut context);
+            capture_cap_token.clone(),
+        );
+        let mut context = init_script_context(&host);
         let init_cap_js = format!(
             "globalThis.__nih_init_cap = {};",
             serde_json::to_string(&capture_cap_token).unwrap_or_else(|_| "\"\"".to_string())
         );
+        let nav_js = build_nav_bootstrap_js(&current_url);
         for chunk in [
             BOOTSTRAP_JS_ENCODING,
             BOOTSTRAP_JS_BOM,
             BOOTSTRAP_JS_DOM,
-            &build_nav_bootstrap_js(&current_url),
+            &nav_js,
             BOOTSTRAP_JS_NET,
             BOOTSTRAP_JS_CACHE_SW,
             &init_cap_js,
             BOOTSTRAP_JS_WEBRTC,
             BOOTSTRAP_JS_COMPONENTS,
         ] {
-            let _ = context.eval(Source::from_bytes(chunk.as_bytes()));
+            eval_bootstrap_chunk(&mut context, chunk);
         }
         let _ = context.run_jobs();
 
@@ -377,7 +406,7 @@ impl TabScriptRuntime {
         let reply = match self.context.eval(Source::from_bytes(trimmed.as_bytes())) {
             Ok(val) => {
                 let s = val
-                    .to_string(&mut self.context)
+                    .to_string(&mut *self.context)
                     .map(|js| js.to_std_string_escaped())
                     .unwrap_or_else(|_| "<object>".to_string());
                 self.host.borrow_mut().console_logs.push(ConsoleEntry {
@@ -4258,6 +4287,61 @@ const BOOTSTRAP_JS_BOM: &str = r##"
     }
   };
 
+  function __gpuSubmitCmds(cmds) {
+    var list = Array.isArray(cmds) ? cmds : [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (!p || !p.nid) continue;
+      var vsId = p.pipeline && p.pipeline._vsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._vsCode) : 0;
+      var fsId = p.pipeline && p.pipeline._fsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._fsCode) : 0;
+      var pipeId = __nih_gpu_op(p.nid, 'createPipeline', vsId, fsId, 0, 0, '');
+      var bufId = __nih_gpu_op(p.nid, 'createBuffer', 0, 0, 0, 0, (p.verts || []).slice(0, 3072).join(','));
+      var cfg = p.clear.concat([0.6, 0.25, 1.0, 1.0]).join(',');
+      __nih_gpu_op(p.nid, 'submit', pipeId, bufId, p.vcount, 0, cfg);
+    }
+  }
+  function __gpuCreateEncoder() {
+    var passOp = null;
+    return {
+      beginRenderPass: function(rDesc) {
+        var ca = (rDesc && rDesc.colorAttachments && rDesc.colorAttachments[0]) || {};
+        var nid = (ca.view && ca.view._nid) ? ca.view._nid : 0;
+        var cv = ca.clearValue || { r: 0, g: 0, b: 0, a: 1 };
+        passOp = {
+          nid: nid,
+          clear: [Number(cv.r) || 0, Number(cv.g) || 0, Number(cv.b) || 0, Number(cv.a === undefined ? 1 : cv.a)],
+          pipeline: null,
+          verts: [],
+          vcount: 0
+        };
+        return {
+          setPipeline: function(p) { if (passOp) passOp.pipeline = p; },
+          setVertexBuffer: function(_slot, buf) { if (passOp && buf && Array.isArray(buf._data)) passOp.verts = buf._data; },
+          draw: function(vc) { if (passOp) passOp.vcount = Number(vc) || 0; },
+          end: function() {}
+        };
+      },
+      finish: function() { return passOp; }
+    };
+  }
+  function __gpuCreateDevice() {
+    return Promise.resolve({
+      createShaderModule: function(desc) { return { _code: (desc && desc.code) ? String(desc.code) : '' }; },
+      createBuffer: function(desc) { return { _data: [], size: Number(desc && desc.size) || 0 }; },
+      createRenderPipeline: function(desc) {
+        return {
+          _vsCode: (desc && desc.vertex && desc.vertex.module) ? String(desc.vertex.module._code || '') : '',
+          _fsCode: (desc && desc.fragment && desc.fragment.module) ? String(desc.fragment.module._code || '') : ''
+        };
+      },
+      createCommandEncoder: __gpuCreateEncoder,
+      queue: {
+        writeBuffer: function(buf, _off, arr) { if (buf) buf._data = Array.prototype.slice.call(arr || []); },
+        submit: __gpuSubmitCmds
+      }
+    });
+  }
+
   globalThis.navigator = {
     userAgent: 'Nihility/2.3 (Private; Rust)',
     appName: 'Nihility',
@@ -4277,67 +4361,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
     gpu: {
       getPreferredCanvasFormat: function() { return 'rgba8unorm'; },
       requestAdapter: function() {
-        return Promise.resolve({
-          name: 'Nihility wgpu Adapter',
-          requestDevice: function() {
-            return Promise.resolve({
-              createShaderModule: function(desc) {
-                var code = (desc && desc.code) ? String(desc.code) : '';
-                return { _code: code };
-              },
-              createBuffer: function(desc) {
-                var buf = { _data: [], size: Number(desc && desc.size) || 0 };
-                return buf;
-              },
-              createRenderPipeline: function(desc) {
-                return {
-                  _vsCode: (desc && desc.vertex && desc.vertex.module) ? String(desc.vertex.module._code || '') : '',
-                  _fsCode: (desc && desc.fragment && desc.fragment.module) ? String(desc.fragment.module._code || '') : ''
-                };
-              },
-              createCommandEncoder: function() {
-                var passOp = null;
-                return {
-                  beginRenderPass: function(rDesc) {
-                    var ca = (rDesc && rDesc.colorAttachments && rDesc.colorAttachments[0]) || {};
-                    var nid = (ca.view && ca.view._nid) ? ca.view._nid : 0;
-                    var cv = ca.clearValue || { r: 0, g: 0, b: 0, a: 1 };
-                    passOp = {
-                      nid: nid,
-                      clear: [Number(cv.r) || 0, Number(cv.g) || 0, Number(cv.b) || 0, Number(cv.a === undefined ? 1 : cv.a)],
-                      pipeline: null,
-                      verts: [],
-                      vcount: 0
-                    };
-                    return {
-                      setPipeline: function(p) { if (passOp) passOp.pipeline = p; },
-                      setVertexBuffer: function(_slot, buf) { if (passOp && buf && Array.isArray(buf._data)) passOp.verts = buf._data; },
-                      draw: function(vc) { if (passOp) passOp.vcount = Number(vc) || 0; },
-                      end: function() {}
-                    };
-                  },
-                  finish: function() { return passOp; }
-                };
-              },
-              queue: {
-                writeBuffer: function(buf, _off, arr) { if (buf) buf._data = Array.prototype.slice.call(arr || []); },
-                submit: function(cmds) {
-                  var list = Array.isArray(cmds) ? cmds : [];
-                  for (var i = 0; i < list.length; i++) {
-                    var p = list[i];
-                    if (!p || !p.nid) continue;
-                    var vsId = p.pipeline && p.pipeline._vsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._vsCode) : 0;
-                    var fsId = p.pipeline && p.pipeline._fsCode ? __nih_gpu_op(p.nid, 'createShaderModule', 0, 0, 0, 0, p.pipeline._fsCode) : 0;
-                    var pipeId = __nih_gpu_op(p.nid, 'createPipeline', vsId, fsId, 0, 0, '');
-                    var bufId = __nih_gpu_op(p.nid, 'createBuffer', 0, 0, 0, 0, (p.verts || []).slice(0, 3072).join(','));
-                    var cfg = p.clear.concat([0.6, 0.25, 1.0, 1.0]).join(',');
-                    __nih_gpu_op(p.nid, 'submit', pipeId, bufId, p.vcount, 0, cfg);
-                  }
-                }
-              }
-            });
-          }
-        });
+        return Promise.resolve({ name: 'Nihility wgpu Adapter', requestDevice: __gpuCreateDevice });
       }
     }
   };
@@ -5117,25 +5141,25 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
 const BOOTSTRAP_JS_COMPONENTS: &str = r##"
 (function() {
   var __shadowSeq = 0;
+  function __scopeSelectorList(selRaw, sid) {
+    return selRaw.split(',').map(function(part) {
+      var t = part.trim();
+      if (!t) return '';
+      if (t === ':host') return '[data-shadow-id="' + sid + '"]';
+      if (t.indexOf(':host(') === 0 && t.indexOf(')') > 6) {
+        var inner = t.slice(6, t.indexOf(')'));
+        var tail = t.slice(t.indexOf(')') + 1);
+        return '[data-shadow-id="' + sid + '"]' + inner + tail;
+      }
+      if (t.indexOf(':host ') === 0) return '[data-shadow-id="' + sid + '"] ' + t.slice(6);
+      return '[data-shadow-root="' + sid + '"] ' + t;
+    }).filter(Boolean).join(', ');
+  }
   function __scopeShadowCss(cssText, sid) {
     var src = String(cssText || '');
     var out = '';
     var i = 0, n = src.length, depth = 0, start = 0;
     var inStr = '', inComment = false;
-    function scopeSelectorList(selRaw) {
-      return selRaw.split(',').map(function(part) {
-        var t = part.trim();
-        if (!t) return '';
-        if (t === ':host') return '[data-shadow-id="' + sid + '"]';
-        if (t.indexOf(':host(') === 0 && t.indexOf(')') > 6) {
-          var inner = t.slice(6, t.indexOf(')'));
-          var tail = t.slice(t.indexOf(')') + 1);
-          return '[data-shadow-id="' + sid + '"]' + inner + tail;
-        }
-        if (t.indexOf(':host ') === 0) return '[data-shadow-id="' + sid + '"] ' + t.slice(6);
-        return '[data-shadow-root="' + sid + '"] ' + t;
-      }).filter(Boolean).join(', ');
-    }
     while (i < n) {
       var ch = src[i];
       if (inComment) {
@@ -5152,7 +5176,7 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
       if (ch === '{') {
         if (depth === 0) {
           var sel = src.slice(start, i).trim();
-          out += (sel.charAt(0) === '@' ? sel : scopeSelectorList(sel)) + ' {';
+          out += (sel.charAt(0) === '@' ? sel : __scopeSelectorList(sel, sid)) + ' {';
           start = i + 1;
         }
         depth++;
@@ -5169,6 +5193,17 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
       i++;
     }
     return out;
+  }
+  function __scopeAllSubtreeStyles(node, sid) {
+    if (!node || !node.children) return;
+    var ch = node.children;
+    for (var i = 0; i < ch.length; i++) {
+      if (String(ch[i].tagName || '').toUpperCase() === 'STYLE' && !ch[i].__nihScoped) {
+        ch[i].__nihScoped = true;
+        ch[i].textContent = __scopeShadowCss(ch[i].textContent, sid);
+      }
+      __scopeAllSubtreeStyles(ch[i], sid);
+    }
   }
 
   function __projectShadowSlots(hostEl, sDiv) {
@@ -5215,19 +5250,8 @@ const BOOTSTRAP_JS_COMPONENTS: &str = r##"
     sDiv.setAttribute('data-shadow-host', '1');
     sDiv.setAttribute('data-shadow-root', sid);
     hostEl.appendChild(sDiv);
-    function __scopeAllSubtreeStyles(node) {
-      if (!node || !node.children) return;
-      var ch = node.children;
-      for (var i = 0; i < ch.length; i++) {
-        if (String(ch[i].tagName || '').toUpperCase() === 'STYLE' && !ch[i].__nihScoped) {
-          ch[i].__nihScoped = true;
-          ch[i].textContent = __scopeShadowCss(ch[i].textContent, sid);
-        }
-        __scopeAllSubtreeStyles(ch[i]);
-      }
-    }
     function __syncShadowStylesAndSlots() {
-      __scopeAllSubtreeStyles(sDiv);
+      __scopeAllSubtreeStyles(sDiv, sid);
       __projectShadowSlots(hostEl, sDiv);
     }
     return {
