@@ -1,6 +1,7 @@
 use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
 use crate::dom::{Document, NodeId};
+use crate::drivers::CapturePromptKind;
 use crate::gpu::WebGlContextState;
 use crate::net::{
     check_cors, fetch_text_subresource, fetch_text_subresource_with_options, sanitize_fetch_method,
@@ -133,6 +134,11 @@ pub struct ScriptHostState {
     started_at: Instant,
     wasm_instances: Vec<WasmSlot>,
     pub mic_permission: MicPermissionState,
+    pub cam_permission: MicPermissionState,
+    pub screen_permission: MicPermissionState,
+    capture_cap_token: String,
+    rtc_track_tokens: HashMap<String, CapturePromptKind>,
+    gm_cap_tokens: HashMap<String, crate::userscripts::Userscript>,
     pub rtc_manager: RtcManager,
     pub rtc_video_nodes: HashMap<i32, NodeId>,
     pub webrtc_udp_allowed: bool,
@@ -149,6 +155,17 @@ pub struct TabScriptRuntime {
     host: Rc<RefCell<ScriptHostState>>,
 }
 
+fn random_hex_token() -> String {
+    let mut raw = [0u8; 16];
+    let _ = getrandom::fill(&mut raw);
+    let mut s = String::with_capacity(32);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 impl TabScriptRuntime {
     pub fn new(
         doc: Document,
@@ -157,6 +174,7 @@ impl TabScriptRuntime {
         cookie_jar: CookieJar,
         origin_storage: HashMap<String, String>,
     ) -> Self {
+        let capture_cap_token = random_hex_token();
         let host = Rc::new(RefCell::new(ScriptHostState {
             doc,
             current_url: current_url.clone(),
@@ -194,6 +212,11 @@ impl TabScriptRuntime {
             started_at: Instant::now(),
             wasm_instances: Vec::new(),
             mic_permission: MicPermissionState::Idle,
+            cam_permission: MicPermissionState::Idle,
+            screen_permission: MicPermissionState::Idle,
+            capture_cap_token: capture_cap_token.clone(),
+            rtc_track_tokens: HashMap::new(),
+            gm_cap_tokens: HashMap::new(),
             rtc_manager: RtcManager::new(),
             rtc_video_nodes: HashMap::new(),
             webrtc_udp_allowed: crate::doh::get_net_policy().proxy == crate::doh::ProxyMode::Direct,
@@ -215,6 +238,10 @@ impl TabScriptRuntime {
             .insert(HostBridge(host.clone()));
 
         register_natives(&mut context);
+        let init_cap_js = format!(
+            "globalThis.__nih_init_cap = {};",
+            serde_json::to_string(&capture_cap_token).unwrap_or_else(|_| "\"\"".to_string())
+        );
         for chunk in [
             BOOTSTRAP_JS_ENCODING,
             BOOTSTRAP_JS_BOM,
@@ -222,6 +249,7 @@ impl TabScriptRuntime {
             &build_nav_bootstrap_js(&current_url),
             BOOTSTRAP_JS_NET,
             BOOTSTRAP_JS_CACHE_SW,
+            &init_cap_js,
             BOOTSTRAP_JS_WEBRTC,
             BOOTSTRAP_JS_COMPONENTS,
         ] {
@@ -437,29 +465,90 @@ impl TabScriptRuntime {
     }
 
     pub fn resolve_mic_prompt(&mut self, allow: bool) -> bool {
-        let origin = {
+        self.resolve_capture_kind(CapturePromptKind::Microphone, allow)
+    }
+
+    pub fn pending_capture_prompt(&self) -> Option<(CapturePromptKind, String)> {
+        let h = self.host.borrow();
+        if let MicPermissionState::PromptPending(orig) = &h.mic_permission {
+            return Some((CapturePromptKind::Microphone, orig.clone()));
+        }
+        if let MicPermissionState::PromptPending(orig) = &h.cam_permission {
+            return Some((CapturePromptKind::Camera, orig.clone()));
+        }
+        if let MicPermissionState::PromptPending(orig) = &h.screen_permission {
+            return Some((CapturePromptKind::Screen, orig.clone()));
+        }
+        None
+    }
+
+    pub fn resolve_capture_prompt(&mut self, allow: bool) -> bool {
+        let Some((kind, _)) = self.pending_capture_prompt() else {
+            return false;
+        };
+        self.resolve_capture_kind(kind, allow)
+    }
+
+    pub fn eval_userscript(
+        &mut self,
+        script: &crate::userscripts::Userscript,
+        stored: &HashMap<String, String>,
+    ) {
+        let cap_tok = random_hex_token();
+        self.host
+            .borrow_mut()
+            .gm_cap_tokens
+            .insert(cap_tok.clone(), script.clone());
+        let wrapped = crate::userscripts::wrap_userscript_invocation(script, stored, &cap_tok);
+        self.eval_script(&wrapped);
+    }
+
+    pub fn resolve_capture_kind(&mut self, kind: CapturePromptKind, allow: bool) -> bool {
+        let (matched, cap_tok) = {
             let mut h = self.host.borrow_mut();
-            let o = match &h.mic_permission {
+            let cap = h.capture_cap_token.clone();
+            let slot = match kind {
+                CapturePromptKind::Microphone => &mut h.mic_permission,
+                CapturePromptKind::Camera => &mut h.cam_permission,
+                CapturePromptKind::Screen => &mut h.screen_permission,
+            };
+            let o = match slot {
                 MicPermissionState::PromptPending(orig) => orig.clone(),
                 _ => return false,
             };
-            if allow {
-                h.mic_permission = MicPermissionState::Granted(o.clone());
-                if h.rtc_manager.mic.is_none() {
-                    h.rtc_manager.mic = Some(MicCaptureHandle::start_or_silent());
-                }
+            *slot = if allow {
+                MicPermissionState::Granted(o)
             } else {
-                h.mic_permission = MicPermissionState::Denied(o.clone());
+                MicPermissionState::Denied(o)
+            };
+            if allow {
+                match kind {
+                    CapturePromptKind::Microphone => {
+                        if h.rtc_manager.mic.is_none() {
+                            h.rtc_manager.mic = Some(MicCaptureHandle::start_or_silent());
+                        }
+                    }
+                    CapturePromptKind::Camera | CapturePromptKind::Screen => {
+                        h.rtc_manager.video_source = Some(kind);
+                    }
+                }
             }
-            o
+            (true, cap)
         };
-        let _ = origin;
-        let code = if allow {
-            "if (globalThis.__nih_resolve_mic) globalThis.__nih_resolve_mic(true);"
-        } else {
-            "if (globalThis.__nih_resolve_mic) globalThis.__nih_resolve_mic(false);"
+        if !matched {
+            return false;
+        }
+        let kind_str = match kind {
+            CapturePromptKind::Microphone => "mic",
+            CapturePromptKind::Camera => "cam",
+            CapturePromptKind::Screen => "screen",
         };
-        self.eval_script(code);
+        let flag = if allow { "true" } else { "false" };
+        let cap_json = serde_json::to_string(&cap_tok).unwrap_or_else(|_| "\"\"".to_string());
+        let code = format!(
+            "if (globalThis.__nih_resolve_capture) globalThis.__nih_resolve_capture({cap_json}, '{kind_str}', {flag});"
+        );
+        self.eval_script(&code);
         self.take_dirty()
     }
 
@@ -813,9 +902,15 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
         ("__nih_mic_request", 0, native_mic_request),
+        ("__nih_capture_request", 1, native_capture_request),
+        ("__nih_claim_track", 2, native_claim_track),
+        ("__nih_stop_capture", 2, native_stop_capture),
+        ("__nih_cancel_capture", 2, native_cancel_capture),
+        ("__nih_gm_set", 3, native_gm_set),
+        ("__nih_gm_xhr", 3, native_gm_xhr),
         ("__nih_rtc_create", 1, native_rtc_create),
         ("__nih_rtc_create_dc", 2, native_rtc_create_dc),
-        ("__nih_rtc_add_track", 2, native_rtc_add_track),
+        ("__nih_rtc_add_track", 3, native_rtc_add_track),
         ("__nih_rtc_bind_video", 2, native_rtc_bind_video),
         ("__nih_rtc_create_offer", 1, native_rtc_create_offer),
         ("__nih_rtc_accept_offer", 2, native_rtc_accept_offer),
@@ -2249,18 +2344,155 @@ fn native_canvas_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     })
 }
 
-fn native_mic_request(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn check_or_prompt_capture(ctx: &mut Context, kind: CapturePromptKind) -> JsResult<JsValue> {
     with_bridge(ctx, |h| {
         let origin = h.current_url.origin().ascii_serialization();
-        match &h.mic_permission {
+        let slot = match kind {
+            CapturePromptKind::Microphone => &mut h.mic_permission,
+            CapturePromptKind::Camera => &mut h.cam_permission,
+            CapturePromptKind::Screen => &mut h.screen_permission,
+        };
+        match slot {
             MicPermissionState::Granted(o) if o == &origin => Ok(js_string!("granted").into()),
             MicPermissionState::Denied(o) if o == &origin => Ok(js_string!("denied").into()),
             _ => {
-                h.mic_permission = MicPermissionState::PromptPending(origin);
+                *slot = MicPermissionState::PromptPending(origin);
                 Ok(js_string!("pending").into())
             }
         }
     })
+}
+
+fn native_mic_request(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_or_prompt_capture(ctx, CapturePromptKind::Microphone)
+}
+
+fn parse_capture_kind_str(raw: &str) -> CapturePromptKind {
+    match raw {
+        "cam" | "camera" | "video" => CapturePromptKind::Camera,
+        "screen" | "display" => CapturePromptKind::Screen,
+        _ => CapturePromptKind::Microphone,
+    }
+}
+
+fn native_capture_request(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = arg_str(args, 0, ctx).unwrap_or_else(|_| "mic".to_string());
+    check_or_prompt_capture(ctx, parse_capture_kind_str(&raw))
+}
+
+fn native_claim_track(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let kind_raw = arg_str(args, 1, ctx)?;
+    let kind = parse_capture_kind_str(&kind_raw);
+    with_bridge(ctx, |h| {
+        if cap_tok != h.capture_cap_token {
+            return Ok(js_string!("").into());
+        }
+        let origin = h.current_url.origin().ascii_serialization();
+        let granted = match kind {
+            CapturePromptKind::Microphone => matches!(&h.mic_permission, MicPermissionState::Granted(o) if o == &origin),
+            CapturePromptKind::Camera => matches!(&h.cam_permission, MicPermissionState::Granted(o) if o == &origin),
+            CapturePromptKind::Screen => matches!(&h.screen_permission, MicPermissionState::Granted(o) if o == &origin),
+        };
+        if !granted {
+            return Ok(js_string!("").into());
+        }
+        let t_tok = random_hex_token();
+        h.rtc_track_tokens.insert(t_tok.clone(), kind);
+        Ok(js_string!(t_tok.as_str()).into())
+    })
+}
+
+fn native_stop_capture(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let kind_raw = arg_str(args, 0, ctx).unwrap_or_default();
+    let track_tok = arg_str(args, 1, ctx).unwrap_or_default();
+    with_bridge(ctx, |h| {
+        if let Some(kind) = h.rtc_track_tokens.remove(&track_tok) {
+            let still_has_kind = h.rtc_track_tokens.values().any(|&k| k == kind);
+            if !still_has_kind {
+                h.rtc_manager.stop_capture_kind(kind);
+            }
+        } else {
+            let kind = parse_capture_kind_str(&kind_raw);
+            if h.rtc_track_tokens.is_empty() {
+                h.rtc_manager.stop_capture_kind(kind);
+            }
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_cancel_capture(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let kind_raw = arg_str(args, 1, ctx)?;
+    let kind = parse_capture_kind_str(&kind_raw);
+    with_bridge(ctx, |h| {
+        if cap_tok == h.capture_cap_token {
+            let slot = match kind {
+                CapturePromptKind::Microphone => &mut h.mic_permission,
+                CapturePromptKind::Camera => &mut h.cam_permission,
+                CapturePromptKind::Screen => &mut h.screen_permission,
+            };
+            if matches!(slot, MicPermissionState::PromptPending(_)) {
+                *slot = MicPermissionState::Idle;
+            }
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_gm_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let key = arg_str(args, 1, ctx)?;
+    let val = arg_str(args, 2, ctx)?;
+    let script_id = with_bridge(ctx, |h| {
+        let Some(us) = h.gm_cap_tokens.get(&cap_tok) else {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: Invalid userscript GM_setValue token")
+                .into());
+        };
+        if !us.has_grant("GM_setValue") {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: Userscript lacks @grant GM_setValue")
+                .into());
+        }
+        Ok(us.id.clone())
+    })?;
+    if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+        let _ = reg.set_gm_value(&script_id, &key, &val);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_gm_xhr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let cap_tok = arg_str(args, 0, ctx)?;
+    let method = sanitize_fetch_method(&arg_str(args, 1, ctx).unwrap_or_else(|_| "GET".to_string()))
+        .map_err(|e| JsNativeError::error().with_message(e))?;
+    let target_raw = arg_str(args, 2, ctx)?;
+    let (base_url, target_url, policy, jar) = with_bridge(ctx, |h| {
+        let Some(us) = h.gm_cap_tokens.get(&cap_tok).cloned() else {
+            return Err(JsNativeError::error()
+                .with_message("SecurityError: Invalid userscript GM_xmlhttpRequest token")
+                .into());
+        };
+        let target_url = crate::userscripts::validate_gm_xhr_target(&us, &h.policy, &target_raw)
+            .map_err(|e| JsNativeError::error().with_message(e))?;
+        Ok((h.current_url.clone(), target_url, h.policy.clone(), h.cookie_jar.clone()))
+    })?;
+    match fetch_text_subresource_with_options(
+        &base_url,
+        &target_url,
+        &policy,
+        &jar,
+        "xhr",
+        &method,
+        &[],
+        None,
+    ) {
+        Ok(Ok(res)) => Ok(js_string!(res.body.as_str()).into()),
+        Ok(Err((_, reason))) => Err(JsNativeError::error().with_message(reason.to_string()).into()),
+        Err(e) => Err(JsNativeError::error().with_message(e).into()),
+    }
 }
 
 fn native_rtc_create(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -2280,9 +2512,41 @@ fn native_rtc_create(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 fn native_rtc_add_track(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
     let kind = arg_str(args, 1, ctx).unwrap_or_else(|_| "audio".to_string());
+    let track_tok = arg_str(args, 2, ctx).unwrap_or_default();
     with_bridge(ctx, |h| {
+        let origin = h.current_url.origin().ascii_serialization();
+        let token_kind = h.rtc_track_tokens.get(&track_tok).copied();
         if kind.eq_ignore_ascii_case("audio") {
+            let mic_granted =
+                matches!(&h.mic_permission, MicPermissionState::Granted(o) if o == &origin);
+            if !mic_granted || token_kind != Some(CapturePromptKind::Microphone) {
+                return Err(JsNativeError::error()
+                    .with_message("NotAllowedError: Microphone permission required before addTrack(audio)")
+                    .into());
+            }
             match h.rtc_manager.enable_audio_track(peer_id) {
+                Ok(()) => Ok(JsValue::new(true)),
+                Err(e) => Err(JsNativeError::error().with_message(e).into()),
+            }
+        } else if kind.eq_ignore_ascii_case("video") {
+            let source = match token_kind {
+                Some(CapturePromptKind::Camera)
+                    if matches!(&h.cam_permission, MicPermissionState::Granted(o) if o == &origin) =>
+                {
+                    CapturePromptKind::Camera
+                }
+                Some(CapturePromptKind::Screen)
+                    if matches!(&h.screen_permission, MicPermissionState::Granted(o) if o == &origin) =>
+                {
+                    CapturePromptKind::Screen
+                }
+                _ => {
+                    return Err(JsNativeError::error()
+                        .with_message("NotAllowedError: Camera or screen share permission token required before addTrack(video)")
+                        .into());
+                }
+            };
+            match h.rtc_manager.enable_video_track(peer_id, source) {
                 Ok(()) => Ok(JsValue::new(true)),
                 Err(e) => Err(JsNativeError::error().with_message(e).into()),
             }
@@ -3567,7 +3831,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   };
 
   globalThis.navigator = {
-    userAgent: 'Nihility/2.1 (Private; Rust)',
+    userAgent: 'Nihility/2.2 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -4088,35 +4352,123 @@ const BOOTSTRAP_JS_CACHE_SW: &str = r##"
 
 const BOOTSTRAP_JS_WEBRTC: &str = r##"
 (function() {
-  var __pendingMicWaiters = [];
+  var __cap = globalThis.__nih_init_cap || '';
+  try { delete globalThis.__nih_init_cap; } catch (_e) {}
+  var __pendingWaiters = { mic: [], cam: [], screen: [] };
   var __peers = {};
+
+  function __makeSingleTrack(jsKind, capKind) {
+    var tok = (typeof __nih_claim_track === 'function') ? __nih_claim_track(__cap, capKind) : '';
+    return {
+      kind: jsKind,
+      _tok: tok,
+      enabled: true,
+      stop: function() {
+        this.enabled = false;
+        if (typeof __nih_stop_capture === 'function') __nih_stop_capture(capKind, this._tok);
+      }
+    };
+  }
+
+  function __makeTracks(wantAudio, wantVideo, videoCapKind) {
+    var list = [];
+    if (wantAudio) list.push(__makeSingleTrack('audio', 'mic'));
+    if (wantVideo) list.push(__makeSingleTrack('video', videoCapKind || 'cam'));
+    return list;
+  }
 
   globalThis.MediaStream = function(tracks) {
     this.id = 'nih-stream-' + Math.floor(Math.random() * 1e6);
-    this._tracks = Array.isArray(tracks) ? tracks.slice() : [{ kind: 'audio', enabled: true, stop: function() { this.enabled = false; } }];
+    this._tracks = Array.isArray(tracks) ? tracks.slice() : [];
     this.getTracks = function() { return this._tracks.slice(); };
     this.getAudioTracks = function() { return this._tracks.filter(function(t) { return t.kind === 'audio'; }); };
+    this.getVideoTracks = function() { return this._tracks.filter(function(t) { return t.kind === 'video'; }); };
   };
 
-  globalThis.__nih_resolve_mic = function(allowed) {
-    var waiters = __pendingMicWaiters.splice(0, __pendingMicWaiters.length);
-    for (var i = 0; i < waiters.length; i++) {
-      if (allowed) waiters[i].resolve(new globalThis.MediaStream());
-      else waiters[i].reject(new Error('NotAllowedError: Microphone permission denied by user'));
+  globalThis.__nih_resolve_capture = function(tok, kind, allowed) {
+    if (tok !== __cap) return;
+    var list = __pendingWaiters[kind] || [];
+    __pendingWaiters[kind] = [];
+    for (var i = 0; i < list.length; i++) {
+      var w = list[i];
+      if (!allowed) {
+        if (w.paired) {
+          if (w.paired.failed) continue;
+          w.paired.failed = true;
+          var sib = (kind === 'mic') ? 'cam' : 'mic';
+          __pendingWaiters[sib] = __pendingWaiters[sib].filter(function(x) { return x.paired !== w.paired; });
+          if (typeof __nih_cancel_capture === 'function') __nih_cancel_capture(__cap, sib);
+        }
+        w.reject(new Error('NotAllowedError: ' + kind + ' permission denied by user'));
+        continue;
+      }
+      if (w.paired) {
+        if (w.paired.failed) continue;
+        w.paired.pending--;
+        if (w.paired.pending <= 0) w.resolve(new globalThis.MediaStream(__makeTracks(w.wantAudio, w.wantVideo, 'cam')));
+      } else {
+        w.resolve(new globalThis.MediaStream(__makeTracks(kind === 'mic', kind === 'cam' || kind === 'screen', kind)));
+      }
     }
   };
+
+  function __requestSingleCapture(kind, wantAudio, wantVideo, paired) {
+    var status = (typeof __nih_capture_request === 'function') ? __nih_capture_request(kind) : __nih_mic_request();
+    if (status === 'granted') return { immediate: true, ok: true, kind: kind };
+    if (status === 'denied') return { immediate: true, ok: false, kind: kind };
+    return { immediate: false, kind: kind, wantAudio: wantAudio, wantVideo: wantVideo, paired: paired };
+  }
 
   if (globalThis.navigator) {
     globalThis.navigator.mediaDevices = {
       getUserMedia: function(constraints) {
-        if (!constraints || !constraints.audio) {
-          return Promise.reject(new Error('NotSupportedError: only audio capture supported'));
+        var wantAudio = !!(constraints && constraints.audio);
+        var wantVideo = !!(constraints && constraints.video);
+        if (!wantAudio && !wantVideo) {
+          return Promise.reject(new Error('TypeError: audio or video constraint required'));
         }
-        var status = __nih_mic_request();
-        if (status === 'granted') return Promise.resolve(new globalThis.MediaStream());
-        if (status === 'denied') return Promise.reject(new Error('NotAllowedError: Microphone permission denied'));
+        var paired = (wantAudio && wantVideo) ? { pending: 0, failed: false } : null;
+        var checks = [];
+        if (wantAudio) {
+          var ac = __requestSingleCapture('mic', wantAudio, wantVideo, paired);
+          if (ac.immediate && !ac.ok) return Promise.reject(new Error('NotAllowedError: Microphone permission denied'));
+          checks.push(ac);
+        }
+        if (wantVideo) {
+          var vc = __requestSingleCapture('cam', wantAudio, wantVideo, paired);
+          if (vc.immediate && !vc.ok) {
+            if (checks.length && !checks[0].immediate && typeof __nih_cancel_capture === 'function') {
+              __nih_cancel_capture(__cap, checks[0].kind);
+            }
+            return Promise.reject(new Error('NotAllowedError: Camera permission denied'));
+          }
+          checks.push(vc);
+        }
+        var pendingList = checks.filter(function(c) { return !c.immediate; });
+        if (pendingList.length === 0) {
+          return Promise.resolve(new globalThis.MediaStream(__makeTracks(wantAudio, wantVideo, 'cam')));
+        }
+        if (paired) paired.pending = pendingList.length;
         return new Promise(function(resolve, reject) {
-          __pendingMicWaiters.push({ resolve: resolve, reject: reject });
+          for (var j = 0; j < pendingList.length; j++) {
+            __pendingWaiters[pendingList[j].kind].push({
+              resolve: resolve,
+              reject: reject,
+              wantAudio: wantAudio,
+              wantVideo: wantVideo,
+              paired: paired
+            });
+          }
+        });
+      },
+      getDisplayMedia: function(_constraints) {
+        var req = __requestSingleCapture('screen', false, true, null);
+        if (req.immediate) {
+          if (req.ok) return Promise.resolve(new globalThis.MediaStream(__makeTracks(false, true, 'screen')));
+          return Promise.reject(new Error('NotAllowedError: Screen share permission denied'));
+        }
+        return new Promise(function(resolve, reject) {
+          __pendingWaiters.screen.push({ resolve: resolve, reject: reject, wantAudio: false, wantVideo: true, paired: null });
         });
       }
     };
@@ -4198,7 +4550,8 @@ const BOOTSTRAP_JS_WEBRTC: &str = r##"
     };
     pc.addTrack = function(track, stream) {
       var kind = (track && track.kind) ? String(track.kind) : 'audio';
-      if (typeof __nih_rtc_add_track === 'function') __nih_rtc_add_track(pid, kind);
+      var ttok = (track && track._tok) ? String(track._tok) : '';
+      if (typeof __nih_rtc_add_track === 'function') __nih_rtc_add_track(pid, kind, ttok);
       return { track: track || null, stream: stream || null };
     };
     pc.getRemoteStream = function() { return { _peerId: pid, getTracks: function() { return []; } }; };
@@ -5094,6 +5447,53 @@ mod tests {
             "unexpected WebRTC logs: {:?}",
             h2.console_logs
         );
+
+        // Camera & Screen share gating + video m=video SDP TX
+        let mut rt3 = mk_runtime("<html><body></body></html>");
+        rt3.eval_script(
+            r#"
+            globalThis.__camStatus = 'wait';
+            navigator.mediaDevices.getDisplayMedia({ video: true }).then(function(stream) {
+              var pc = new RTCPeerConnection();
+              var vTracks = stream.getVideoTracks();
+              pc.addTrack(vTracks[0], stream);
+              pc.createOffer().then(function(o) {
+                globalThis.__camStatus = (o.sdp.indexOf('m=video') >= 0) ? 'video-ok:' + vTracks.length : 'no-mvideo';
+              });
+            }, function() { globalThis.__camStatus = 'denied'; });
+            "#,
+        );
+        assert!(matches!(
+            rt3.pending_capture_prompt(),
+            Some((CapturePromptKind::Screen, _))
+        ));
+        rt3.resolve_capture_prompt(true);
+        rt3.eval_script("console.log('10c=' + globalThis.__camStatus);");
+        assert!(rt3
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "10c=video-ok:1"));
+
+        // Verify forged page calls cannot self-approve capture or forge addTrack/GM tokens.
+        rt3.eval_script(
+            r#"
+            globalThis.__forgedErr = false;
+            try { __nih_resolve_capture('forged', 'cam', true); } catch (_e) {}
+            try { new RTCPeerConnection().addTrack({ kind: 'audio', _tok: 'fake' }); }
+            catch (_e2) { globalThis.__forgedErr = true; }
+            try { __nih_gm_set('forged-tok', 'k', 'v'); globalThis.__forgedErr = false; }
+            catch (_e3) {}
+            console.log('sec=' + globalThis.__forgedErr);
+            "#,
+        );
+        assert!(rt3
+            .host()
+            .borrow()
+            .console_logs
+            .iter()
+            .any(|l| l.message == "sec=true"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::doh::{get_net_policy, resolve_ips_checked};
+use crate::drivers::{capture_video_frame, CapturePromptKind, H264EncoderSession};
 use crate::media::LiveVideoDecoder;
 use crate::paint::RgbaSprite;
 use crate::shield::is_private_or_loopback_host;
@@ -334,8 +335,11 @@ pub struct RtcPeer {
     pub queued_channels: Vec<(i32, String)>,
     pub queued_candidates: Vec<String>,
     pub wants_audio_tx: bool,
+    pub wants_video_tx: bool,
     pub audio_mid: Option<Mid>,
+    pub video_mid: Option<Mid>,
     pub media_tx_samples: u64,
+    pub video_tx_ticks: u64,
     pub channels: HashMap<i32, ChannelId>,
     pub channel_ids_rev: HashMap<ChannelId, (i32, String)>,
     pub next_ch_id: i32,
@@ -394,8 +398,11 @@ impl RtcPeer {
             queued_channels: Vec::new(),
             queued_candidates,
             wants_audio_tx: false,
+            wants_video_tx: false,
             audio_mid: None,
+            video_mid: None,
             media_tx_samples: 0,
+            video_tx_ticks: 0,
             channels: HashMap::new(),
             channel_ids_rev: HashMap::new(),
             next_ch_id: 1,
@@ -409,6 +416,7 @@ impl RtcPeer {
         peer_id: i32,
         now: Instant,
         mic_frames: &[Vec<u8>],
+        video_packet: Option<&[u8]>,
         events: &mut Vec<RtcJsEvent>,
     ) {
         for cand_sdp in self.queued_candidates.drain(..) {
@@ -455,6 +463,24 @@ impl RtcPeer {
                         }
                         self.media_tx_samples = self.media_tx_samples.saturating_add(960);
                     }
+                }
+            }
+        }
+        if let (Some(mid), Some(v_pkt)) = (self.video_mid, video_packet) {
+            let pt_opt = self.rtc.writer(mid).and_then(|w| {
+                w.payload_params()
+                    .find(|p| p.spec().codec == Codec::H264)
+                    .map(|p| p.pt())
+            });
+            if let Some(pt) = pt_opt {
+                let mt = MediaTime::new(self.video_tx_ticks, Frequency::NINETY_KHZ);
+                if self
+                    .rtc
+                    .writer(mid)
+                    .and_then(|w| w.write(pt, now, mt, v_pkt.to_vec()).ok())
+                    .is_some()
+                {
+                    self.video_tx_ticks = self.video_tx_ticks.saturating_add(9_000);
                 }
             }
         }
@@ -514,6 +540,8 @@ impl RtcPeer {
                     Event::MediaAdded(added) => {
                         if added.kind == MediaKind::Audio && self.audio_mid.is_none() {
                             self.audio_mid = Some(added.mid);
+                        } else if added.kind == MediaKind::Video && self.video_mid.is_none() {
+                            self.video_mid = Some(added.mid);
                         }
                     }
                     Event::MediaData(md) if !md.data.is_empty() => match md.params.spec().codec {
@@ -555,6 +583,10 @@ pub struct RtcManager {
     pub peers: HashMap<i32, RtcPeer>,
     next_peer_id: i32,
     pub mic: Option<MicCaptureHandle>,
+    pub video_source: Option<CapturePromptKind>,
+    h264_encoder: H264EncoderSession,
+    last_video_tx: Instant,
+    video_tick: u32,
 }
 
 impl Default for RtcManager {
@@ -569,6 +601,10 @@ impl RtcManager {
             peers: HashMap::new(),
             next_peer_id: 1,
             mic: None,
+            video_source: None,
+            h264_encoder: H264EncoderSession::new(),
+            last_video_tx: Instant::now(),
+            video_tick: 0,
         }
     }
 
@@ -607,6 +643,20 @@ impl RtcManager {
         Ok(())
     }
 
+    pub fn enable_video_track(
+        &mut self,
+        peer_id: i32,
+        source: CapturePromptKind,
+    ) -> Result<(), String> {
+        let peer = self
+            .peers
+            .get_mut(&peer_id)
+            .ok_or_else(|| "Unknown peer connection".to_string())?;
+        peer.wants_video_tx = true;
+        self.video_source = Some(source);
+        Ok(())
+    }
+
     pub fn create_data_channel(&mut self, peer_id: i32, label: &str) -> Result<i32, String> {
         let peer = self
             .peers
@@ -641,6 +691,10 @@ impl RtcManager {
         if peer.wants_audio_tx && peer.audio_mid.is_none() {
             let mid = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
             peer.audio_mid = Some(mid);
+        }
+        if peer.wants_video_tx && peer.video_mid.is_none() {
+            let mid = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+            peer.video_mid = Some(mid);
         }
         let (offer, pending) = change
             .apply()
@@ -737,15 +791,47 @@ impl RtcManager {
         self.peers.remove(&peer_id);
     }
 
+    pub fn stop_capture_kind(&mut self, kind: CapturePromptKind) {
+        match kind {
+            CapturePromptKind::Microphone => {
+                self.mic = None;
+                for peer in self.peers.values_mut() {
+                    peer.wants_audio_tx = false;
+                }
+            }
+            CapturePromptKind::Camera | CapturePromptKind::Screen => {
+                if self.video_source == Some(kind) {
+                    self.video_source = None;
+                }
+                for peer in self.peers.values_mut() {
+                    peer.wants_video_tx = false;
+                }
+            }
+        }
+    }
+
     pub fn poll_all(&mut self, now: Instant) -> Vec<RtcJsEvent> {
         let mic_frames = self
             .mic
             .as_ref()
             .map(|mic| mic.drain_encoded_frames())
             .unwrap_or_default();
+        let has_video_tx = self.peers.values().any(|p| p.video_mid.is_some());
+        let video_pkt = if let (Some(src), true) = (self.video_source, has_video_tx) {
+            if now.duration_since(self.last_video_tx) >= Duration::from_millis(100) {
+                self.last_video_tx = now;
+                self.video_tick = self.video_tick.wrapping_add(1);
+                let frame = capture_video_frame(src, None, self.video_tick);
+                Some(self.h264_encoder.encode(&frame))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut events = Vec::new();
         for (&peer_id, peer) in &mut self.peers {
-            peer.poll_once(peer_id, now, &mic_frames, &mut events);
+            peer.poll_once(peer_id, now, &mic_frames, video_pkt.as_deref(), &mut events);
         }
         events
     }
@@ -877,7 +963,9 @@ mod tests {
         let pid = mgr.create_peer(&public, true, &[]).unwrap();
         assert!(mgr.peers[&pid].local_addr.is_some());
         mgr.enable_audio_track(pid).unwrap();
+        mgr.enable_video_track(pid, CapturePromptKind::Screen).unwrap();
         let audio_sdp = mgr.create_offer_sdp(pid).unwrap();
         assert!(audio_sdp.contains("m=audio"));
+        assert!(audio_sdp.contains("m=video"));
     }
 }

@@ -4,7 +4,8 @@ use crate::downloads::{
     infer_download_filename, should_offer_download, PendingDownload, MAX_DOWNLOAD_BYTES,
 };
 use crate::shield::{
-    is_loopback_host, is_private_or_loopback_host, BlockReason, ShieldPolicy, ShieldState,
+    is_loopback_host, is_private_or_loopback_host, BlockReason, ResourceKind, ShieldPolicy,
+    ShieldState,
 };
 use std::io::Read;
 use std::path::Path;
@@ -416,7 +417,13 @@ pub fn fetch_text_subresource_with_options(
         policy: policy.clone(),
         ..Default::default()
     };
-    if let Err(reason) = checker.check_url(target_url) {
+    let res_kind = match kind_label {
+        "script" | "module" | "worker" => ResourceKind::Script,
+        "stylesheet" | "css" => ResourceKind::Stylesheet,
+        "fetch" | "xhr" => ResourceKind::Xhr,
+        _ => ResourceKind::Other,
+    };
+    if let Err(reason) = checker.check_request_with_origin(Some(base_url), target_url, res_kind, true) {
         return Ok(Err((target_url.clone(), reason)));
     }
     match target_url.scheme() {
@@ -603,7 +610,9 @@ fn preflight_subresource(
         policy: policy.clone(),
         ..Default::default()
     };
-    if let Err(reason) = checker.check_url(target_url) {
+    if let Err(reason) =
+        checker.check_request_with_origin(Some(base_url), target_url, ResourceKind::Image, true)
+    {
         return Err((target_url.clone(), reason));
     }
     Ok(checker)
@@ -1270,7 +1279,7 @@ fn fetch_http_bytes_with_range(
                     "PATCH" => agent.patch(current_url.as_str()),
                     _ => agent.post(current_url.as_str()),
                 }
-                .header("User-Agent", "Nihility/2.1 (Private; Rust)")
+                .header("User-Agent", "Nihility/2.2 (Private; Rust)")
                 .header("Accept", accept_header);
                 if !has_custom_ct {
                     req = req.header("Content-Type", "application/x-www-form-urlencoded");
@@ -1291,7 +1300,7 @@ fn fetch_http_bytes_with_range(
                     "OPTIONS" => agent.options(current_url.as_str()),
                     _ => agent.get(current_url.as_str()),
                 }
-                .header("User-Agent", "Nihility/2.1 (Private; Rust)")
+                .header("User-Agent", "Nihility/2.2 (Private; Rust)")
                 .header("Accept", accept_header);
                 for (k, v) in &active_headers {
                     req = req.header(k.as_str(), v.as_str());
@@ -1546,7 +1555,7 @@ const NIHILITY_HOME_HTML: &str = r##"<!doctype html>
       <polygon points="32,12 46,32 32,52 18,32" fill="#7c5cff"/>
       <circle cx="32" cy="32" r="6" fill="#0e1017"/>
     </svg>
-    <p class="badge">NIHILITY ENGINE v2.1 • ZERO LOGS • ZERO ADS • DoH + TOR READY</p>
+    <p class="badge">NIHILITY ENGINE v2.2 • ZERO LOGS • ZERO ADS • DoH + TOR + READER READY</p>
     <h1>Welcome to Nihility</h1>
     <p class="lead">Lightweight pure-Rust browser with encrypted DoH DNS, Tor SOCKS5h routing, wgpu/Naga WebGL shaders, live WebRTC audio/video, streaming media, vector PDF export, WebAssembly limits, DevTools inspector, and Chrome/Brave/Edge/Bitwarden/KeePassXC import.</p>
 

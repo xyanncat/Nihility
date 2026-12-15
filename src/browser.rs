@@ -1,9 +1,10 @@
 use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry, PageTimings, ScriptSourceInfo};
-use crate::dom::{parse_html, Document, NodeId, ScriptSource};
+use crate::dom::{distill_reader_html, parse_html, Document, NodeId, ScriptSource};
 use crate::downloads::{
     default_downloads_dir, write_confirmed_download, PendingDownload,
 };
+use crate::drivers::CapturePromptKind;
 use crate::forms::{FormControlKind, FormMethod, FormState};
 use crate::image_cache::{
     decode_animated_image_bytes, AnimatedSprite, ImageCache, MAX_IMAGE_BYTES,
@@ -139,6 +140,8 @@ pub struct TabState {
     pub page_title: String,
     pub status_text: String,
     pub doc: Document,
+    pub raw_doc: Option<Document>,
+    pub reader_mode: bool,
     pub styles: StyleTree,
     pub layout: LayoutOutput,
     pub page_images: HashMap<String, Arc<RgbaSprite>>,
@@ -178,6 +181,8 @@ impl TabState {
             page_title: "Nihility".to_string(),
             status_text: String::new(),
             doc: empty_doc,
+            raw_doc: None,
+            reader_mode: false,
             styles: empty_styles,
             layout: LayoutOutput::empty(),
             page_images: HashMap::new(),
@@ -216,6 +221,28 @@ impl TabState {
             MicPermissionState::PromptPending(origin) => Some(origin.clone()),
             _ => None,
         }
+    }
+
+    pub fn pending_capture_prompt(&self) -> Option<(CapturePromptKind, String)> {
+        self.script.as_ref()?.pending_capture_prompt()
+    }
+
+    pub fn active_capture_badges(&self) -> Vec<&'static str> {
+        let Some(rt) = self.script.as_ref() else {
+            return Vec::new();
+        };
+        let h = rt.host().borrow();
+        let mut badges = Vec::new();
+        if matches!(h.mic_permission, MicPermissionState::Granted(_)) {
+            badges.push(CapturePromptKind::Microphone.active_badge());
+        }
+        if matches!(h.cam_permission, MicPermissionState::Granted(_)) {
+            badges.push(CapturePromptKind::Camera.active_badge());
+        }
+        if matches!(h.screen_permission, MicPermissionState::Granted(_)) {
+            badges.push(CapturePromptKind::Screen.active_badge());
+        }
+        badges
     }
 
     pub fn is_mic_active(&self) -> bool {
@@ -260,6 +287,7 @@ pub struct BrowserState {
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub shield: ShieldState,
+    pub dark_mode: bool,
     pub bookmarks: Vec<Bookmark>,
     pub vault: Vec<VaultEntry>,
     pub vault_reveal_passwords: bool,
@@ -282,6 +310,7 @@ impl BrowserState {
             tabs: vec![TabState::new(1, initial_url)],
             active_tab: 0,
             shield: ShieldState::new(),
+            dark_mode: false,
             bookmarks: Vec::new(),
             vault: Vec::new(),
             vault_reveal_passwords: false,
@@ -519,18 +548,21 @@ impl BrowserState {
         let Ok(url) = target else {
             return;
         };
-        if let Err(reason) = self.shield.check_viewport_navigation(&base_url, &url) {
-            let tab_idx = self.active_tab;
-            self.cancel_pending_requests(tab_idx);
-            self.apply_outcome_to_tab(
-                tab_idx,
-                Ok(FetchOutcome::Blocked { url, reason }),
-                false,
-                None,
-                fonts,
-                viewport_w,
-            );
-            return;
+        let is_reader_exit = self.active().reader_mode && url.as_str() == "nihility://toggle-reader";
+        if !is_reader_exit {
+            if let Err(reason) = self.shield.check_viewport_navigation(&base_url, &url) {
+                let tab_idx = self.active_tab;
+                self.cancel_pending_requests(tab_idx);
+                self.apply_outcome_to_tab(
+                    tab_idx,
+                    Ok(FetchOutcome::Blocked { url, reason }),
+                    false,
+                    None,
+                    fonts,
+                    viewport_w,
+                );
+                return;
+            }
         }
         let is_same_site = base_url.origin() == url.origin();
         self.navigate_with_target(
@@ -1077,8 +1109,99 @@ impl BrowserState {
                                     let mut h = rt.host().borrow_mut();
                                     h.rtc_manager.peers.clear();
                                     h.rtc_manager.mic = None;
+                                    h.rtc_manager.video_source = None;
+                                    h.rtc_video_nodes.clear();
                                 }
                             }
+                        }
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "toggle-dark" => {
+                        self.toggle_dark_mode(fonts, viewport_w, 800.0);
+                        if self.tabs[tab_idx].current_url.as_str() == "about:shield" {
+                            let target = Url::parse("about:shield").unwrap();
+                            if let Some(outcome) = self.render_internal_about(&target) {
+                                self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                            }
+                        }
+                    }
+                    "toggle-reader" => {
+                        self.toggle_reader_mode(fonts, viewport_w, 800.0);
+                    }
+                    "import-filterlist" => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Load EasyList / uBlock Filterlist (.txt)")
+                            .add_filter("Filterlist", &["txt"])
+                            .pick_file()
+                        {
+                            if let Ok(bytes) = crate::net::read_file_bounded(&path, 8 * 1024 * 1024) {
+                                let txt = String::from_utf8_lossy(&bytes);
+                                let added = crate::shield::load_custom_filterlist_text(&txt);
+                                self.import_notes = vec![format!(
+                                    "Loaded {added} filter rules from {}.",
+                                    path.display()
+                                )];
+                            }
+                        }
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "reset-filterlist" => {
+                        crate::shield::reset_filterlist_defaults();
+                        self.import_notes = vec!["Reset ad/tracker filterlist to defaults.".to_string()];
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "import-userscript" => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Install Userscript (.user.js)")
+                            .add_filter("Userscript", &["js"])
+                            .pick_file()
+                        {
+                            if let Ok(bytes) = crate::net::read_file_bounded(
+                                &path,
+                                crate::userscripts::MAX_USERSCRIPT_BYTES,
+                            ) {
+                                let src = String::from_utf8_lossy(&bytes);
+                                if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+                                    match reg.add_from_source(&src) {
+                                        Ok(id) => self.import_notes = vec![format!("Installed userscript {id} from {}.", path.display())],
+                                        Err(e) => self.import_notes = vec![format!("Userscript rejected: {e}")],
+                                    }
+                                }
+                            }
+                        }
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "toggle-userscript" => {
+                        let id = extract_form_query_param(url.query(), "id");
+                        if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+                            reg.toggle(id.as_str());
+                        }
+                        let target = Url::parse("about:shield").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "remove-userscript" => {
+                        let id = extract_form_query_param(url.query(), "id");
+                        if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+                            reg.remove(id.as_str());
                         }
                         let target = Url::parse("about:shield").unwrap();
                         self.tabs[tab_idx].current_url = target.clone();
@@ -1104,10 +1227,16 @@ impl BrowserState {
                             tab.web_fonts.clear();
                             tab.script = None;
                             tab.doc = parse_html("");
+                            tab.raw_doc = None;
+                            tab.reader_mode = false;
                             tab.forms.reset();
                             tab.focused_link = None;
                             tab.pending_download = None;
                         }
+                        if let Ok(mut reg) = crate::userscripts::global_userscript_registry().write() {
+                            reg.storage.clear();
+                        }
+                        crate::shield::reset_filterlist_defaults();
                         self.image_cache.clear();
                         self.cookie_jar.clear();
                         self.local_storage.clear();
@@ -1359,6 +1488,31 @@ impl BrowserState {
             }
             blocked_list.push_str("</ul>");
         }
+        let (net_rules, cos_rules) = crate::shield::filterlist_rule_counts();
+        let us_html = crate::userscripts::global_userscript_registry()
+            .read()
+            .map(|reg| {
+                if reg.scripts.is_empty() {
+                    "<p>No *.user.js scripts installed.</p>".to_string()
+                } else {
+                    let mut s = String::from("<ul>");
+                    for sc in &reg.scripts {
+                        let state = if sc.enabled { "ON" } else { "OFF" };
+                        let eid = escape_html(&sc.id);
+                        s.push_str(&format!(
+                            "<li><strong>{}</strong> (v{}) [{}] <a href=\"nihility://toggle-userscript?id={}\">Toggle</a> | <a href=\"nihility://remove-userscript?id={}\">Remove</a></li>",
+                            escape_html(&sc.name),
+                            escape_html(&sc.version),
+                            state,
+                            eid,
+                            eid
+                        ));
+                    }
+                    s.push_str("</ul>");
+                    s
+                }
+            })
+            .unwrap_or_else(|_| "<p>Unavailable</p>".to_string());
         format!(
             r#"<!doctype html><html><head><title>Nihility Shield</title><style>
             body {{ background-color: #0e1017; color: #e4e7f0; padding: 36px 24px; }}
@@ -1368,19 +1522,21 @@ impl BrowserState {
             a {{ color: #9f8cff; }}
             code {{ background-color: #202636; padding: 2px 6px; }}
             </style></head><body><div class="shell">
-            <h1>Nihility Privacy Shield</h1>
+            <h1>Nihility Privacy Shield &amp; Add-ons</h1>
             <div class="card">
               <ul>
                 <li>Total blocked this session: <strong>{}</strong> (Ads/Trackers: {}, Malware: {}, Insecure HTTP: {})</li>
                 <li>HTTPS-Only Mode: <strong>{}</strong> (<a href="nihility://toggle-https-only">Toggle</a>)</li>
-                <li>Ad &amp; Tracker Blocker: <strong>{}</strong> (<a href="nihility://toggle-adblock">Toggle</a>)</li>
+                <li>Ad &amp; Tracker Blocker: <strong>{}</strong> (<a href="nihility://toggle-adblock">Toggle</a>) · Filterlists: <strong>{net_rules}</strong> network, <strong>{cos_rules}</strong> cosmetic (<a href="nihility://import-filterlist">Import .txt</a> | <a href="nihility://reset-filterlist">Reset</a>)</li>
                 <li>Encrypted DNS (DoH): <strong>{}</strong> (<a href="nihility://cycle-doh">Switch Provider</a>)</li>
                 <li>Routing / Proxy Mode: <strong>{}</strong> (<a href="nihility://toggle-tor">Toggle Tor SOCKS5h</a>)</li>
+                <li>Auto Dark Mode: <strong>{}</strong> (<a href="nihility://toggle-dark">Toggle Alt+D</a>) · Reader Mode: <a href="nihility://toggle-reader">Toggle Alt+R</a></li>
                 <li>Malware Domain Blocker: <strong>ON</strong></li>
                 <li>In-Memory Session Cookies: <strong>{} active (RAM-only, wiped on clear/exit)</strong></li>
                 <li>Disk Logs / Persistent Cookies / Telemetry: <strong>DISABLED</strong></li>
               </ul>
             </div>
+            <div class="card"><h2>Userscripts (*.user.js)</h2><p><a href="nihility://import-userscript">Install .user.js File</a></p>{us_html}</div>
             <p><a href="nihility://clear-session">Clear All Session Data</a> | <a href="nihility://export-pdf">Export PDF</a> | <a href="about:nihility">Home</a></p>
             <div class="card"><h2>Recent Blocks (RAM only)</h2>{blocked_list}</div>
             </div></body></html>"#,
@@ -1392,6 +1548,7 @@ impl BrowserState {
             if self.shield.policy.block_ads_and_trackers { "ON" } else { "OFF" },
             escape_html(crate::doh::get_net_policy().doh.label()),
             escape_html(&crate::doh::get_net_policy().proxy.label()),
+            if self.dark_mode { "ON" } else { "OFF" },
             self.cookie_jar.len()
         )
     }
@@ -1476,7 +1633,7 @@ impl BrowserState {
             StyleViewport {
                 width: viewport_w,
                 height: viewport_h,
-                dark_scheme: false,
+                dark_scheme: self.dark_mode,
             },
         );
         if tab.styles.has_animations() {
@@ -1793,6 +1950,9 @@ impl BrowserState {
 
     pub fn dispatch_click_event(&mut self, node_id: NodeId, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
         let tab_idx = self.active_tab;
+        if self.tabs[tab_idx].reader_mode {
+            return;
+        }
         let dirty = if let Some(rt) = &mut self.tabs[tab_idx].script {
             rt.dispatch_node_event(node_id, "click")
         } else {
@@ -1952,7 +2112,50 @@ impl BrowserState {
         false
     }
 
+    pub fn toggle_dark_mode(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
+        self.dark_mode = !self.dark_mode;
+        if self.tabs[self.active_tab].reader_mode {
+            let tab = &mut self.tabs[self.active_tab];
+            if let Some(orig) = tab.raw_doc.as_ref() {
+                let html = distill_reader_html(orig, &tab.current_url, self.dark_mode);
+                tab.doc = parse_html(&html);
+            }
+        }
+        self.relayout(fonts, viewport_w, viewport_h);
+    }
+
+    pub fn toggle_reader_mode(&mut self, fonts: &FontEngine, viewport_w: f32, viewport_h: f32) {
+        let dark = self.dark_mode;
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.reader_mode {
+            if let Some(orig) = tab.raw_doc.take() {
+                tab.doc = orig;
+            }
+            tab.reader_mode = false;
+            tab.status_text = "Exited Reader Mode".to_string();
+        } else {
+            let orig = tab.doc.clone();
+            let reader_html = distill_reader_html(&orig, &tab.current_url, dark);
+            tab.raw_doc = Some(orig);
+            tab.doc = parse_html(&reader_html);
+            tab.reader_mode = true;
+            tab.scroll_y = 0.0;
+            tab.status_text = "Reader Mode Active".to_string();
+        }
+        self.relayout(fonts, viewport_w, viewport_h);
+    }
+
     pub fn resolve_mic_prompt(
+        &mut self,
+        allow: bool,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        self.resolve_capture_prompt(allow, fonts, viewport_w, viewport_h);
+    }
+
+    pub fn resolve_capture_prompt(
         &mut self,
         allow: bool,
         fonts: &FontEngine,
@@ -1963,7 +2166,7 @@ impl BrowserState {
         let dirty = self.tabs[tab_idx]
             .script
             .as_mut()
-            .map(|rt| rt.resolve_mic_prompt(allow))
+            .map(|rt| rt.resolve_capture_prompt(allow))
             .unwrap_or(false);
         if dirty {
             self.relayout(fonts, viewport_w, viewport_h);
@@ -2205,6 +2408,7 @@ impl BrowserState {
         let tab_id = self.tabs[tab_idx].id;
         let opener_tab_id = self.tabs[tab_idx].opener_tab_id;
         let tab_origin = self.tabs[tab_idx].current_url.origin().ascii_serialization();
+        let tab_in_reader = self.tabs[tab_idx].reader_mode;
         let (
             doc_opt,
             cookie_writes,
@@ -2223,7 +2427,11 @@ impl BrowserState {
                 return;
             };
             let mut h = rt.host().borrow_mut();
-            let doc_opt = if dirty { Some(h.doc.clone()) } else { None };
+            let doc_opt = if dirty && !tab_in_reader {
+                Some(h.doc.clone())
+            } else {
+                None
+            };
             let logs = std::mem::take(&mut h.console_logs);
             let nets = std::mem::take(&mut h.network_log);
             let blocks = std::mem::take(&mut h.blocked_subresources);
@@ -2312,7 +2520,7 @@ impl BrowserState {
                 StyleViewport {
                     width: viewport_w,
                     height: viewport_h,
-                    dark_scheme: false,
+                    dark_scheme: self.dark_mode,
                 },
             );
             tab.forms.sync_from_dom(&tab.doc);
@@ -2361,7 +2569,7 @@ impl BrowserState {
                 final_url,
                 title,
                 doc,
-                external_css,
+                mut external_css,
                 web_fonts,
                 scripts,
                 status,
@@ -2377,6 +2585,28 @@ impl BrowserState {
                 mut timings,
                 script_sources,
             }) => {
+                if self.shield.policy.block_ads_and_trackers {
+                    let cosmetic = crate::shield::cosmetic_css_for_url(&final_url);
+                    if !cosmetic.is_empty() {
+                        external_css.push(cosmetic);
+                    }
+                }
+                let (us_start, us_end) = crate::userscripts::global_userscript_registry()
+                    .read()
+                    .map(|reg| {
+                        let mut s_list = Vec::new();
+                        let mut e_list = Vec::new();
+                        for sc in reg.matching_scripts(&final_url) {
+                            let stored = reg.storage.get(&sc.id).cloned().unwrap_or_default();
+                            if sc.run_at == crate::userscripts::RunAt::DocumentStart {
+                                s_list.push((sc, stored));
+                            } else {
+                                e_list.push((sc, stored));
+                            }
+                        }
+                        (s_list, e_list)
+                    })
+                    .unwrap_or_default();
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
                 }
@@ -2395,13 +2625,13 @@ impl BrowserState {
                 let viewport = StyleViewport {
                     width: viewport_w,
                     height: 800.0,
-                    dark_scheme: false,
+                    dark_scheme: self.dark_mode,
                 };
                 let mut active_script = None;
                 let t_style_js = Instant::now();
                 let mut js_elapsed_ms = 0u32;
                 let (final_doc, final_styles, final_title, extra_logs, extra_net, init_hist) =
-                    if scripts.is_empty() {
+                    if scripts.is_empty() && us_start.is_empty() && us_end.is_empty() {
                         let vp_styles = compute_styles_for_viewport(&doc, &external_css, viewport);
                         (doc, vp_styles, title, Vec::new(), Vec::new(), Vec::new())
                     } else {
@@ -2414,12 +2644,18 @@ impl BrowserState {
                             origin_storage,
                         );
                         rt.set_style_context(external_css.clone(), viewport_w, 800.0);
+                        for (us, st) in &us_start {
+                            rt.eval_userscript(us, st);
+                        }
                         for (src, is_module) in &scripts {
                             if *is_module {
                                 rt.eval_module_script(src);
                             } else {
                                 rt.eval_script(src);
                             }
+                        }
+                        for (us, st) in &us_end {
+                            rt.eval_userscript(us, st);
                         }
                         rt.dispatch_dom_content_loaded();
                         js_elapsed_ms = t_js.elapsed().as_millis().min(u32::MAX as u128) as u32;
@@ -2469,6 +2705,8 @@ impl BrowserState {
                 tab.current_url = final_url.clone();
                 tab.page_title = final_title;
                 tab.doc = final_doc;
+                tab.raw_doc = None;
+                tab.reader_mode = false;
                 tab.styles = final_styles;
                 tab.external_css = external_css;
                 tab.web_fonts = web_fonts;

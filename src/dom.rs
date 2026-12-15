@@ -1202,6 +1202,168 @@ fn push_escaped_xml(out: &mut String, input: &str) {
     }
 }
 
+/// Distill a cluttered web document into a clean typographic Reader Mode HTML page.
+pub fn distill_reader_html(doc: &Document, base: &Url, dark: bool) -> String {
+    let title = doc
+        .title()
+        .unwrap_or_else(|| base.host_str().unwrap_or("Reader View").to_string());
+    let mut root_id = doc.root();
+    let mut best_score = 0usize;
+    for (id, node) in doc.nodes.iter().enumerate() {
+        if let NodeData::Element(el) = &node.data {
+            if matches!(el.tag.as_str(), "article" | "main")
+                || el.attr("role").is_some_and(|r| r.eq_ignore_ascii_case("main"))
+            {
+                let text = doc.collect_text(&node.children, 0);
+                let score = text.trim().len() + if el.tag == "article" { 200 } else { 100 };
+                if score > best_score {
+                    best_score = score;
+                    root_id = id;
+                }
+            }
+        }
+    }
+    if best_score < 80 {
+        for (id, node) in doc.nodes.iter().enumerate() {
+            if let NodeData::Element(el) = &node.data {
+                if el.tag == "body" {
+                    root_id = id;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut body_out = String::with_capacity(4096);
+    emit_reader_subtree(doc, root_id, base, &mut body_out, 0);
+    if body_out.trim().is_empty() {
+        body_out.push_str("<p>No readable article content found on this page.</p>");
+    }
+
+    let (bg, fg, card, link) = if dark {
+        ("#111520", "#e6eaf4", "#181d2b", "#a78bfa")
+    } else {
+        ("#faf7f0", "#1f232c", "#ffffff", "#5236c7")
+    };
+    let mut esc_title = String::new();
+    push_escaped_xml(&mut esc_title, &title);
+    let mut esc_url = String::new();
+    push_escaped_xml(&mut esc_url, base.as_str());
+
+    format!(
+        r#"<!doctype html><html><head><title>{esc_title} — Reader Mode</title><style>
+        body {{ background-color: {bg}; color: {fg}; padding: 36px 20px; line-height: 1.7; font-size: 18px; }}
+        article {{ max-width: 740px; margin: 0 auto; background-color: {card}; padding: 32px; border-radius: 10px; }}
+        h1, h2, h3 {{ line-height: 1.3; margin: 18px 0 10px 0; }}
+        p {{ margin: 12px 0; }}
+        blockquote {{ border-left: 3px solid {link}; padding-left: 14px; margin: 14px 0; opacity: 0.9; }}
+        pre, code {{ padding: 4px 8px; opacity: 0.92; }}
+        a {{ color: {link}; }}
+        .meta {{ font-size: 13px; opacity: 0.72; margin-bottom: 18px; }}
+        </style></head><body><article>
+        <h1>{esc_title}</h1>
+        <p class="meta">Nihility Reader Mode · <code>{esc_url}</code> · <a href="nihility://toggle-reader">Exit Reader Mode</a></p>
+        {body_out}
+        </article></body></html>"#
+    )
+}
+
+fn is_reader_noise_element(el: &ElementData) -> bool {
+    if matches!(
+        el.tag.as_str(),
+        "nav" | "aside" | "footer" | "form" | "script" | "style" | "noscript" | "svg"
+    ) {
+        return true;
+    }
+    el.classes.iter().any(|c| {
+        let low = c.to_ascii_lowercase();
+        low.contains("ad-")
+            || low.contains("advert")
+            || low.contains("promo")
+            || low.contains("sidebar")
+            || low.contains("cookie-banner")
+    })
+}
+
+fn emit_reader_subtree(
+    doc: &Document,
+    node_id: NodeId,
+    base: &Url,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth > 64 || out.len() > 256 * 1024 {
+        return;
+    }
+    let Some(node) = doc.nodes.get(node_id) else {
+        return;
+    };
+    match &node.data {
+        NodeData::Text(t) => {
+            push_escaped_xml(out, t);
+        }
+        NodeData::Element(el) => {
+            if is_reader_noise_element(el) {
+                return;
+            }
+            match el.tag.as_str() {
+                "h1" | "h2" | "h3" | "h4" | "p" | "blockquote" | "pre" | "code" | "ul" | "ol"
+                | "li" | "strong" | "em" => {
+                    out.push('<');
+                    out.push_str(&el.tag);
+                    out.push('>');
+                    for &ch in &node.children {
+                        emit_reader_subtree(doc, ch, base, out, depth + 1);
+                    }
+                    out.push_str("</");
+                    out.push_str(&el.tag);
+                    out.push('>');
+                }
+                "a" => {
+                    if let Some(href) = el.attr("href") {
+                        if let Ok(abs) = base.join(href.trim()) {
+                            if matches!(abs.scheme(), "http" | "https") {
+                                out.push_str("<a href=\"");
+                                push_escaped_xml(out, abs.as_str());
+                                out.push_str("\">");
+                                for &ch in &node.children {
+                                    emit_reader_subtree(doc, ch, base, out, depth + 1);
+                                }
+                                out.push_str("</a>");
+                                return;
+                            }
+                        }
+                    }
+                    for &ch in &node.children {
+                        emit_reader_subtree(doc, ch, base, out, depth + 1);
+                    }
+                }
+                "img" => {
+                    if let Some(src) = el.attr("src") {
+                        if let Ok(abs) = base.join(src.trim()) {
+                            if matches!(abs.scheme(), "http" | "https") {
+                                out.push_str("<img src=\"");
+                                push_escaped_xml(out, abs.as_str());
+                                out.push_str("\">");
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for &ch in &node.children {
+                        emit_reader_subtree(doc, ch, base, out, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {
+            for &ch in &node.children {
+                emit_reader_subtree(doc, ch, base, out, depth + 1);
+            }
+        }
+    }
+}
+
 /// Parse an HTML5 document into a flat arena DOM.
 pub fn parse_html(html: &str) -> Document {
     html5ever::parse_document(DomSink::new(), Default::default())
@@ -1241,5 +1403,17 @@ mod tests {
             _ => false,
         });
         assert!(has_main);
+    }
+
+    #[test]
+    fn distills_reader_mode_and_strips_nav_ads() {
+        let html = r#"<html><head><title>Deep Rust Article</title></head><body><nav>Home | Login</nav><article><p>First clean paragraph with real content for reading cleanly.</p><div class="ad-banner">Buy now</div></article><footer>Copyright</footer></body></html>"#;
+        let doc = parse_html(html);
+        let url = Url::parse("https://blog.example/rust").unwrap();
+        let reader = distill_reader_html(&doc, &url, true);
+        assert!(reader.contains("First clean paragraph"));
+        assert!(!reader.contains("Buy now"));
+        assert!(!reader.contains("Home | Login"));
+        assert!(reader.contains("#111520"));
     }
 }

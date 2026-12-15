@@ -648,14 +648,14 @@ pub fn render_browser_frame(
         );
     }
 
-    // 2c. Prompt-gated download bar + Microphone permission prompt bar
-    if let Some(origin) = tab.pending_mic_prompt_origin() {
+    // 2c. Prompt-gated download bar + Media capture (Mic / Camera / Screen Share) permission bar
+    if let Some((kind, origin)) = tab.pending_capture_prompt() {
         let bar = tb.mic_bar_rect();
         let allow_r = tb.mic_allow_rect();
         let deny_r = tb.mic_deny_rect();
         canvas.fill_rounded_rect(bar, 7.0, PILL_BG);
         canvas.stroke_rect_outline(bar, 1.0, ACCENT);
-        let msg = format!("Allow microphone for {origin}?");
+        let msg = format!("Allow {} for {origin}?", kind.prompt_noun());
         canvas.set_clip(Rect {
             x: bar.x + 8.0,
             y: bar.y + 2.0,
@@ -701,26 +701,31 @@ pub fn render_browser_frame(
                 mono: false,
             },
         );
-    } else if tab.is_mic_active() {
-        let rec_r = Rect {
-            x: tb.viewport.x + 12.0,
-            y: tb.viewport.y + 10.0,
-            width: 78.0,
-            height: 22.0,
-        };
-        canvas.fill_rounded_rect(rec_r, 5.0, Color::rgb(185, 28, 28));
-        canvas.draw_text(
-            fonts,
-            "MIC ON",
-            rec_r.x + 12.0,
-            rec_r.y + 4.0,
-            TextStyle {
-                font_size: 11.0,
-                color: Color::WHITE,
-                bold: true,
-                mono: true,
-            },
-        );
+    } else {
+        let badges = tab.active_capture_badges();
+        if !badges.is_empty() {
+            let label = badges.join(" | ");
+            let bw = (label.len() as f32 * 8.0 + 24.0).max(78.0);
+            let rec_r = Rect {
+                x: tb.viewport.x + 12.0,
+                y: tb.viewport.y + 10.0,
+                width: bw,
+                height: 22.0,
+            };
+            canvas.fill_rounded_rect(rec_r, 5.0, Color::rgb(185, 28, 28));
+            canvas.draw_text(
+                fonts,
+                &label,
+                rec_r.x + 12.0,
+                rec_r.y + 4.0,
+                TextStyle {
+                    font_size: 11.0,
+                    color: Color::WHITE,
+                    bold: true,
+                    mono: true,
+                },
+            );
+        }
     }
     let has_dl_bar = tab.pending_download.is_some();
     if let Some(dl) = &tab.pending_download {

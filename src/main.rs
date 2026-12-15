@@ -17,6 +17,7 @@ mod script;
 mod shield;
 mod style;
 mod ui;
+mod userscripts;
 mod vault_crypto;
 mod webrtc;
 mod ws;
@@ -621,14 +622,14 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             }
                             return;
                         }
-                        if self.browser.active().pending_mic_prompt_origin().is_some()
+                        if self.browser.active().pending_capture_prompt().is_some()
                             && tb.mic_bar_rect().contains(mx, my)
                         {
                             if tb.mic_allow_rect().contains(mx, my) {
-                                self.browser.resolve_mic_prompt(true, &self.fonts, vw, vh);
+                                self.browser.resolve_capture_prompt(true, &self.fonts, vw, vh);
                                 self.sync_window_and_redraw();
                             } else if tb.mic_deny_rect().contains(mx, my) {
-                                self.browser.resolve_mic_prompt(false, &self.fonts, vw, vh);
+                                self.browser.resolve_capture_prompt(false, &self.fonts, vw, vh);
                                 self.sync_window_and_redraw();
                             }
                             return;
@@ -848,6 +849,20 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     self.ui.url_focused = false;
                     let (vw, _) = self.viewport_dims();
                     self.browser.go_forward(&self.proxy, &self.fonts, vw);
+                    self.sync_window_and_redraw();
+                    return;
+                }
+                if alt && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("d"))
+                {
+                    let (vw, vh) = self.viewport_dims();
+                    self.browser.toggle_dark_mode(&self.fonts, vw, vh);
+                    self.sync_window_and_redraw();
+                    return;
+                }
+                if alt && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
+                {
+                    let (vw, vh) = self.viewport_dims();
+                    self.browser.toggle_reader_mode(&self.fonts, vw, vh);
                     self.sync_window_and_redraw();
                     return;
                 }

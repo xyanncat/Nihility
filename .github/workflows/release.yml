@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/*microsoft* || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libasound2-dev nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nasm
+          sudo apt-get install -y -qq pkg-config libasound2-dev nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
       - name: Build pure-Rust and H.264-opt-in Linux/Windows release binaries
         run: |
           cargo build --release

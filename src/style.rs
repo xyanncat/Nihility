@@ -409,7 +409,40 @@ pub fn compute_styles_for_viewport(
 
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     compute_node(doc, doc.root(), None, &rules, &mut styles, 0);
+    if viewport.dark_scheme {
+        apply_auto_dark_scheme(&mut styles);
+    }
     StyleTree { styles, keyframes }
+}
+
+fn rel_luminance(c: Color) -> f32 {
+    0.2126 * (c.r as f32 / 255.0)
+        + 0.7152 * (c.g as f32 / 255.0)
+        + 0.0722 * (c.b as f32 / 255.0)
+}
+
+fn apply_auto_dark_scheme(styles: &mut [ComputedStyle]) {
+    for st in styles.iter_mut() {
+        if st.background_color.a > 24 && rel_luminance(st.background_color) > 0.62 {
+            let l = rel_luminance(st.background_color);
+            let tone = ((1.0 - l) * 70.0 + 18.0).clamp(16.0, 44.0) as u8;
+            st.background_color = Color::rgba(tone, tone.saturating_add(4), tone.saturating_add(14), st.background_color.a);
+        }
+        if let Some(ref mut grad) = st.background_gradient {
+            if rel_luminance(grad.top) > 0.62 {
+                grad.top = Color::rgb(20, 24, 34);
+            }
+            if rel_luminance(grad.bottom) > 0.62 {
+                grad.bottom = Color::rgb(16, 19, 28);
+            }
+        }
+        if st.color.a > 24 && rel_luminance(st.color) < 0.36 {
+            st.color = Color::rgba(232, 236, 246, st.color.a);
+        }
+        if st.border_color.a > 24 && rel_luminance(st.border_color) > 0.72 {
+            st.border_color = Color::rgba(58, 66, 92, st.border_color.a);
+        }
+    }
 }
 
 type SpecificityKey = (u8, u32, u32, u32, usize);
@@ -2306,5 +2339,24 @@ mod tests {
         assert!(st.advance_animations(0.25));
         assert!((st.get(h_id).opacity - 0.5).abs() < 0.02);
         assert!((st.get(h_id).transform_offset.1 - 5.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn auto_dark_scheme_inverts_bright_pages_while_preserving_dark_media_text() {
+        let html = r#"<html><body id="b" style="background-color:#ffffff;color:#111111;"><p>Bright page</p></body></html>"#;
+        let doc = crate::dom::parse_html(html);
+        let b_id = doc.find_by_id("b").unwrap();
+        let dark_tree = compute_styles_for_viewport(
+            &doc,
+            &[],
+            StyleViewport {
+                width: 1024.0,
+                height: 768.0,
+                dark_scheme: true,
+            },
+        );
+        let b_style = dark_tree.get(b_id);
+        assert!(b_style.background_color.r < 60);
+        assert!(b_style.color.r > 200);
     }
 }
