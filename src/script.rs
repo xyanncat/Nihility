@@ -4552,6 +4552,8 @@ mod tests {
                 return pc1.setRemoteDescription(ans);
               }).then(function() {
                 globalThis.__rtcRes = 'ok:' + s.getAudioTracks().length + ':' + dc.label;
+              }).catch(function(err) {
+                globalThis.__rtcRes = 'err:' + (err && err.message ? err.message : err);
               });
             });
             "#,

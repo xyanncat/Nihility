@@ -474,6 +474,9 @@ pub fn validate_sdp_addresses(origin: &Url, sdp: &str) -> Result<(), String> {
         } else if let Some(rest) = trimmed.strip_prefix("c=IN ") {
             if let Some(ip_tok) = rest.split_whitespace().nth(1) {
                 let ip_only = ip_tok.split('/').next().unwrap_or(ip_tok).trim_matches(['[', ']']);
+                if ip_only == "0.0.0.0" || ip_only == "::" {
+                    continue;
+                }
                 if ip_only.parse::<IpAddr>().is_err() || is_private_or_loopback_host(Some(ip_only)) {
                     return Err("Blocked private/non-IP c= connection address inside remote SDP".to_string());
                 }
