@@ -143,21 +143,21 @@ Open [`notebooks/nihility_colab_build.ipynb`](notebooks/nihility_colab_build.ipy
 ## Releases & Packaging
 
 - **GitHub Releases:** Prebuilt pure-Rust Linux/Windows (`nihility-linux-x86_64`, `nihility-windows-x86_64.exe`) and opt-in H.264 (`nihility-linux-x86_64-h264`, `nihility-windows-x86_64-h264.exe`) binaries plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/xyanncat/Nihility/releases) on version tags (`v*`) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v1.0.0`, `MIT` license).
+- **Crate Package:** Configured in [`Cargo.toml`](Cargo.toml) (`nihility v2.0.0`, `MIT` license).
 
 ---
 
 ## Security & Vulnerability Policy
 
-See [`SECURITY.md`](SECURITY.md) for supported versions (`1.0.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
+See [`SECURITY.md`](SECURITY.md) for supported versions (`2.0.x`), threat boundaries, and private vulnerability reporting via GitHub Security Advisories.
 
 ---
 
 ## Current Scope & Codec Policy
 
-- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position`/`z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), `<canvas>` 2D rasterizer, animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()` + `WebSocket` (`wss://`) + `Blob`/`DOMParser`/`indexedDB`/`crypto`, Element Picker + Console REPL DevTools, and bounded progressive / HLS `.m3u8` / fragmented `MP4` AV1 + Opus + WebM/MKV/MP4/Symphonia audio/video playback.
-- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4 `avc1`/`avc3` decoding.
-- **Not Yet Implemented:** Hardware GPU shaders (`wgpu` / WebGL), MPEG-TS `.ts` HLS / DRM EME / WebRTC / Service Workers, and browser extensions.
+- **Default Pure-Rust Engine:** Includes HTML5/CSS (`--*` vars, `@media`, Flexbox, Grid, Tables, `position: static/relative/absolute/fixed/sticky`, `@font-face` WOFF/WOFF2/TTF, `@keyframes`, `z-index`, `border-radius`, `opacity`, `overflow` clip, sandboxed `<iframe>`), `wgpu` surface presenter + WebGL & 2D `<canvas>`, animated GIF/WebP & SVG, sandboxed JS + ES Modules + WASM + async `fetch()` + `WebSocket` (`wss://`) + `CacheStorage` + same-origin `ServiceWorker` + `RTCPeerConnection` WebRTC + prompt-gated `getUserMedia` + `Blob`/`DOMParser`/`indexedDB`/`IntersectionObserver`, Element Picker + Console REPL DevTools, opt-in `Argon2id`+`AES-256-GCM` vault persistence, and bounded progressive / HLS `.m3u8` + MPEG-TS `.ts` / fragmented `MP4` / AV1 + Opus playback.
+- **Opt-In H.264 Feature:** Patent-free by default; pass `--features h264` (CI-verified via `cargo clippy --features h264` & `cargo test --features h264`) for OpenH264 MP4/MPEG-TS decoding.
+- **Not Implemented (Proprietary Boundary):** DRM Content Decryption Modules (Widevine/PlayReady/FairPlay) and third-party browser extension stores.
 
 ---
 

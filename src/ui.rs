@@ -240,6 +240,36 @@ impl ToolbarLayout {
         }
     }
 
+    pub fn mic_bar_rect(&self) -> Rect {
+        let w = 400.0f32.min((self.viewport.width - 24.0).max(160.0));
+        Rect {
+            x: self.viewport.x + 12.0,
+            y: self.viewport.y + 10.0,
+            width: w,
+            height: 30.0,
+        }
+    }
+
+    pub fn mic_allow_rect(&self) -> Rect {
+        let bar = self.mic_bar_rect();
+        Rect {
+            x: bar.x + bar.width - 122.0,
+            y: bar.y + 4.0,
+            width: 56.0,
+            height: 22.0,
+        }
+    }
+
+    pub fn mic_deny_rect(&self) -> Rect {
+        let bar = self.mic_bar_rect();
+        Rect {
+            x: bar.x + bar.width - 62.0,
+            y: bar.y + 4.0,
+            width: 56.0,
+            height: 22.0,
+        }
+    }
+
     pub fn hit_test(&self, px: f32, py: f32) -> UiAction {
         if py < TABBAR_HEIGHT {
             for (idx, t) in self.tabs.iter().enumerate() {
@@ -618,7 +648,80 @@ pub fn render_browser_frame(
         );
     }
 
-    // 2c. Prompt-gated download bar
+    // 2c. Prompt-gated download bar + Microphone permission prompt bar
+    if let Some(origin) = tab.pending_mic_prompt_origin() {
+        let bar = tb.mic_bar_rect();
+        let allow_r = tb.mic_allow_rect();
+        let deny_r = tb.mic_deny_rect();
+        canvas.fill_rounded_rect(bar, 7.0, PILL_BG);
+        canvas.stroke_rect_outline(bar, 1.0, ACCENT);
+        let msg = format!("Allow microphone for {origin}?");
+        canvas.set_clip(Rect {
+            x: bar.x + 8.0,
+            y: bar.y + 2.0,
+            width: (allow_r.x - bar.x - 14.0).max(40.0),
+            height: bar.height - 4.0,
+        });
+        canvas.draw_text(
+            fonts,
+            &msg,
+            bar.x + 10.0,
+            bar.y + 8.0,
+            TextStyle {
+                font_size: 12.0,
+                color: BTN_TEXT,
+                bold: false,
+                mono: false,
+            },
+        );
+        canvas.reset_clip();
+        canvas.fill_rounded_rect(allow_r, 5.0, Color::rgb(16, 130, 88));
+        canvas.draw_text(
+            fonts,
+            "Allow",
+            allow_r.x + 11.0,
+            allow_r.y + 4.0,
+            TextStyle {
+                font_size: 12.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: false,
+            },
+        );
+        canvas.fill_rounded_rect(deny_r, 5.0, BTN_BG);
+        canvas.draw_text(
+            fonts,
+            "Deny",
+            deny_r.x + 13.0,
+            deny_r.y + 4.0,
+            TextStyle {
+                font_size: 12.0,
+                color: BTN_TEXT,
+                bold: false,
+                mono: false,
+            },
+        );
+    } else if tab.is_mic_active() {
+        let rec_r = Rect {
+            x: tb.viewport.x + 12.0,
+            y: tb.viewport.y + 10.0,
+            width: 78.0,
+            height: 22.0,
+        };
+        canvas.fill_rounded_rect(rec_r, 5.0, Color::rgb(185, 28, 28));
+        canvas.draw_text(
+            fonts,
+            "MIC ON",
+            rec_r.x + 12.0,
+            rec_r.y + 4.0,
+            TextStyle {
+                font_size: 11.0,
+                color: Color::WHITE,
+                bold: true,
+                mono: true,
+            },
+        );
+    }
     let has_dl_bar = tab.pending_download.is_some();
     if let Some(dl) = &tab.pending_download {
         let bar = tb.download_bar_rect();
@@ -1125,6 +1228,7 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                custom_font: None,
                 z_index: 0,
                 fixed: false,
                 clip: None,
@@ -1140,6 +1244,7 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                custom_font: None,
                 z_index: 0,
                 fixed: false,
                 clip: None,
@@ -1166,6 +1271,7 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                custom_font: None,
                 z_index: 0,
                 fixed: false,
                 clip: None,
@@ -1181,6 +1287,7 @@ mod tests {
                 bold: false,
                 underline: false,
                 mono: false,
+                custom_font: None,
                 z_index: 0,
                 fixed: false,
                 clip: None,

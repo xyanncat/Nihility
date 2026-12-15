@@ -64,6 +64,7 @@ pub struct TextFragment {
     pub bold: bool,
     pub underline: bool,
     pub mono: bool,
+    pub custom_font: Option<String>,
     pub z_index: i32,
     pub fixed: bool,
     pub clip: Option<Rect>,
@@ -340,6 +341,17 @@ impl LayoutOutput {
 
 pub trait TextMeasurer {
     fn measure(&self, text: &str, font_size: f32, bold: bool, mono: bool) -> f32;
+
+    fn measure_family(
+        &self,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        mono: bool,
+        _custom_family: Option<&str>,
+    ) -> f32 {
+        self.measure(text, font_size, bold, mono)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -506,6 +518,36 @@ pub fn layout_document_with_scrolls(
     frames: &HashMap<String, EmbeddedFrame>,
     container_scrolls: &HashMap<NodeId, f32>,
 ) -> LayoutOutput {
+    layout_document_with_viewport_scroll(
+        doc,
+        styles,
+        viewport_width,
+        measurer,
+        base_url,
+        images,
+        forms,
+        media,
+        frames,
+        container_scrolls,
+        0.0,
+    )
+}
+
+/// Full layout including page scroll offset for `position: sticky` clamping.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_with_viewport_scroll(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport_width: f32,
+    measurer: &dyn TextMeasurer,
+    base_url: Option<&Url>,
+    images: &HashMap<String, Arc<RgbaSprite>>,
+    forms: Option<&FormState>,
+    media: Option<&TabMediaState>,
+    frames: &HashMap<String, EmbeddedFrame>,
+    container_scrolls: &HashMap<NodeId, f32>,
+    page_scroll_y: f32,
+) -> LayoutOutput {
     layout_document_inner(
         doc,
         styles,
@@ -517,6 +559,7 @@ pub fn layout_document_with_scrolls(
         media,
         frames,
         container_scrolls,
+        page_scroll_y,
         0,
     )
 }
@@ -533,6 +576,7 @@ fn layout_document_inner(
     media: Option<&TabMediaState>,
     frames: &HashMap<String, EmbeddedFrame>,
     container_scrolls: &HashMap<NodeId, f32>,
+    page_scroll_y: f32,
     frame_depth: usize,
 ) -> LayoutOutput {
     let page_bg = resolve_page_bg(doc, styles);
@@ -608,10 +652,20 @@ fn layout_document_inner(
         images,
         frames,
         container_scrolls,
+        page_scroll_y,
         frame_depth,
         viewport_w: vw,
     };
-    emit_taffy_fragments(&tree, &taffy_root, 0.0, 0.0, &ctx, PaintMeta::default(), &mut out);
+    emit_taffy_fragments(
+        &tree,
+        &taffy_root,
+        0.0,
+        0.0,
+        f32::INFINITY,
+        &ctx,
+        PaintMeta::default(),
+        &mut out,
+    );
     out.boxes.sort_by_key(|b| (b.z_index, b.layer_tier));
     out.images.sort_by_key(|i| (i.z_index, i.layer_tier));
     out.texts.sort_by_key(|t| (t.z_index, t.layer_tier));
@@ -1316,7 +1370,9 @@ fn to_taffy_style(style: &ComputedStyle, el: Option<&ElementData>) -> taffy::Sty
         FlexDirectionKind::ColumnReverse => taffy::FlexDirection::ColumnReverse,
     });
     let position = match style.position {
-        PositionKind::Static | PositionKind::Relative => taffy::Position::Relative,
+        PositionKind::Static | PositionKind::Relative | PositionKind::Sticky => {
+            taffy::Position::Relative
+        }
         PositionKind::Absolute | PositionKind::Fixed => taffy::Position::Absolute,
     };
     let inset = if style.position == PositionKind::Static {
@@ -1473,6 +1529,7 @@ struct EmitContext<'a> {
     images: &'a HashMap<String, Arc<RgbaSprite>>,
     frames: &'a HashMap<String, EmbeddedFrame>,
     container_scrolls: &'a HashMap<NodeId, f32>,
+    page_scroll_y: f32,
     frame_depth: usize,
     viewport_w: f32,
 }
@@ -1581,6 +1638,7 @@ fn emit_taffy_fragments(
     handle: &TaffyHandle<'_>,
     parent_x: f32,
     parent_y: f32,
+    parent_bottom: f32,
     ctx: &EmitContext<'_>,
     parent_meta: PaintMeta,
     out: &mut LayoutOutput,
@@ -1609,6 +1667,14 @@ fn emit_taffy_fragments(
                 }
                 if let Length::Px(py) = style.top {
                     abs_y = py;
+                }
+            } else if style.position == PositionKind::Sticky {
+                if let Length::Px(top_px) = style.top {
+                    let stuck_y = ctx.page_scroll_y + top_px;
+                    if stuck_y > abs_y {
+                        let max_y = (parent_bottom - layout.size.height).max(abs_y);
+                        abs_y = stuck_y.min(max_y);
+                    }
                 }
             }
             abs_x += style.transform_offset.0;
@@ -1723,12 +1789,18 @@ fn emit_taffy_fragments(
             } else {
                 0.0
             };
+            let next_bottom = if layout.size.height > 1.0 && !is_body {
+                abs_y + layout.size.height - style.padding.bottom - style.border_width.bottom
+            } else {
+                f32::INFINITY
+            };
             for ch in &handle.children {
                 emit_taffy_fragments(
                     tree,
                     ch,
                     abs_x,
                     abs_y - scroll_offset_y,
+                    next_bottom,
                     ctx,
                     meta,
                     out,
@@ -1737,7 +1809,7 @@ fn emit_taffy_fragments(
         }
         BoxKind::AnonymousBlock => {
             for ch in &handle.children {
-                emit_taffy_fragments(tree, ch, abs_x, abs_y, ctx, parent_meta, out);
+                emit_taffy_fragments(tree, ch, abs_x, abs_y, parent_bottom, ctx, parent_meta, out);
             }
         }
         BoxKind::InlineRun(atoms) => {
@@ -1785,6 +1857,7 @@ fn emit_iframe_sublayout(
         None,
         &HashMap::new(),
         &empty_scrolls,
+        0.0,
         ctx.frame_depth + 1,
     );
 
@@ -2053,6 +2126,7 @@ fn run_inline_pass(
                         bold: style.bold,
                         underline: style.underline,
                         mono: style.font_family == FontFamilyKind::Monospace,
+                        custom_font: style.custom_font.clone(),
                         z_index: meta.z_index,
                         fixed: meta.fixed,
                         clip: meta.clip,
@@ -2281,12 +2355,13 @@ fn run_inline_pass(
                 href,
             } => {
                 let mono = style.font_family == FontFamilyKind::Monospace;
+                let cf = style.custom_font.as_deref();
                 let space_w = if *leading_space && !line_items.is_empty() {
-                    measurer.measure(" ", style.font_size, style.bold, mono)
+                    measurer.measure_family(" ", style.font_size, style.bold, mono, cf)
                 } else {
                     0.0
                 };
-                let word_w = measurer.measure(text, style.font_size, style.bold, mono);
+                let word_w = measurer.measure_family(text, style.font_size, style.bold, mono, cf);
                 let item_lh = style.font_size * style.line_height_factor;
 
                 if !line_items.is_empty() && line_x + space_w + word_w > max_width {

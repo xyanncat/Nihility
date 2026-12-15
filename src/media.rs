@@ -203,6 +203,15 @@ pub fn decode_media_bytes(
         }
     }
 
+    if looks_mpegts(bytes)
+        || ct_lower.contains("mp2t")
+        || matches!(ext_hint.as_deref(), Some("ts" | "m2ts"))
+    {
+        if let Ok(decoded) = decode_mpegts_ts(bytes) {
+            return Ok(decoded);
+        }
+    }
+
     let audio = decode_audio_symphonia(bytes.to_vec(), ext_hint.as_deref())?;
     let duration_secs = audio.duration_secs;
     let label = format!("Audio {}Hz {}ch", audio.sample_rate, audio.channels);
@@ -1476,6 +1485,215 @@ fn decode_mp4_video(bytes: &[u8]) -> Result<DecodedMedia, String> {
     })
 }
 
+fn looks_mpegts(bytes: &[u8]) -> bool {
+    if bytes.len() < 188 {
+        return false;
+    }
+    for start in 0..bytes.len().min(376) {
+        if bytes[start] == 0x47
+            && (bytes.len() == start + 188 || bytes.get(start + 188) == Some(&0x47))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn mpegts_parse_pat(payload: &[u8]) -> Option<u16> {
+    if payload.is_empty() {
+        return None;
+    }
+    let ptr = payload[0] as usize;
+    let sec = payload.get(1 + ptr..)?;
+    if sec.len() < 12 || sec[0] != 0x00 {
+        return None;
+    }
+    let sec_len = ((((sec[1] & 0x0F) as usize) << 8) | (sec[2] as usize))
+        .min(sec.len().saturating_sub(3));
+    let body = sec.get(8..3 + sec_len)?;
+    let mut off = 0usize;
+    while off + 4 <= body.len() {
+        let prog_num = u16::from_be_bytes([body[off], body[off + 1]]);
+        let pid = (((body[off + 2] & 0x1F) as u16) << 8) | (body[off + 3] as u16);
+        if prog_num != 0 && pid != 0 {
+            return Some(pid);
+        }
+        off += 4;
+    }
+    None
+}
+
+fn mpegts_parse_pmt(payload: &[u8]) -> (Option<(u16, &'static str)>, Option<u16>) {
+    let mut audio_pid = None;
+    let mut video_pid = None;
+    if payload.is_empty() {
+        return (None, None);
+    }
+    let ptr = payload[0] as usize;
+    let Some(sec) = payload.get(1 + ptr..) else {
+        return (None, None);
+    };
+    if sec.len() < 12 || sec[0] != 0x02 {
+        return (None, None);
+    }
+    let sec_len = ((((sec[1] & 0x0F) as usize) << 8) | (sec[2] as usize))
+        .min(sec.len().saturating_sub(3));
+    let Some(body) = sec.get(..3 + sec_len) else {
+        return (None, None);
+    };
+    if body.len() < 12 {
+        return (None, None);
+    }
+    let prog_info_len = (((body[10] & 0x0F) as usize) << 8) | (body[11] as usize);
+    let mut off = 12 + prog_info_len;
+    while off + 5 <= body.len() {
+        let stream_type = body[off];
+        let elem_pid = (((body[off + 1] & 0x1F) as u16) << 8) | (body[off + 2] as u16);
+        let es_info_len = (((body[off + 3] & 0x0F) as usize) << 8) | (body[off + 4] as usize);
+        match stream_type {
+            0x0F if audio_pid.is_none() => audio_pid = Some((elem_pid, "aac")),
+            0x03 | 0x04 if audio_pid.is_none() => audio_pid = Some((elem_pid, "mp3")),
+            0x1B if video_pid.is_none() => video_pid = Some(elem_pid),
+            _ => {}
+        }
+        off = off.saturating_add(5 + es_info_len);
+    }
+    (audio_pid, video_pid)
+}
+
+fn strip_pes_header(payload: &[u8], pusi: bool) -> &[u8] {
+    if !pusi || payload.len() < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+        return payload;
+    }
+    let hdr_len = 9 + (payload[8] as usize);
+    payload.get(hdr_len..).unwrap_or(&[])
+}
+
+fn extract_mpegts_elementary_streams(
+    bytes: &[u8],
+) -> (Vec<u8>, Option<&'static str>, Vec<u8>) {
+    const MAX_ES_BYTES: usize = 16 * 1024 * 1024;
+    let mut start = 0usize;
+    while start + 188 <= bytes.len() {
+        if bytes[start] == 0x47
+            && (start + 188 == bytes.len() || bytes.get(start + 188) == Some(&0x47))
+        {
+            break;
+        }
+        start += 1;
+    }
+    let mut pmt_pid: Option<u16> = None;
+    let mut audio_pid: Option<(u16, &'static str)> = None;
+    let mut video_pid: Option<u16> = None;
+    let mut audio_es = Vec::new();
+    let mut video_es = Vec::new();
+
+    let mut pos = start;
+    while pos + 188 <= bytes.len() {
+        let pkt = &bytes[pos..pos + 188];
+        pos += 188;
+        if pkt[0] != 0x47 {
+            continue;
+        }
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+        let payload_off = match afc {
+            0 | 2 => continue,
+            1 => 4,
+            _ => 5 + (pkt[4] as usize),
+        };
+        if payload_off >= 188 {
+            continue;
+        }
+        let payload = &pkt[payload_off..];
+        if pid == 0 && pmt_pid.is_none() {
+            pmt_pid = mpegts_parse_pat(payload);
+        } else if Some(pid) == pmt_pid && (audio_pid.is_none() || video_pid.is_none()) {
+            let (ap, vp) = mpegts_parse_pmt(payload);
+            if audio_pid.is_none() {
+                audio_pid = ap;
+            }
+            if video_pid.is_none() {
+                video_pid = vp;
+            }
+        } else if audio_pid.map(|(p, _)| p == pid).unwrap_or(false) {
+            let es = strip_pes_header(payload, pusi);
+            let rem = MAX_ES_BYTES.saturating_sub(audio_es.len());
+            if rem > 0 {
+                audio_es.extend_from_slice(&es[..es.len().min(rem)]);
+            }
+        } else if Some(pid) == video_pid {
+            let es = strip_pes_header(payload, pusi);
+            let rem = MAX_ES_BYTES.saturating_sub(video_es.len());
+            if rem > 0 {
+                video_es.extend_from_slice(&es[..es.len().min(rem)]);
+            }
+        }
+    }
+    (audio_es, audio_pid.map(|(_, h)| h), video_es)
+}
+
+fn decode_mpegts_ts(bytes: &[u8]) -> Result<DecodedMedia, String> {
+    let (audio_es, audio_hint, video_es) = extract_mpegts_elementary_streams(bytes);
+    let audio = if !audio_es.is_empty() {
+        decode_audio_symphonia(audio_es, audio_hint).ok()
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "h264"))]
+    let _ = &video_es;
+    let mut video_frames: Vec<DecodedVideoFrame> = Vec::new();
+    #[cfg(feature = "h264")]
+    if !video_es.is_empty() {
+        let mut total_rgba_bytes = 0usize;
+        if let Ok(mut decoder) = H264Decoder::new() {
+            let mut pts = 0.0f32;
+            for chunk in video_es.split_inclusive(|_| false) {
+                if let Ok(Some(yuv)) = decoder.decode(chunk) {
+                    if let Ok(sprite) = h264_yuv_to_sprite(&yuv) {
+                        if !push_video_frame_bounded(&mut video_frames, &mut total_rgba_bytes, pts, sprite) {
+                            break;
+                        }
+                        pts += 1.0 / 30.0;
+                    }
+                }
+            }
+            if let Ok(flushed) = decoder.flush_remaining() {
+                for yuv in flushed {
+                    if let Ok(sprite) = h264_yuv_to_sprite(&yuv) {
+                        if !push_video_frame_bounded(&mut video_frames, &mut total_rgba_bytes, pts, sprite) {
+                            break;
+                        }
+                        pts += 1.0 / 30.0;
+                    }
+                }
+            }
+        }
+    }
+
+    if video_frames.is_empty() && audio.is_none() {
+        return Err("No playable audio or H.264 stream in MPEG-TS segment".to_string());
+    }
+    let duration_secs = audio
+        .as_ref()
+        .map(|a| a.duration_secs)
+        .unwrap_or_else(|| (video_frames.len() as f32 / 30.0).max(0.5));
+    let label = match (video_frames.first(), &audio) {
+        (Some(f), Some(a)) => format!("TS H.264 {}x{} + {}Hz", f.sprite.width, f.sprite.height, a.sample_rate),
+        (Some(f), None) => format!("TS H.264 {}x{}", f.sprite.width, f.sprite.height),
+        (None, Some(a)) => format!("TS Audio {}Hz {}ch", a.sample_rate, a.channels),
+        (None, None) => "MPEG-TS".to_string(),
+    };
+    Ok(DecodedMedia {
+        duration_secs,
+        video_frames,
+        audio,
+        label,
+    })
+}
+
 fn decode_audio_symphonia(
     bytes: Vec<u8>,
     ext_hint: Option<&str>,
@@ -2491,5 +2709,62 @@ mod tests {
         let mut media = TabMediaState::default();
         assert!(media.play_audio_cue(&[], 1.0).is_err());
         assert!(media.play_audio_cue(&vec![0u8; 5 * 1024 * 1024], 1.0).is_err());
+    }
+
+    #[test]
+    fn demuxes_mpegts_pat_pmt_pes_elementary_streams() {
+        let mut pat = [0xFFu8; 188];
+        pat[0] = 0x47;
+        pat[1] = 0x40;
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        pat[4] = 0x00; // pointer field
+        // table_id=0x00, section_length=13 (0xB00D)
+        pat[5] = 0x00;
+        pat[6] = 0xB0;
+        pat[7] = 0x0D;
+        pat[8..10].copy_from_slice(&1u16.to_be_bytes());
+        pat[10] = 0xC1;
+        pat[11] = 0;
+        pat[12] = 0;
+        // program 1 -> PMT PID 0x0100
+        pat[13..15].copy_from_slice(&1u16.to_be_bytes());
+        pat[15..17].copy_from_slice(&0xE100u16.to_be_bytes());
+
+        let mut pmt = [0xFFu8; 188];
+        pmt[0] = 0x47;
+        pmt[1] = 0x41;
+        pmt[2] = 0x00;
+        pmt[3] = 0x10;
+        pmt[4] = 0x00;
+        // table_id=0x02, section_length=18
+        pmt[5] = 0x02;
+        pmt[6] = 0xB0;
+        pmt[7] = 0x12;
+        pmt[8..10].copy_from_slice(&1u16.to_be_bytes());
+        pmt[10] = 0xC1;
+        pmt[13..15].copy_from_slice(&0xE101u16.to_be_bytes()); // PCR PID
+        pmt[15..17].copy_from_slice(&0xF000u16.to_be_bytes()); // prog_info_len = 0
+        // AAC ADTS stream_type=0x0F on PID 0x0101
+        pmt[17] = 0x0F;
+        pmt[18..20].copy_from_slice(&0xE101u16.to_be_bytes());
+        pmt[20..22].copy_from_slice(&0xF000u16.to_be_bytes());
+
+        let mut pes_pkt = [0xFFu8; 188];
+        pes_pkt[0] = 0x47;
+        pes_pkt[1] = 0x41;
+        pes_pkt[2] = 0x01;
+        pes_pkt[3] = 0x10;
+        pes_pkt[4..13].copy_from_slice(&[0x00, 0x00, 0x01, 0xC0, 0x00, 0x10, 0x80, 0x00, 0x00]);
+        pes_pkt[13..17].copy_from_slice(b"RIFF");
+
+        let mut ts = Vec::with_capacity(188 * 3);
+        ts.extend_from_slice(&pat);
+        ts.extend_from_slice(&pmt);
+        ts.extend_from_slice(&pes_pkt);
+        assert!(looks_mpegts(&ts));
+        let (audio_es, hint, _) = extract_mpegts_elementary_streams(&ts);
+        assert_eq!(hint, Some("aac"));
+        assert!(audio_es.starts_with(b"RIFF"));
     }
 }

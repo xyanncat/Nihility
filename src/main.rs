@@ -4,6 +4,7 @@ mod devtools;
 mod dom;
 mod downloads;
 mod forms;
+mod gpu;
 mod image_cache;
 mod importer;
 mod layout;
@@ -14,6 +15,8 @@ mod script;
 mod shield;
 mod style;
 mod ui;
+mod vault_crypto;
+mod webrtc;
 mod ws;
 
 use crate::browser::{load_page_sync, AppEvent, BrowserState, FetchOutcome};
@@ -23,6 +26,7 @@ use crate::devtools::{
     DevToolsAction, DevToolsState, DevToolsTab, NET_FILTER_BAR_HEIGHT,
 };
 use crate::forms::FormControlKind;
+use crate::gpu::CompositorSurface;
 use crate::layout::layout_document_with_frames;
 use crate::media::TabMediaState;
 use crate::net::normalize_url;
@@ -31,8 +35,7 @@ use crate::script::TabScriptRuntime;
 use crate::shield::ShieldPolicy;
 use crate::style::{compute_styles_for_viewport, StyleViewport};
 use crate::ui::{render_browser_frame, ToolbarLayout, UiAction, UiState, CHROME_HEIGHT};
-use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -51,9 +54,8 @@ struct NihilityApp {
     devtools: DevToolsState,
     modifiers: ModifiersState,
     was_in_chrome: bool,
-    window: Option<Rc<Window>>,
-    _context: Option<softbuffer::Context<Rc<Window>>>,
-    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    window: Option<Arc<Window>>,
+    compositor: Option<CompositorSurface>,
 }
 
 impl NihilityApp {
@@ -82,8 +84,7 @@ impl NihilityApp {
             modifiers: ModifiersState::default(),
             was_in_chrome: false,
             window: None,
-            _context: None,
-            surface: None,
+            compositor: None,
         }
     }
 
@@ -298,19 +299,16 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
             .with_title("Nihility")
             .with_inner_size(LogicalSize::new(1120.0, 760.0))
             .with_window_icon(load_window_icon());
-        let window = Rc::new(
+        let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("failed to create Nihility window"),
         );
-        let context =
-            softbuffer::Context::new(window.clone()).expect("failed to create softbuffer context");
-        let surface =
-            softbuffer::Surface::new(&context, window.clone()).expect("failed to create surface");
+        let compositor =
+            CompositorSurface::new(Arc::clone(&window)).expect("failed to init compositor");
 
         self.window = Some(window);
-        self._context = Some(context);
-        self.surface = Some(surface);
+        self.compositor = Some(compositor);
 
         let initial = self.browser.active().current_url.clone();
         self.navigate_to(initial, true);
@@ -619,6 +617,18 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             }
                             return;
                         }
+                        if self.browser.active().pending_mic_prompt_origin().is_some()
+                            && tb.mic_bar_rect().contains(mx, my)
+                        {
+                            if tb.mic_allow_rect().contains(mx, my) {
+                                self.browser.resolve_mic_prompt(true, &self.fonts, vw, vh);
+                                self.sync_window_and_redraw();
+                            } else if tb.mic_deny_rect().contains(mx, my) {
+                                self.browser.resolve_mic_prompt(false, &self.fonts, vw, vh);
+                                self.sync_window_and_redraw();
+                            }
+                            return;
+                        }
                         if self.ui.find_open && tb.find_bar_rect().contains(mx, my) {
                             self.browser.active_mut().forms.focused = None;
                             return;
@@ -739,7 +749,8 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         tb.viewport.height,
                     );
                 } else {
-                    self.browser.scroll_by(dy, tb.viewport.height);
+                    self.browser
+                        .scroll_by_with_layout(dy, &self.fonts, tb.viewport.width, tb.viewport.height);
                 }
                 self.update_hover();
                 if let Some(win) = &self.window {
@@ -841,7 +852,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     self.ui.find_open = true;
                     self.ui.update_find_matches(&self.browser.active().layout.texts);
                     if let Some(first) = self.ui.find_matches.first().copied() {
-                        let (_, vh) = self.viewport_dims();
+                        let (vw, vh) = self.viewport_dims();
                         self.browser.scroll_rect_into_view(first.y, first.height, vh);
                     }
                     if let Some(win) = &self.window {
@@ -852,7 +863,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 if event.logical_key == Key::Named(NamedKey::F3) {
                     if !self.ui.find_matches.is_empty() {
                         if let Some(hit) = self.ui.step_find(!shift) {
-                            let (_, vh) = self.viewport_dims();
+                            let (vw, vh) = self.viewport_dims();
                             self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
                         }
                         if let Some(win) = &self.window {
@@ -993,7 +1004,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                             self.ui.append_find_text(&pasted);
                             self.ui.update_find_matches(&self.browser.active().layout.texts);
                             if let Some(first) = self.ui.find_matches.first().copied() {
-                                let (_, vh) = self.viewport_dims();
+                                let (vw, vh) = self.viewport_dims();
                                 self.browser.scroll_rect_into_view(first.y, first.height, vh);
                             }
                             if let Some(win) = &self.window {
@@ -1072,7 +1083,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                         }
                         Key::Named(NamedKey::Enter) => {
                             if let Some(hit) = self.ui.step_find(!shift) {
-                                let (_, vh) = self.viewport_dims();
+                                let (vw, vh) = self.viewport_dims();
                                 self.browser.scroll_rect_into_view(hit.y, hit.height, vh);
                             }
                             if let Some(win) = &self.window {
@@ -1093,7 +1104,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                                     self.ui
                                         .update_find_matches(&self.browser.active().layout.texts);
                                     if let Some(first) = self.ui.find_matches.first().copied() {
-                                        let (_, vh) = self.viewport_dims();
+                                        let (vw, vh) = self.viewport_dims();
                                         self.browser
                                             .scroll_rect_into_view(first.y, first.height, vh);
                                     }
@@ -1233,7 +1244,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     return;
                 }
 
-                let (_, vh) = self.viewport_dims();
+                let (vw, vh) = self.viewport_dims();
                 let active_scroll = self.browser.active().scroll_y;
                 let active_h = self.browser.active().layout.content_height;
                 if event.logical_key == Key::Named(NamedKey::Enter) {
@@ -1266,38 +1277,37 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                     _ => None,
                 };
                 if let Some(dy) = delta {
-                    self.browser.scroll_by(dy, vh);
+                    self.browser.scroll_by_with_layout(dy, &self.fonts, vw, vh);
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
+                let (Some(window), Some(compositor)) = (&self.window, &mut self.compositor) else {
                     return;
                 };
                 let size = window.inner_size();
-                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-                else {
-                    return;
-                };
-                if surface.resize(w, h).is_err() {
+                if size.width == 0 || size.height == 0 {
                     return;
                 }
-                let Ok(mut buffer) = surface.buffer_mut() else {
-                    return;
-                };
-                render_browser_frame(
-                    &mut buffer,
-                    size.width as usize,
-                    size.height as usize,
-                    &self.fonts,
-                    self.toolbar_logo.as_ref(),
-                    &self.browser,
-                    &self.ui,
-                    &self.devtools,
-                );
-                let _ = buffer.present();
+                let fonts = &self.fonts;
+                let logo = self.toolbar_logo.as_ref();
+                let browser = &self.browser;
+                let ui = &self.ui;
+                let devtools = &self.devtools;
+                compositor.render_and_present(size.width, size.height, |buffer| {
+                    render_browser_frame(
+                        buffer,
+                        size.width as usize,
+                        size.height as usize,
+                        fonts,
+                        logo,
+                        browser,
+                        ui,
+                        devtools,
+                    );
+                });
             }
             _ => {}
         }

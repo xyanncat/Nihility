@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `1.0.x` | Yes |
-| `< 1.0.0` | Upgrade to latest `1.0.x` |
+| `2.0.x` | Yes |
+| `< 2.0.0` | Upgrade to `2.0.0` |
 
 ## Reporting a Vulnerability
 

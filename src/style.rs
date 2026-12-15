@@ -72,6 +72,7 @@ pub enum PositionKind {
     Relative,
     Absolute,
     Fixed,
+    Sticky,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +158,23 @@ pub struct LinearGradient {
     pub bottom: Color,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CssKeyframeSpec {
+    pub opacity_from: Option<f32>,
+    pub opacity_to: Option<f32>,
+    pub tx_from: f32,
+    pub ty_from: f32,
+    pub tx_to: f32,
+    pub ty_to: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CssAnimation {
+    pub name: String,
+    pub duration_ms: u32,
+    pub loop_infinite: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
@@ -178,6 +196,8 @@ pub struct ComputedStyle {
     pub overflow_hidden: bool,
     pub overflow_scroll: bool,
     pub transform_offset: (f32, f32),
+    pub custom_font: Option<String>,
+    pub animation: Option<CssAnimation>,
     pub margin: Edges,
     pub margin_auto_left: bool,
     pub margin_auto_right: bool,
@@ -229,6 +249,8 @@ impl Default for ComputedStyle {
             overflow_hidden: false,
             overflow_scroll: false,
             transform_offset: (0.0, 0.0),
+            custom_font: None,
+            animation: None,
             margin: Edges::default(),
             margin_auto_left: false,
             margin_auto_right: false,
@@ -312,11 +334,53 @@ struct Rule {
 #[derive(Clone)]
 pub struct StyleTree {
     pub styles: Vec<ComputedStyle>,
+    pub keyframes: HashMap<String, CssKeyframeSpec>,
 }
 
 impl StyleTree {
     pub fn get(&self, id: NodeId) -> &ComputedStyle {
         &self.styles[id]
+    }
+
+    pub fn has_sticky(&self) -> bool {
+        self.styles.iter().any(|s| s.position == PositionKind::Sticky)
+    }
+
+    pub fn has_animations(&self) -> bool {
+        !self.keyframes.is_empty() && self.styles.iter().any(|s| s.animation.is_some())
+    }
+
+    pub fn advance_animations(&mut self, elapsed_secs: f32) -> bool {
+        if !self.has_animations() || !elapsed_secs.is_finite() {
+            return false;
+        }
+        let mut changed = false;
+        for st in &mut self.styles {
+            let Some(anim) = &st.animation else {
+                continue;
+            };
+            let Some(kf) = self.keyframes.get(&anim.name) else {
+                continue;
+            };
+            let dur = (anim.duration_ms.max(50) as f32) / 1000.0;
+            let t = if anim.loop_infinite {
+                (elapsed_secs % dur) / dur
+            } else {
+                (elapsed_secs / dur).clamp(0.0, 1.0)
+            };
+            if let (Some(a0), Some(a1)) = (kf.opacity_from, kf.opacity_to) {
+                st.opacity = (a0 + (a1 - a0) * t).clamp(0.0, 1.0);
+                changed = true;
+            }
+            if kf.tx_from != kf.tx_to || kf.ty_from != kf.ty_to {
+                st.transform_offset = (
+                    kf.tx_from + (kf.tx_to - kf.tx_from) * t,
+                    kf.ty_from + (kf.ty_to - kf.ty_from) * t,
+                );
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -331,16 +395,21 @@ pub fn compute_styles_for_viewport(
     viewport: StyleViewport,
 ) -> StyleTree {
     let mut rules = parse_stylesheet_for_viewport(USER_AGENT_CSS, viewport);
+    let mut keyframes = HashMap::new();
     for css in external_css {
-        rules.extend(parse_stylesheet_for_viewport(css, viewport));
+        let (r, kf) = parse_stylesheet_and_keyframes(css, viewport);
+        rules.extend(r);
+        keyframes.extend(kf);
     }
     for css in doc.inline_style_blocks() {
-        rules.extend(parse_stylesheet_for_viewport(&css, viewport));
+        let (r, kf) = parse_stylesheet_and_keyframes(&css, viewport);
+        rules.extend(r);
+        keyframes.extend(kf);
     }
 
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     compute_node(doc, doc.root(), None, &rules, &mut styles, 0);
-    StyleTree { styles }
+    StyleTree { styles, keyframes }
 }
 
 type SpecificityKey = (u8, u32, u32, u32, usize);
@@ -446,6 +515,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         italic: parent.italic,
         underline: parent.underline,
         font_family: parent.font_family,
+        custom_font: parent.custom_font.clone(),
         text_align: parent.text_align,
         preformatted: parent.preformatted,
         vars: parent.vars.clone(),
@@ -533,14 +603,22 @@ fn strip_comments(css: &str) -> String {
 }
 
 fn parse_stylesheet_for_viewport(css: &str, viewport: StyleViewport) -> Vec<Rule> {
+    parse_stylesheet_and_keyframes(css, viewport).0
+}
+
+fn parse_stylesheet_and_keyframes(
+    css: &str,
+    viewport: StyleViewport,
+) -> (Vec<Rule>, HashMap<String, CssKeyframeSpec>) {
     let mut rules = Vec::new();
+    let mut keyframes = HashMap::new();
     let mut end = css.len().min(MAX_CSS_BYTES);
     while !css.is_char_boundary(end) {
         end -= 1;
     }
     let clean = strip_comments(&css[..end]);
-    parse_stylesheet_inner(&clean, viewport, 0, &mut rules);
-    rules
+    parse_stylesheet_inner(&clean, viewport, 0, &mut rules, &mut keyframes);
+    (rules, keyframes)
 }
 
 fn parse_stylesheet_inner(
@@ -548,6 +626,7 @@ fn parse_stylesheet_inner(
     viewport: StyleViewport,
     media_depth: usize,
     rules: &mut Vec<Rule>,
+    keyframes: &mut HashMap<String, CssKeyframeSpec>,
 ) {
     let chars: Vec<char> = clean.chars().collect();
     let mut i = 0;
@@ -591,7 +670,17 @@ fn parse_stylesheet_inner(
                     && eval_media_query(header_trim[6..].trim(), viewport)
                 {
                     let inner: String = chars[body_start..body_end].iter().collect();
-                    parse_stylesheet_inner(&inner, viewport, media_depth + 1, rules);
+                    parse_stylesheet_inner(&inner, viewport, media_depth + 1, rules, keyframes);
+                } else if (header_lower.starts_with("@keyframes")
+                    || header_lower.starts_with("@-webkit-keyframes"))
+                    && keyframes.len() < 64
+                {
+                    if let Some(kf_name) = header_trim.split_whitespace().nth(1) {
+                        let inner: String = chars[body_start..body_end].iter().collect();
+                        if let Some(spec) = parse_keyframes_body(&inner) {
+                            keyframes.insert(kf_name.to_ascii_lowercase(), spec);
+                        }
+                    }
                 }
             } else if i < chars.len() {
                 i += 1;
@@ -1000,7 +1089,8 @@ fn apply_declaration_value(
         },
         "position" => match v.to_ascii_lowercase().as_str() {
             "static" => style.position = PositionKind::Static,
-            "relative" | "sticky" => style.position = PositionKind::Relative,
+            "relative" => style.position = PositionKind::Relative,
+            "sticky" => style.position = PositionKind::Sticky,
             "absolute" => style.position = PositionKind::Absolute,
             "fixed" => style.position = PositionKind::Fixed,
             _ => {}
@@ -1063,6 +1153,32 @@ fn apply_declaration_value(
         "transform" => {
             if let Some(off) = parse_transform_translate(v, style.font_size) {
                 style.transform_offset = off;
+            }
+        }
+        "animation" => {
+            let mut dur_ms = 300u32;
+            let mut loop_inf = false;
+            let mut name_opt: Option<String> = None;
+            for tok in v.split_whitespace() {
+                let low = tok.trim().trim_matches(',').to_ascii_lowercase();
+                if low == "infinite" {
+                    loop_inf = true;
+                } else if let Some(ms) = parse_duration_ms(&low) {
+                    dur_ms = ms;
+                } else if !matches!(
+                    low.as_str(),
+                    "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear" | "forwards" | "both" | "none"
+                ) && name_opt.is_none()
+                {
+                    name_opt = Some(low);
+                }
+            }
+            if let Some(anim_name) = name_opt {
+                style.animation = Some(CssAnimation {
+                    name: anim_name,
+                    duration_ms: dur_ms,
+                    loop_infinite: loop_inf,
+                });
             }
         }
         "border-color" => {
@@ -1322,6 +1438,19 @@ fn apply_declaration_value(
         }
         "font-family" => {
             let lower = v.to_ascii_lowercase();
+            let primary = v
+                .split(',')
+                .next()
+                .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
+                .unwrap_or_default();
+            if !primary.is_empty()
+                && !matches!(
+                    primary.as_str(),
+                    "sans-serif" | "serif" | "monospace" | "system-ui" | "ui-sans-serif" | "inherit"
+                )
+            {
+                style.custom_font = Some(primary);
+            }
             if lower.contains("mono") || lower.contains("consolas") || lower.contains("courier") {
                 style.font_family = FontFamilyKind::Monospace;
             } else if lower.contains("serif") && !lower.contains("sans-serif") {
@@ -1824,6 +1953,150 @@ th { font-weight: bold; }
 iframe { display: block; box-sizing: border-box; border-width: 1px; border-color: #94a3b8; }
 "#;
 
+fn parse_duration_ms(s: &str) -> Option<u32> {
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v = parse_finite_f32(ms)?;
+        Some(v.round().clamp(50.0, 60_000.0) as u32)
+    } else if let Some(sec) = s.strip_suffix('s') {
+        let v = parse_finite_f32(sec)?;
+        Some((v * 1000.0).round().clamp(50.0, 60_000.0) as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_keyframes_body(body: &str) -> Option<CssKeyframeSpec> {
+    let mut spec = CssKeyframeSpec::default();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(open) = body[pos..].find('{') else {
+            break;
+        };
+        let sel = body[pos..pos + open].trim().to_ascii_lowercase();
+        let after_open = pos + open + 1;
+        let Some(close) = body[after_open..].find('}') else {
+            break;
+        };
+        let decls = parse_declarations(&body[after_open..after_open + close]);
+        let is_from = sel == "from" || sel == "0%";
+        let is_to = sel == "to" || sel == "100%";
+        for d in decls {
+            match d.name.as_str() {
+                "opacity" => {
+                    if let Some(a) = parse_finite_f32(&d.value).map(|v| v.clamp(0.0, 1.0)) {
+                        if is_from {
+                            spec.opacity_from = Some(a);
+                        } else if is_to {
+                            spec.opacity_to = Some(a);
+                        }
+                    }
+                }
+                "transform" => {
+                    if let Some((tx, ty)) = parse_transform_translate(&d.value, 16.0) {
+                        if is_from {
+                            spec.tx_from = tx;
+                            spec.ty_from = ty;
+                        } else if is_to {
+                            spec.tx_to = tx;
+                            spec.ty_to = ty;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos = after_open + close + 1;
+    }
+    if spec.opacity_from.is_some()
+        || spec.opacity_to.is_some()
+        || spec.tx_from != spec.tx_to
+        || spec.ty_from != spec.ty_to
+    {
+        Some(spec)
+    } else {
+        None
+    }
+}
+
+/// Extract `@font-face` `(family, url)` declarations safe for fetching via Shield.
+pub fn extract_font_face_urls(css: &str, base_url: &url::Url) -> Vec<(String, url::Url)> {
+    let mut out = Vec::new();
+    let clean_end = {
+        let mut e = css.len().min(MAX_CSS_BYTES);
+        while e > 0 && !css.is_char_boundary(e) {
+            e -= 1;
+        }
+        e
+    };
+    let clean = strip_comments(&css[..clean_end]);
+    let lower = clean.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < lower.len() && out.len() < 16 {
+        let Some(at_idx) = lower[pos..].find("@font-face") else {
+            break;
+        };
+        let after_at = pos + at_idx + 10;
+        let Some(open) = clean[after_at..].find('{') else {
+            break;
+        };
+        let body_start = after_at + open + 1;
+        let Some(close) = clean[body_start..].find('}') else {
+            break;
+        };
+        let body = &clean[body_start..body_start + close];
+        let decls = parse_declarations(body);
+        let mut family: Option<String> = None;
+        let mut font_url: Option<url::Url> = None;
+        for d in decls {
+            if d.name == "font-family" {
+                let f = d
+                    .value
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_ascii_lowercase();
+                if !f.is_empty() {
+                    family = Some(f);
+                }
+            } else if d.name == "src" && font_url.is_none() {
+                let mut rest = d.value.as_str();
+                while let Some(u_idx) = rest.to_ascii_lowercase().find("url(") {
+                    let after_u = &rest[u_idx + 4..];
+                    let Some(u_end) = after_u.find(')') else {
+                        break;
+                    };
+                    let raw = after_u[..u_end]
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    if let Ok(resolved) = base_url.join(raw) {
+                        if matches!(resolved.scheme(), "http" | "https") {
+                            let path_low = resolved.path().to_ascii_lowercase();
+                            if path_low.ends_with(".woff2")
+                                || path_low.ends_with(".woff")
+                                || path_low.ends_with(".ttf")
+                                || path_low.ends_with(".otf")
+                                || font_url.is_none()
+                            {
+                                font_url = Some(resolved);
+                                if path_low.ends_with(".woff2") || path_low.ends_with(".ttf") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    rest = &after_u[u_end + 1..];
+                }
+            }
+        }
+        if let (Some(fam), Some(u)) = (family, font_url) {
+            if !out.iter().any(|(f, _)| f == &fam) {
+                out.push((fam, u));
+            }
+        }
+        pos = body_start + close + 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2009,5 +2282,29 @@ mod tests {
         );
         assert_eq!(ps.transform_offset, (6.0, 4.0));
         assert!((styles.get(b_id).opacity - 0.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_font_face_sticky_position_and_keyframes_animation() {
+        let css = r#"
+            @font-face { font-family: "NihilitySans"; src: url("/fonts/nihility.woff2") format("woff2"); }
+            @keyframes fadeSlide { from { opacity: 0.0; transform: translate(0px, 10px); } to { opacity: 1.0; transform: translate(0px, 0px); } }
+            .hdr { position: sticky; top: 12px; font-family: "NihilitySans", sans-serif; animation: fadeSlide 500ms infinite; }
+        "#;
+        let base = url::Url::parse("https://example.com/app.css").unwrap();
+        let faces = extract_font_face_urls(css, &base);
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].0, "nihilitysans");
+        assert_eq!(faces[0].1.as_str(), "https://example.com/fonts/nihility.woff2");
+
+        let html = format!("<html><head><style>{css}</style></head><body><div id=\"h\" class=\"hdr\">Top</div></body></html>");
+        let doc = crate::dom::parse_html(&html);
+        let h_id = doc.find_by_id("h").unwrap();
+        let mut st = compute_styles(&doc, &[]);
+        assert_eq!(st.get(h_id).position, PositionKind::Sticky);
+        assert_eq!(st.get(h_id).custom_font.as_deref(), Some("nihilitysans"));
+        assert!(st.advance_animations(0.25));
+        assert!((st.get(h_id).opacity - 0.5).abs() < 0.02);
+        assert!((st.get(h_id).transform_offset.1 - 5.0).abs() < 0.2);
     }
 }

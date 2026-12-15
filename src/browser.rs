@@ -13,7 +13,7 @@ use crate::importer::{
     percent_decode_path, Bookmark, BrowserSource, VaultEntry,
 };
 use crate::layout::{
-    layout_document_with_scrolls, EmbeddedFrame, LayoutOutput, MediaHitAction,
+    layout_document_with_viewport_scroll, EmbeddedFrame, LayoutOutput, MediaHitAction,
 };
 use crate::media::{
     decode_media_bytes, discover_media_sources, is_hls_playlist, parse_hls_m3u8, DecodedMedia,
@@ -27,7 +27,10 @@ use crate::net::{
 use crate::paint::{FontEngine, RgbaSprite};
 use crate::script::{JsMediaCommand, TabScriptRuntime};
 use crate::shield::{escape_html, render_blocked_html, BlockReason, ShieldPolicy, ShieldState};
-use crate::style::{compute_styles, compute_styles_for_viewport, StyleTree, StyleViewport};
+use crate::style::{
+    compute_styles, compute_styles_for_viewport, extract_font_face_urls, StyleTree, StyleViewport,
+};
+use crate::webrtc::MicPermissionState;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,6 +38,21 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use url::Url;
 use winit::event_loop::EventLoopProxy;
+use zeroize::{Zeroize, Zeroizing};
+
+fn extract_form_query_param(query: Option<&str>, key: &str) -> Zeroizing<String> {
+    let Some(q) = query else {
+        return Zeroizing::new(String::new());
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Zeroizing::new(percent_decode_path(&v.replace('+', " ")));
+            }
+        }
+    }
+    Zeroizing::new(String::new())
+}
 
 const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_ACTIVE_MEDIA_WORKERS: usize = 8;
@@ -60,6 +78,7 @@ pub enum FetchOutcome {
         title: String,
         doc: Document,
         external_css: Vec<String>,
+        web_fonts: Vec<(String, Vec<u8>)>,
         scripts: Vec<(String, bool)>,
         status: u16,
         images: HashMap<String, Arc<RgbaSprite>>,
@@ -120,9 +139,11 @@ pub struct TabState {
     pub animated_images: HashMap<String, AnimatedSprite>,
     pub page_frames: HashMap<String, EmbeddedFrame>,
     pub last_anim_tick: Instant,
+    pub anim_started_at: Instant,
     pub media: TabMediaState,
     inflight_media_jobs: Vec<InflightMediaJob>,
     pub external_css: Vec<String>,
+    pub web_fonts: Vec<(String, Vec<u8>)>,
     pub script: Option<TabScriptRuntime>,
     pub forms: FormState,
     pub scroll_y: f32,
@@ -157,9 +178,11 @@ impl TabState {
             animated_images: HashMap::new(),
             page_frames: HashMap::new(),
             last_anim_tick: Instant::now(),
+            anim_started_at: Instant::now(),
             media: TabMediaState::default(),
             inflight_media_jobs: Vec::new(),
             external_css: Vec::new(),
+            web_fonts: Vec::new(),
             script: None,
             forms: FormState::default(),
             scroll_y: 0.0,
@@ -179,6 +202,21 @@ impl TabState {
 
     pub fn can_go_back(&self) -> bool {
         self.history_index.map(|i| i > 0).unwrap_or(false)
+    }
+
+    pub fn pending_mic_prompt_origin(&self) -> Option<String> {
+        let rt = self.script.as_ref()?;
+        match &rt.host().borrow().mic_permission {
+            MicPermissionState::PromptPending(origin) => Some(origin.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn is_mic_active(&self) -> bool {
+        let Some(rt) = self.script.as_ref() else {
+            return false;
+        };
+        matches!(rt.host().borrow().mic_permission, MicPermissionState::Granted(_))
     }
 
     pub fn can_go_forward(&self) -> bool {
@@ -219,6 +257,8 @@ pub struct BrowserState {
     pub bookmarks: Vec<Bookmark>,
     pub vault: Vec<VaultEntry>,
     pub vault_reveal_passwords: bool,
+    pub vault_disk_enabled: bool,
+    pub vault_disk_path: Option<PathBuf>,
     pub import_notes: Vec<String>,
     pub image_cache: ImageCache,
     pub cookie_jar: CookieJar,
@@ -239,6 +279,8 @@ impl BrowserState {
             bookmarks: Vec::new(),
             vault: Vec::new(),
             vault_reveal_passwords: false,
+            vault_disk_enabled: false,
+            vault_disk_path: crate::vault_crypto::default_vault_path(),
             import_notes: Vec::new(),
             image_cache: ImageCache::new(),
             cookie_jar: CookieJar::new(),
@@ -322,6 +364,8 @@ impl BrowserState {
     ) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            let wf = self.tabs[idx].web_fonts.clone();
+            fonts.sync_web_fonts(&wf);
             self.relayout(fonts, viewport_w, viewport_h);
         }
     }
@@ -547,6 +591,29 @@ impl BrowserState {
             );
             return;
         }
+        if sub.action_url.scheme() == "nihility" {
+            let action = sub
+                .action_url
+                .host_str()
+                .unwrap_or(sub.action_url.path())
+                .to_string();
+            if action == "vault-save" || action == "vault-unlock" {
+                let mut fields = sub.fields;
+                let mut pass_raw = String::new();
+                for (k, v) in &mut fields {
+                    if k == "passphrase" {
+                        pass_raw = std::mem::take(v);
+                    } else {
+                        v.zeroize();
+                    }
+                }
+                let pass = Zeroizing::new(pass_raw);
+                let tab_idx = self.active_tab;
+                self.cancel_pending_requests(tab_idx);
+                self.perform_vault_action(tab_idx, &action, pass, fonts, viewport_w);
+                return;
+            }
+        }
         let encoded = encode_form_urlencoded(&sub.fields);
         let same_site = base_url.origin() == sub.action_url.origin();
         match sub.method {
@@ -725,6 +792,70 @@ impl BrowserState {
         });
     }
 
+    fn perform_vault_action(
+        &mut self,
+        tab_idx: usize,
+        action: &str,
+        pass: Zeroizing<String>,
+        fonts: &FontEngine,
+        viewport_w: f32,
+    ) {
+        match action {
+            "vault-save" => {
+                if let Some(path) = self.vault_disk_path.clone() {
+                    match crate::vault_crypto::write_encrypted_vault(
+                        &path,
+                        &pass,
+                        &self.bookmarks,
+                        &self.vault,
+                    ) {
+                        Ok(()) => {
+                            self.vault_disk_enabled = true;
+                            self.import_notes = vec![format!(
+                                "Encrypted {} bookmark(s) and {} login(s) to {} (Argon2id + AES-256-GCM).",
+                                self.bookmarks.len(),
+                                self.vault.len(),
+                                path.display()
+                            )];
+                        }
+                        Err(err) => {
+                            self.import_notes = vec![format!("Encrypted vault save failed: {err}")];
+                        }
+                    }
+                }
+            }
+            "vault-unlock" => {
+                if let Some(path) = self.vault_disk_path.clone() {
+                    match crate::vault_crypto::read_encrypted_vault(&path, &pass) {
+                        Ok((bms, logins)) => {
+                            for entry in &mut self.vault {
+                                entry.wipe_secret();
+                            }
+                            self.bookmarks = bms;
+                            self.vault = logins;
+                            self.vault_disk_enabled = true;
+                            self.import_notes = vec![format!(
+                                "Unlocked encrypted vault: {} bookmark(s) and {} login(s) loaded to RAM.",
+                                self.bookmarks.len(),
+                                self.vault.len()
+                            )];
+                        }
+                        Err(err) => {
+                            self.import_notes = vec![format!("Vault unlock failed: {err}")];
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        drop(pass);
+        let target = Url::parse("about:vault").unwrap();
+        self.tabs[tab_idx].current_url = target.clone();
+        if let Some(outcome) = self.render_internal_about(&target) {
+            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+        }
+    }
+
     fn handle_internal_action(
         &mut self,
         url: &Url,
@@ -783,6 +914,49 @@ impl BrowserState {
                             self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
                         }
                     }
+                    "vault-save" | "vault-unlock" => {
+                        let pass = extract_form_query_param(url.query(), "passphrase");
+                        self.perform_vault_action(tab_idx, action, pass, fonts, viewport_w);
+                    }
+                    "vault-lock" => {
+                        for entry in &mut self.vault {
+                            entry.wipe_secret();
+                        }
+                        self.vault.clear();
+                        self.bookmarks.clear();
+                        self.vault_reveal_passwords = false;
+                        self.vault_disk_enabled = false;
+                        self.import_notes = vec![
+                            "RAM vault locked and zeroized. Encrypted disk file untouched."
+                                .to_string(),
+                        ];
+                        let target = Url::parse("about:vault").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
+                    "vault-wipe" => {
+                        if let Some(path) = self.vault_disk_path.clone() {
+                            match crate::vault_crypto::wipe_encrypted_vault(&path) {
+                                Ok(()) => {
+                                    self.vault_disk_enabled = false;
+                                    self.import_notes = vec![format!(
+                                        "Overwrote with zeros and deleted encrypted vault at {}.",
+                                        path.display()
+                                    )];
+                                }
+                                Err(err) => {
+                                    self.import_notes = vec![format!("Vault wipe failed: {err}")];
+                                }
+                            }
+                        }
+                        let target = Url::parse("about:vault").unwrap();
+                        self.tabs[tab_idx].current_url = target.clone();
+                        if let Some(outcome) = self.render_internal_about(&target) {
+                            self.apply_outcome_to_tab(tab_idx, Ok(outcome), false, None, fonts, viewport_w);
+                        }
+                    }
                     "toggle-https-only" => {
                         self.shield.policy.https_only = !self.shield.policy.https_only;
                         let target = Url::parse("about:shield").unwrap();
@@ -811,6 +985,8 @@ impl BrowserState {
                             tab.page_frames.clear();
                             tab.media.reset();
                             tab.inflight_media_jobs.clear();
+                            tab.external_css.clear();
+                            tab.web_fonts.clear();
                             tab.script = None;
                             tab.doc = parse_html("");
                             tab.forms.reset();
@@ -831,6 +1007,7 @@ impl BrowserState {
                                 .to_string(),
                         ];
                         self.shield.recent_blocked.clear();
+                        fonts.sync_web_fonts(&[]);
                         let target = Url::parse("about:nihility").unwrap();
                         self.tabs[tab_idx].current_url = target.clone();
                         let res = load_page_sync(&target, &self.shield.policy);
@@ -926,6 +1103,7 @@ impl BrowserState {
             media: HashMap::new(),
             media_errors: HashMap::new(),
             external_css: Vec::new(),
+            web_fonts: Vec::new(),
             scripts: Vec::new(),
             set_cookies: Vec::new(),
             blocked_subresources: Vec::new(),
@@ -1015,6 +1193,18 @@ impl BrowserState {
             "Reveal Passwords"
         };
         let notes = render_notes_html(&self.import_notes);
+        let disk_exists = self
+            .vault_disk_path
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        let disk_status = if self.vault_disk_enabled {
+            "Unlocked &amp; Opt-In Encrypted Persistence Active (Argon2id + AES-256-GCM)"
+        } else if disk_exists {
+            "Encrypted Vault Found on Disk (Locked — Zero-Log RAM Active)"
+        } else {
+            "Zero-Log RAM-Only Default (No Disk File Created)"
+        };
         format!(
             r#"<!doctype html><html><head><title>In-Memory Vault — Nihility</title><style>
             body {{ background-color: #0e1017; color: #e4e7f0; padding: 36px 24px; }}
@@ -1025,8 +1215,12 @@ impl BrowserState {
             code {{ background-color: #202636; padding: 2px 6px; }}
             </style></head><body><div class="shell">
             <h1>In-Memory Login Vault ({})</h1>
-            <p>Zero-log invariant: credentials live strictly in RAM and wipe when Nihility exits.</p>
-            <p><a href="nihility://import-logins-downloads">Scan Downloads for Chrome/Brave CSV</a> | <a href="nihility://toggle-vault-reveal">{toggle_label}</a> | <a href="about:nihility">Home</a></p>
+            <p>Status: <strong>{disk_status}</strong>. Zero-log default: zero history or tracking ever touches disk.</p>
+            <p><a href="nihility://import-logins-downloads">Scan Downloads for Chrome/Brave CSV</a> | <a href="nihility://toggle-vault-reveal">{toggle_label}</a> | <a href="nihility://vault-lock">Lock RAM Vault</a> | <a href="nihility://vault-wipe">Shred Disk Vault</a> | <a href="about:nihility">Home</a></p>
+            <div class="card">
+              <form action="nihility://vault-save" method="GET"><label>Encrypt &amp; Save Bookmarks/Logins (Opt-In): </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Encrypt &amp; Save</button></form>
+              <form action="nihility://vault-unlock" method="GET"><label>Unlock Encrypted Disk Vault: </label><input type="password" name="passphrase" placeholder="Master passphrase"><button type="submit">Unlock</button></form>
+            </div>
             {notes}
             <div class="card">{items}</div>
             </div></body></html>"#,
@@ -1165,8 +1359,14 @@ impl BrowserState {
                 dark_scheme: false,
             },
         );
+        if tab.styles.has_animations() {
+            let total_secs = Instant::now()
+                .saturating_duration_since(tab.anim_started_at)
+                .as_secs_f32();
+            tab.styles.advance_animations(total_secs);
+        }
         tab.forms.sync_from_dom(&tab.doc);
-        tab.layout = layout_document_with_scrolls(
+        tab.layout = layout_document_with_viewport_scroll(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -1177,8 +1377,18 @@ impl BrowserState {
             Some(&tab.media),
             &tab.page_frames,
             &tab.container_scroll,
+            tab.scroll_y,
         );
         tab.clamp_scroll(viewport_h);
+        if let Some(rt) = &mut tab.script {
+            let rects: HashMap<NodeId, ([f32; 4], bool)> = tab
+                .layout
+                .boxes
+                .iter()
+                .map(|b| (b.node_id, ([b.rect.x, b.rect.y, b.rect.width, b.rect.height], b.fixed)))
+                .collect();
+            rt.set_layout_geometry(rects, tab.scroll_y);
+        }
     }
 
     pub fn handle_media_click(
@@ -1222,10 +1432,10 @@ impl BrowserState {
 
     pub fn next_animation_deadline(&self) -> Option<Instant> {
         let tab = self.active();
-        if tab.animated_images.is_empty() {
+        if tab.animated_images.is_empty() && !tab.styles.has_animations() {
             return None;
         }
-        let min_wait_ms = tab
+        let img_wait_ms = tab
             .animated_images
             .values()
             .filter_map(|anim| {
@@ -1235,41 +1445,55 @@ impl BrowserState {
                 })
             })
             .min()
-            .unwrap_or(33);
+            .unwrap_or(1000);
+        let css_wait_ms = if tab.styles.has_animations() { 33 } else { 1000 };
+        let min_wait_ms = img_wait_ms.min(css_wait_ms).clamp(16, 1000);
         Some(tab.last_anim_tick + Duration::from_millis(min_wait_ms))
     }
 
     pub fn tick_animations(
         &mut self,
         now: Instant,
-        _fonts: &FontEngine,
-        _viewport_w: f32,
-        _viewport_h: f32,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
     ) -> bool {
-        let tab = self.active_mut();
-        if tab.animated_images.is_empty() {
+        let has_css_anim = self.active().styles.has_animations();
+        let has_img_anim = !self.active().animated_images.is_empty();
+        if !has_img_anim && !has_css_anim {
             return false;
         }
-        let elapsed_ms = now
-            .saturating_duration_since(tab.last_anim_tick)
-            .as_secs_f32()
-            * 1000.0;
+        let elapsed_ms = {
+            let tab = self.active();
+            now.saturating_duration_since(tab.last_anim_tick).as_secs_f32() * 1000.0
+        };
         if elapsed_ms < 16.0 {
             return false;
         }
-        tab.last_anim_tick = now;
         let mut dirty = false;
-        for (url, anim) in &mut tab.animated_images {
-            if let Some(frame_sprite) = anim.tick(elapsed_ms) {
-                if let Some(old_sprite) = tab.page_images.insert(url.clone(), frame_sprite.clone()) {
-                    for img_frag in &mut tab.layout.images {
-                        if Arc::ptr_eq(&img_frag.sprite, &old_sprite) {
-                            img_frag.sprite = frame_sprite.clone();
+        let css_ticked = {
+            let tab = self.active_mut();
+            tab.last_anim_tick = now;
+            for (url, anim) in &mut tab.animated_images {
+                if let Some(frame_sprite) = anim.tick(elapsed_ms) {
+                    if let Some(old_sprite) = tab.page_images.insert(url.clone(), frame_sprite.clone()) {
+                        for img_frag in &mut tab.layout.images {
+                            if Arc::ptr_eq(&img_frag.sprite, &old_sprite) {
+                                img_frag.sprite = frame_sprite.clone();
+                            }
                         }
                     }
+                    dirty = true;
                 }
-                dirty = true;
             }
+            let total_secs = now
+                .saturating_duration_since(tab.anim_started_at)
+                .as_secs_f32();
+            tab.styles.advance_animations(total_secs)
+        };
+        if css_ticked {
+            self.relayout(fonts, viewport_w, viewport_h);
+            dirty = true;
         }
         dirty
     }
@@ -1281,6 +1505,29 @@ impl BrowserState {
         let tab = self.active_mut();
         tab.scroll_y += delta_y;
         tab.clamp_scroll(viewport_h);
+        let sy = tab.scroll_y;
+        if let Some(rt) = &mut tab.script {
+            let rects: HashMap<NodeId, ([f32; 4], bool)> = tab
+                .layout
+                .boxes
+                .iter()
+                .map(|b| (b.node_id, ([b.rect.x, b.rect.y, b.rect.width, b.rect.height], b.fixed)))
+                .collect();
+            rt.set_layout_geometry(rects, sy);
+        }
+    }
+
+    pub fn scroll_by_with_layout(
+        &mut self,
+        delta_y: f32,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        self.scroll_by(delta_y, viewport_h);
+        if self.active().styles.has_sticky() {
+            self.relayout(fonts, viewport_w, viewport_h);
+        }
     }
 
     pub fn scroll_at(
@@ -1318,7 +1565,7 @@ impl BrowserState {
                 return;
             }
         }
-        self.scroll_by(delta_y, viewport_h);
+        self.scroll_by_with_layout(delta_y, fonts, viewport_w, viewport_h);
     }
 
     pub fn scroll_rect_into_view(&mut self, rect_y: f32, rect_h: f32, viewport_h: f32) {
@@ -1584,6 +1831,24 @@ impl BrowserState {
             return true;
         }
         false
+    }
+
+    pub fn resolve_mic_prompt(
+        &mut self,
+        allow: bool,
+        fonts: &FontEngine,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let tab_idx = self.active_tab;
+        let dirty = self.tabs[tab_idx]
+            .script
+            .as_mut()
+            .map(|rt| rt.resolve_mic_prompt(allow))
+            .unwrap_or(false);
+        if dirty {
+            self.relayout(fonts, viewport_w, viewport_h);
+        }
     }
 
     fn apply_js_media_cmds(
@@ -1888,7 +2153,7 @@ impl BrowserState {
                 },
             );
             tab.forms.sync_from_dom(&tab.doc);
-            tab.layout = layout_document_with_scrolls(
+            tab.layout = layout_document_with_viewport_scroll(
                 &tab.doc,
                 &tab.styles,
                 viewport_w,
@@ -1899,8 +2164,18 @@ impl BrowserState {
                 Some(&tab.media),
                 &tab.page_frames,
                 &tab.container_scroll,
+                tab.scroll_y,
             );
             tab.clamp_scroll(viewport_h);
+            if let Some(rt) = &mut tab.script {
+                let rects: HashMap<NodeId, ([f32; 4], bool)> = tab
+                    .layout
+                    .boxes
+                    .iter()
+                    .map(|b| (b.node_id, ([b.rect.x, b.rect.y, b.rect.width, b.rect.height], b.fixed)))
+                    .collect();
+                rt.set_layout_geometry(rects, tab.scroll_y);
+            }
         }
     }
 
@@ -1924,6 +2199,7 @@ impl BrowserState {
                 title,
                 doc,
                 external_css,
+                web_fonts,
                 scripts,
                 status,
                 images,
@@ -1941,6 +2217,7 @@ impl BrowserState {
                 for (u, reason) in blocked_subresources {
                     self.shield.record_block(&u, &reason);
                 }
+                fonts.sync_web_fonts(&web_fonts);
                 self.cookie_jar.apply_set_cookies(&set_cookies);
                 for (k, sprite) in &images {
                     self.image_cache.insert(k.clone(), sprite.clone());
@@ -2031,6 +2308,8 @@ impl BrowserState {
                 tab.doc = final_doc;
                 tab.styles = final_styles;
                 tab.external_css = external_css;
+                tab.web_fonts = web_fonts;
+                tab.anim_started_at = Instant::now();
                 let init_canvases = active_script
                     .as_ref()
                     .map(|rt| rt.host().borrow().canvas_sprites.clone())
@@ -2120,6 +2399,8 @@ impl BrowserState {
                 tab.doc = doc;
                 tab.styles = styles;
                 tab.external_css.clear();
+                tab.web_fonts.clear();
+                fonts.sync_web_fonts(&[]);
                 tab.script = None;
                 tab.page_images.clear();
                 tab.animated_images.clear();
@@ -2155,6 +2436,8 @@ impl BrowserState {
                 tab.doc = doc;
                 tab.styles = styles;
                 tab.external_css.clear();
+                tab.web_fonts.clear();
+                fonts.sync_web_fonts(&[]);
                 tab.script = None;
                 tab.page_images.clear();
                 tab.animated_images.clear();
@@ -2184,7 +2467,7 @@ impl BrowserState {
         let tab = &mut self.tabs[tab_idx];
         tab.forms.sync_from_dom(&tab.doc);
         let t_layout = Instant::now();
-        tab.layout = layout_document_with_scrolls(
+        tab.layout = layout_document_with_viewport_scroll(
             &tab.doc,
             &tab.styles,
             viewport_w,
@@ -2195,7 +2478,17 @@ impl BrowserState {
             Some(&tab.media),
             &tab.page_frames,
             &tab.container_scroll,
+            tab.scroll_y,
         );
+        if let Some(rt) = &mut tab.script {
+            let rects: HashMap<NodeId, ([f32; 4], bool)> = tab
+                .layout
+                .boxes
+                .iter()
+                .map(|b| (b.node_id, ([b.rect.x, b.rect.y, b.rect.width, b.rect.height], b.fixed)))
+                .collect();
+            rt.set_layout_geometry(rects, tab.scroll_y);
+        }
         tab.timings.layout_ms = t_layout.elapsed().as_millis().min(u32::MAX as u128) as u32;
     }
 }
@@ -2254,6 +2547,48 @@ pub fn load_page_with_options(
                     level: ConsoleLevel::Warn,
                     message: format!("Shield blocked CSS {}: {reason}", u.as_str()),
                 });
+            }
+
+            let mut web_fonts = Vec::new();
+            let inline_css = doc.inline_style_blocks();
+            for css in css_blocks
+                .iter()
+                .map(String::as_str)
+                .chain(inline_css.iter().map(String::as_str))
+            {
+                for (family, font_url) in extract_font_face_urls(css, &resp.final_url) {
+                    if web_fonts.len() >= 16 {
+                        break;
+                    }
+                    match fetch_binary_subresource(&resp.final_url, &font_url, policy, 2 * 1024 * 1024) {
+                        Ok(Ok(bin)) => {
+                            network_log.push(NetworkEntry {
+                                kind: "FONT",
+                                status: bin.status.to_string(),
+                                blocked: false,
+                                url: font_url.as_str().to_string(),
+                            });
+                            web_fonts.push((family, bin.bytes));
+                        }
+                        Ok(Err((blocked_url, reason))) => {
+                            network_log.push(NetworkEntry {
+                                kind: "FONT",
+                                status: "BLOCKED".to_string(),
+                                blocked: true,
+                                url: blocked_url.as_str().to_string(),
+                            });
+                            blocked_subresources.push((blocked_url, reason));
+                        }
+                        Err(_) => {
+                            network_log.push(NetworkEntry {
+                                kind: "FONT",
+                                status: "NET_ERR".to_string(),
+                                blocked: false,
+                                url: font_url.as_str().to_string(),
+                            });
+                        }
+                    }
+                }
             }
 
             let mut images = HashMap::new();
@@ -2516,6 +2851,7 @@ pub fn load_page_with_options(
                 title,
                 doc,
                 external_css: css_blocks,
+                web_fonts,
                 scripts,
                 status: resp.status,
                 images,

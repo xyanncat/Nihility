@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"
@@ -11,9 +11,12 @@ keywords = ["browser", "privacy", "engine", "html", "css"]
 categories = ["web-programming", "gui"]
 
 [dependencies]
+aes-gcm = "0.10"
 arboard = "3"
+argon2 = { version = "0.5", features = ["zeroize", "alloc"] }
 boa_engine = "0.22"
 boa_gc = "0.22"
+cpal = "0.15"
 fontdb = "0.24"
 fontdue = "0.9"
 getrandom = "0.4"
@@ -22,17 +25,23 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 matroska-demuxer = "0.8"
 openh264 = { version = "0.6", optional = true }
 opus-decoder = "0.1"
+pollster = "0.4"
 rav1d-safe = "0.7"
 resvg = "0.47"
 rodio = { version = "0.20", default-features = false }
+rusty-opus = "1"
 serde_json = "1"
 softbuffer = "0.4"
+str0m = { version = "0.14", default-features = false, features = ["rust-crypto"] }
 symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 taffy = "0.10"
 url = "2"
 vp9dec = "0.1"
 wasmi = "2.0"
+wgpu = "24"
 winit = "0.30"
+wuff = "0.2"
+zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tungstenite = { version = "0.24", features = ["native-tls"] }
@@ -55,3 +64,8 @@ opt-level = 2
 
 [profile.dev.package.html5ever]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

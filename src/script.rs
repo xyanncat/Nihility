@@ -1,6 +1,7 @@
 use crate::cookies::CookieJar;
 use crate::devtools::{ConsoleEntry, ConsoleLevel, NetworkEntry};
 use crate::dom::{Document, NodeId};
+use crate::gpu::WebGlContextState;
 use crate::net::{
     check_cors, fetch_text_subresource, fetch_text_subresource_with_options, sanitize_fetch_method,
     ResourceResponse,
@@ -10,6 +11,7 @@ use crate::shield::{is_private_or_loopback_host, BlockReason, ShieldPolicy, Shie
 use crate::style::{
     compute_styles_for_viewport, parse_color, Color, Display, Length, PositionKind, StyleViewport,
 };
+use crate::webrtc::{MicCaptureHandle, MicPermissionState, RtcJsEvent, RtcManager};
 use crate::ws::{
     spawn_ws_worker, validate_ws_url, WsCommand, WsEvent, WsHandle, MAX_WEBSOCKETS_PER_TAB,
     MAX_WS_MESSAGE_BYTES, MAX_WS_QUEUED_EVENTS,
@@ -87,6 +89,8 @@ pub struct ScriptHostState {
     pub external_css: Vec<String>,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    pub scroll_y: f32,
+    pub element_rects: HashMap<NodeId, ([f32; 4], bool)>,
     pub console_logs: Vec<ConsoleEntry>,
     pub network_log: Vec<NetworkEntry>,
     pub blocked_subresources: Vec<(Url, BlockReason)>,
@@ -97,6 +101,7 @@ pub struct ScriptHostState {
     pub media_status: HashMap<NodeId, (f32, f32, bool, bool)>,
     pub cookie_writes: Vec<(Option<Url>, String)>,
     pub canvas_sprites: HashMap<NodeId, Arc<RgbaSprite>>,
+    pub webgl_states: HashMap<NodeId, WebGlContextState>,
     pub pending_window_opens: Vec<Url>,
     pub pending_opener_msgs: Vec<(String, String)>,
     pub pending_clipboard_write: Option<String>,
@@ -110,6 +115,8 @@ pub struct ScriptHostState {
     next_ws_id: i32,
     started_at: Instant,
     wasm_instances: Vec<WasmSlot>,
+    pub mic_permission: MicPermissionState,
+    pub rtc_manager: RtcManager,
 }
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -138,6 +145,8 @@ impl TabScriptRuntime {
             external_css: Vec::new(),
             viewport_w: 1120.0,
             viewport_h: 760.0,
+            scroll_y: 0.0,
+            element_rects: HashMap::new(),
             console_logs: Vec::new(),
             network_log: Vec::new(),
             blocked_subresources: Vec::new(),
@@ -148,6 +157,7 @@ impl TabScriptRuntime {
             media_status: HashMap::new(),
             cookie_writes: Vec::new(),
             canvas_sprites: HashMap::new(),
+            webgl_states: HashMap::new(),
             pending_window_opens: Vec::new(),
             pending_opener_msgs: Vec::new(),
             pending_clipboard_write: None,
@@ -161,6 +171,8 @@ impl TabScriptRuntime {
             next_ws_id: 1,
             started_at: Instant::now(),
             wasm_instances: Vec::new(),
+            mic_permission: MicPermissionState::Idle,
+            rtc_manager: RtcManager::new(),
         }));
 
         let mut context = Context::default();
@@ -182,6 +194,8 @@ impl TabScriptRuntime {
             BOOTSTRAP_JS_DOM,
             &build_nav_bootstrap_js(&current_url),
             BOOTSTRAP_JS_NET,
+            BOOTSTRAP_JS_CACHE_SW,
+            BOOTSTRAP_JS_WEBRTC,
             BOOTSTRAP_JS_COMPONENTS,
         ] {
             let _ = context.eval(Source::from_bytes(chunk.as_bytes()));
@@ -191,6 +205,20 @@ impl TabScriptRuntime {
         Self { context, host }
     }
 
+    pub fn set_layout_geometry(
+        &mut self,
+        rects: HashMap<NodeId, ([f32; 4], bool)>,
+        scroll_y: f32,
+    ) {
+        {
+            let mut h = self.host.borrow_mut();
+            h.element_rects = rects;
+            h.scroll_y = scroll_y;
+        }
+        let _ = self.context.eval(Source::from_bytes(
+            b"if (globalThis.__nih_notify_intersection) __nih_notify_intersection();",
+        ));
+    }
     pub fn set_style_context(&mut self, external_css: Vec<String>, vw: f32, vh: f32) {
         let mut h = self.host.borrow_mut();
         h.external_css = external_css;
@@ -323,12 +351,72 @@ impl TabScriptRuntime {
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let h = self.host.borrow();
         let timer_min = h.pending_timers.iter().map(|t| t.fire_at).min();
-        if !h.inflight_fetches.is_empty() || !h.websockets.is_empty() {
+        if !h.inflight_fetches.is_empty()
+            || !h.websockets.is_empty()
+            || !h.rtc_manager.peers.is_empty()
+        {
             let poll_at = Instant::now() + Duration::from_millis(20);
             Some(timer_min.map(|t| t.min(poll_at)).unwrap_or(poll_at))
         } else {
             timer_min
         }
+    }
+
+    pub fn resolve_mic_prompt(&mut self, allow: bool) -> bool {
+        let origin = {
+            let mut h = self.host.borrow_mut();
+            let o = match &h.mic_permission {
+                MicPermissionState::PromptPending(orig) => orig.clone(),
+                _ => return false,
+            };
+            if allow {
+                h.mic_permission = MicPermissionState::Granted(o.clone());
+                if h.rtc_manager.mic.is_none() {
+                    h.rtc_manager.mic = Some(MicCaptureHandle::start_or_silent());
+                }
+            } else {
+                h.mic_permission = MicPermissionState::Denied(o.clone());
+            }
+            o
+        };
+        let _ = origin;
+        let code = if allow {
+            "if (globalThis.__nih_resolve_mic) globalThis.__nih_resolve_mic(true);"
+        } else {
+            "if (globalThis.__nih_resolve_mic) globalThis.__nih_resolve_mic(false);"
+        };
+        self.eval_script(code);
+        self.take_dirty()
+    }
+
+    pub fn poll_rtc_peers(&mut self, now: Instant) -> bool {
+        let events = {
+            let mut h = self.host.borrow_mut();
+            if h.rtc_manager.peers.is_empty() {
+                return false;
+            }
+            h.rtc_manager.poll_all(now)
+        };
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            let code = match ev {
+                RtcJsEvent::ChannelOpen { peer_id, channel_id, label } => {
+                    let lbl = serde_json::to_string(&label).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("if (globalThis.__nih_rtc_event) __nih_rtc_event({peer_id}, 'dcopen', {channel_id}, {lbl});")
+                }
+                RtcJsEvent::ChannelMessage { peer_id, channel_id, data } => {
+                    let payload = serde_json::to_string(&data).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("if (globalThis.__nih_rtc_event) __nih_rtc_event({peer_id}, 'dcmsg', {channel_id}, {payload});")
+                }
+                RtcJsEvent::ConnectionState { peer_id, state } => {
+                    format!("if (globalThis.__nih_rtc_event) __nih_rtc_event({peer_id}, 'state', 0, {state:?});")
+                }
+            };
+            self.eval_script(&code);
+        }
+        self.take_dirty()
     }
 
     pub fn poll_websockets(&mut self) -> bool {
@@ -510,6 +598,7 @@ impl TabScriptRuntime {
     pub fn tick_timers(&mut self, now: Instant) -> bool {
         let mut did_anything = self.poll_inflight_fetches();
         did_anything |= self.poll_websockets();
+        did_anything |= self.poll_rtc_peers(now);
         let mut due = Vec::new();
         {
             let mut h = self.host.borrow_mut();
@@ -604,6 +693,7 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_history_state", 2, native_history_state),
         ("__nih_parse_url", 2, native_parse_url),
         ("__nih_viewport", 0, native_viewport),
+        ("__nih_element_rect", 1, native_element_rect),
         ("__nih_perf_now", 0, native_perf_now),
         ("__nih_crypto_random", 1, native_crypto_random),
         ("__nih_set_timer", 2, native_set_timer),
@@ -630,6 +720,16 @@ fn register_natives(ctx: &mut Context) {
         ("__nih_clipboard_write", 1, native_clipboard_write),
         ("__nih_wasm_instantiate", 1, native_wasm_instantiate),
         ("__nih_wasm_call", 3, native_wasm_call),
+        ("__nih_mic_request", 0, native_mic_request),
+        ("__nih_rtc_create", 0, native_rtc_create),
+        ("__nih_rtc_create_dc", 2, native_rtc_create_dc),
+        ("__nih_rtc_create_offer", 1, native_rtc_create_offer),
+        ("__nih_rtc_accept_offer", 2, native_rtc_accept_offer),
+        ("__nih_rtc_accept_answer", 2, native_rtc_accept_answer),
+        ("__nih_rtc_add_ice", 2, native_rtc_add_ice),
+        ("__nih_rtc_dc_send", 3, native_rtc_dc_send),
+        ("__nih_rtc_close", 1, native_rtc_close),
+        ("__nih_gl_op", 7, native_gl_op),
     ];
     for &(name, len, func) in regs {
         let _ = ctx.register_global_callable(
@@ -826,6 +926,30 @@ fn native_viewport(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResul
     Ok(JsArray::from_iter([JsValue::new(w), JsValue::new(h)], ctx).into())
 }
 
+fn native_element_rect(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::null());
+    };
+    let (x, y, w, h) = with_bridge(ctx, |host| {
+        if let Some(([rx, ry, rw, rh], fixed)) = host.element_rects.get(&node_id).copied() {
+            let vy = if fixed { ry } else { ry - host.scroll_y };
+            Ok((rx as f64, vy as f64, rw as f64, rh as f64))
+        } else {
+            Ok((0.0, 0.0, 0.0, 0.0))
+        }
+    })?;
+    Ok(JsArray::from_iter(
+        [
+            JsValue::new(x),
+            JsValue::new(y),
+            JsValue::new(w),
+            JsValue::new(h),
+        ],
+        ctx,
+    )
+    .into())
+}
+
 fn native_perf_now(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let ms = with_bridge(ctx, |h| Ok(h.started_at.elapsed().as_secs_f64() * 1000.0))?;
     Ok(JsValue::new(ms))
@@ -1005,6 +1129,7 @@ fn native_get_computed_style(
             PositionKind::Relative => "relative",
             PositionKind::Absolute => "absolute",
             PositionKind::Fixed => "fixed",
+            PositionKind::Sticky => "sticky",
         };
         let fmt_col = |c: crate::style::Color| {
             if c.a == 0 {
@@ -1910,6 +2035,177 @@ fn native_canvas_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     })
 }
 
+fn native_mic_request(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |h| {
+        let origin = h.current_url.origin().ascii_serialization();
+        match &h.mic_permission {
+            MicPermissionState::Granted(o) if o == &origin => Ok(js_string!("granted").into()),
+            MicPermissionState::Denied(o) if o == &origin => Ok(js_string!("denied").into()),
+            _ => {
+                h.mic_permission = MicPermissionState::PromptPending(origin);
+                Ok(js_string!("pending").into())
+            }
+        }
+    })
+}
+
+fn native_rtc_create(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |h| {
+        let origin = h.current_url.clone();
+        match h.rtc_manager.create_peer(&origin) {
+            Ok(id) => Ok(JsValue::new(id)),
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })
+}
+
+fn native_rtc_create_dc(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let label = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| match h.rtc_manager.create_data_channel(peer_id, &label) {
+        Ok(cid) => Ok(JsValue::new(cid)),
+        Err(e) => Err(JsNativeError::error().with_message(e).into()),
+    })
+}
+
+fn native_rtc_create_offer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    with_bridge(ctx, |h| match h.rtc_manager.create_offer_sdp(peer_id) {
+        Ok(sdp) => Ok(js_string!(sdp.as_str()).into()),
+        Err(e) => Err(JsNativeError::error().with_message(e).into()),
+    })
+}
+
+fn native_rtc_accept_offer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let sdp = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        let origin = h.current_url.clone();
+        match h.rtc_manager.accept_remote_offer_and_answer(peer_id, &origin, &sdp) {
+            Ok(ans) => Ok(js_string!(ans.as_str()).into()),
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })
+}
+
+fn native_rtc_accept_answer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let sdp = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        let origin = h.current_url.clone();
+        match h.rtc_manager.accept_remote_answer(peer_id, &origin, &sdp) {
+            Ok(()) => Ok(JsValue::undefined()),
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })
+}
+
+fn native_rtc_add_ice(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let cand = arg_str(args, 1, ctx)?;
+    with_bridge(ctx, |h| {
+        let origin = h.current_url.clone();
+        match h.rtc_manager.add_remote_ice_candidate(peer_id, &origin, &cand) {
+            Ok(()) => Ok(JsValue::undefined()),
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })
+}
+
+fn native_rtc_dc_send(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    let channel_id = args.get_or_undefined(1).to_i32(ctx)?;
+    let data = arg_str(args, 2, ctx)?;
+    with_bridge(ctx, |h| {
+        match h.rtc_manager.send_channel_text(peer_id, channel_id, &data) {
+            Ok(()) => Ok(JsValue::undefined()),
+            Err(e) => Err(JsNativeError::error().with_message(e).into()),
+        }
+    })
+}
+
+fn native_rtc_close(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let peer_id = args.get_or_undefined(0).to_i32(ctx)?;
+    with_bridge(ctx, |h| {
+        h.rtc_manager.close_peer(peer_id);
+        Ok(JsValue::undefined())
+    })
+}
+
+fn native_gl_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(node_id) = arg_node_id(args, 0, ctx)? else {
+        return Ok(JsValue::undefined());
+    };
+    let op = arg_str(args, 1, ctx)?;
+    let a = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0) as f32;
+    let b = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0) as f32;
+    let c = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let d = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let extra = arg_str(args, 6, ctx).unwrap_or_default();
+    with_bridge(ctx, |h| {
+        if !h.webgl_states.contains_key(&node_id) {
+            if h.webgl_states.len() >= MAX_CANVAS_COUNT {
+                return Ok(JsValue::undefined());
+            }
+            let aw = h
+                .doc
+                .get_attribute(node_id, "width")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(300);
+            let ah = h
+                .doc
+                .get_attribute(node_id, "height")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(150);
+            h.webgl_states
+                .insert(node_id, WebGlContextState::new(aw, ah));
+        }
+        let gl = h.webgl_states.get_mut(&node_id).unwrap();
+        match op.as_str() {
+            "clearColor" => {
+                gl.set_clear_color(a, b, c, d);
+                return Ok(JsValue::undefined());
+            }
+            "clear" => {
+                gl.clear();
+            }
+            "createBuffer" => {
+                let id = gl.create_buffer();
+                return Ok(JsValue::new(id));
+            }
+            "bindBuffer" => {
+                gl.bound_buffer = if a as i32 > 0 { Some(a as i32) } else { None };
+                return Ok(JsValue::undefined());
+            }
+            "bufferData" => {
+                let floats: Vec<f32> = extra
+                    .split(',')
+                    .take(crate::gpu::MAX_GL_VERTICES * 6)
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                gl.upload_bound_data(floats);
+                return Ok(JsValue::undefined());
+            }
+            "stride" => {
+                gl.stride_floats = (a as usize).clamp(2, 6);
+                return Ok(JsValue::undefined());
+            }
+            "uniform4f" => {
+                gl.set_uniform_color(a, b, c, d);
+                return Ok(JsValue::undefined());
+            }
+            "drawArrays" => {
+                gl.draw_arrays(a as i32, (b.max(0.0)) as usize, (c.max(0.0)) as usize);
+            }
+            _ => return Ok(JsValue::undefined()),
+        }
+        let sprite = Arc::new(gl.to_sprite());
+        h.canvas_sprites.insert(node_id, sprite);
+        h.dom_dirty = true;
+        Ok(JsValue::undefined())
+    })
+}
+
 struct ModuleBundleCtx<'a> {
     policy: &'a ShieldPolicy,
     jar: &'a CookieJar,
@@ -2368,8 +2664,62 @@ const BOOTSTRAP_JS_DOM: &str = r##"
   globalThis.ResizeObserver = function() {
     this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {};
   };
-  globalThis.IntersectionObserver = function() {
-    this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {}; this.takeRecords = function() { return []; };
+  globalThis.IntersectionObserver = function(cb) {
+    var obs = this;
+    obs._cb = typeof cb === 'function' ? cb : function() {};
+    obs._targets = [];
+    obs._last = {};
+    function checkOne(el) {
+      if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+      var r = el.getBoundingClientRect();
+      var vp = __nih_viewport();
+      var vis = r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vp[1] && r.left < vp[0];
+      return {
+        target: el,
+        boundingClientRect: r,
+        intersectionRatio: vis ? 1 : 0,
+        isIntersecting: vis,
+        time: __nih_perf_now()
+      };
+    }
+    obs._evaluate = function() {
+      var entries = [];
+      for (var i = 0; i < obs._targets.length; i++) {
+        var el = obs._targets[i];
+        var ent = checkOne(el);
+        if (!ent) continue;
+        var key = String(el.__nid);
+        if (obs._last[key] !== ent.isIntersecting) {
+          obs._last[key] = ent.isIntersecting;
+          entries.push(ent);
+        }
+      }
+      if (entries.length > 0) {
+        try { obs._cb(entries, obs); } catch (_e) {}
+      }
+    };
+    this.observe = function(el) {
+      if (!el || obs._targets.indexOf(el) >= 0 || obs._targets.length >= 64) return;
+      obs._targets.push(el);
+      var ent = checkOne(el);
+      if (ent) {
+        obs._last[String(el.__nid)] = ent.isIntersecting;
+        try { obs._cb([ent], obs); } catch (_e) {}
+      }
+    };
+    this.unobserve = function(el) {
+      obs._targets = obs._targets.filter(function(t) { return t !== el; });
+    };
+    this.disconnect = function() {
+      obs._targets = [];
+      __ioObservers = __ioObservers.filter(function(o) { return o !== obs; });
+    };
+    this.takeRecords = function() { return []; };
+    if (__ioObservers.length < 32) __ioObservers.push(obs);
+  };
+  var __ioObservers = [];
+  globalThis.__nih_notify_intersection = function() {
+    for (var i = 0; i < __ioObservers.length; i++) __ioObservers[i]._evaluate();
   };
 
   function __mkCtx2d(id, el) {
@@ -2521,9 +2871,61 @@ const BOOTSTRAP_JS_DOM: &str = r##"
       set: function(h) { var nh = Number(h) || 150; __nih_set_attr(id, 'height', String(nh)); if (__nih_tag_name(id) === 'CANVAS') __nih_canvas_op(id, 'init', el.width, nh, 0, 0, '', 1); }
     });
     el.getContext = function(kind) {
-      if (String(kind || '').toLowerCase() !== '2d') return null;
-      if (!el.__ctx2d) el.__ctx2d = __mkCtx2d(id, el);
-      return el.__ctx2d;
+      var k = String(kind || '').toLowerCase();
+      if (k === '2d') {
+        if (!el.__ctx2d) el.__ctx2d = __mkCtx2d(id, el);
+        return el.__ctx2d;
+      }
+      if (k === 'webgl' || k === 'webgl2' || k === 'experimental-webgl') {
+        if (!el.__ctxGl) {
+          el.__ctxGl = {
+            ARRAY_BUFFER: 34962,
+            STATIC_DRAW: 35044,
+            COLOR_BUFFER_BIT: 16384,
+            DEPTH_BUFFER_BIT: 256,
+            TRIANGLES: 4,
+            TRIANGLE_STRIP: 5,
+            POINTS: 0,
+            FLOAT: 5126,
+            VERTEX_SHADER: 35633,
+            FRAGMENT_SHADER: 35632,
+            COMPILE_STATUS: 35713,
+            LINK_STATUS: 35714,
+            viewport: function() {},
+            enable: function() {},
+            clearColor: function(r, g, b, a) { __nih_gl_op(id, 'clearColor', r, g, b, a, ''); },
+            clear: function(mask) { __nih_gl_op(id, 'clear', mask || 16384, 0, 0, 0, ''); },
+            createShader: function(t) { return { _type: t }; },
+            shaderSource: function() {},
+            compileShader: function() {},
+            getShaderParameter: function() { return true; },
+            createProgram: function() { return { _prog: true }; },
+            attachShader: function() {},
+            linkProgram: function() {},
+            getProgramParameter: function() { return true; },
+            useProgram: function() {},
+            getAttribLocation: function() { return 0; },
+            enableVertexAttribArray: function() {},
+            vertexAttribPointer: function(_idx, size) { __nih_gl_op(id, 'stride', Number(size) || 2, 0, 0, 0, ''); },
+            getUniformLocation: function(_p, name) { return String(name || 'u_color'); },
+            uniform4f: function(_loc, r, g, b, a) { __nih_gl_op(id, 'uniform4f', r, g, b, a, ''); },
+            createBuffer: function() { return __nih_gl_op(id, 'createBuffer', 0, 0, 0, 0, ''); },
+            bindBuffer: function(_t, buf) { __nih_gl_op(id, 'bindBuffer', Number(buf) || 0, 0, 0, 0, ''); },
+            bufferData: function(_t, arr) {
+              var list = Array.prototype.slice.call(arr || []);
+              __nih_gl_op(id, 'bufferData', 0, 0, 0, 0, list.join(','));
+            },
+            drawArrays: function(mode, first, count) { __nih_gl_op(id, 'drawArrays', mode, first, count, 0, ''); }
+          };
+        }
+        return el.__ctxGl;
+      }
+      return null;
+    };
+    el.getBoundingClientRect = function() {
+      var r = __nih_element_rect(id) || [0, 0, 0, 0];
+      var x = r[0], y = r[1], w = r[2], h = r[3];
+      return { x: x, y: y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h };
     };
     el.focus = function() {};
     el.blur = function() {};
@@ -2729,7 +3131,7 @@ const BOOTSTRAP_JS_BOM: &str = r##"
   };
 
   globalThis.navigator = {
-    userAgent: 'Nihility/1.0 (Private; Rust)',
+    userAgent: 'Nihility/2.0 (Private; Rust)',
     appName: 'Nihility',
     language: 'en-US',
     languages: ['en-US', 'en'],
@@ -2998,6 +3400,319 @@ const BOOTSTRAP_JS_NET: &str = r##"
         return Promise.reject(e);
       }
     }
+  };
+})();
+"##;
+
+const BOOTSTRAP_JS_CACHE_SW: &str = r##"
+(function() {
+  var MAX_CACHE_BYTES = 8 * 1024 * 1024;
+  var __caches = {};
+  var __totalCacheBytes = 0;
+
+  function __normUrl(req) {
+    if (typeof req === 'string') return new URL(req, globalThis.location.href).href;
+    if (req && req.url) return new URL(String(req.url), globalThis.location.href).href;
+    return '';
+  }
+
+  function __cloneResp(status, body, headersObj) {
+    var txt = String(body || '');
+    var h = new Headers(headersObj && headersObj.entries ? headersObj.entries() : []);
+    return {
+      ok: status >= 200 && status < 300,
+      status: status || 200,
+      headers: h,
+      _bodyText: txt,
+      clone: function() { return __cloneResp(status, txt, h); },
+      text: function() { return Promise.resolve(txt); },
+      json: function() { return Promise.resolve().then(function() { return JSON.parse(txt); }); }
+    };
+  }
+
+  globalThis.Response = function(body, init) {
+    var st = (init && typeof init.status === 'number') ? init.status : 200;
+    return __cloneResp(st, body === undefined || body === null ? '' : String(body), init && init.headers ? new Headers(init.headers) : new Headers());
+  };
+
+  globalThis.Request = function(input, init) {
+    this.url = __normUrl(input);
+    this.method = (init && init.method) ? String(init.method).toUpperCase() : ((input && input.method) ? input.method : 'GET');
+    this.headers = new Headers(init && init.headers ? init.headers : (input && input.headers ? input.headers : []));
+  };
+
+  function __makeCache(store) {
+    return {
+      put: function(req, resp) {
+        var key = __normUrl(req);
+        if (!key || !resp) return Promise.resolve();
+        var bodyP = (typeof resp.text === 'function') ? resp.text() : Promise.resolve(String(resp._bodyText || ''));
+        return bodyP.then(function(txt) {
+          var prevLen = store[key] ? store[key].body.length : 0;
+          var nextTotal = __totalCacheBytes - prevLen + txt.length;
+          if (nextTotal > MAX_CACHE_BYTES) {
+            return Promise.reject(new Error('QuotaExceededError: CacheStorage exceeds 8 MiB per-origin limit'));
+          }
+          __totalCacheBytes = nextTotal;
+          store[key] = {
+            status: typeof resp.status === 'number' ? resp.status : 200,
+            body: txt,
+            headers: resp.headers && resp.headers.entries ? resp.headers.entries() : []
+          };
+        });
+      },
+      match: function(req) {
+        var key = __normUrl(req);
+        var entry = store[key];
+        if (!entry) return Promise.resolve(undefined);
+        return Promise.resolve(__cloneResp(entry.status, entry.body, new Headers(entry.headers)));
+      },
+      delete: function(req) {
+        var key = __normUrl(req);
+        if (!store[key]) return Promise.resolve(false);
+        __totalCacheBytes = Math.max(0, __totalCacheBytes - store[key].body.length);
+        delete store[key];
+        return Promise.resolve(true);
+      },
+      keys: function() {
+        return Promise.resolve(Object.keys(store).map(function(u) { return new globalThis.Request(u); }));
+      }
+    };
+  }
+
+  globalThis.caches = {
+    open: function(name) {
+      var k = String(name || 'default');
+      if (!__caches[k]) __caches[k] = {};
+      return Promise.resolve(__makeCache(__caches[k]));
+    },
+    has: function(name) { return Promise.resolve(Object.prototype.hasOwnProperty.call(__caches, String(name || 'default'))); },
+    delete: function(name) {
+      var k = String(name || 'default');
+      if (!__caches[k]) return Promise.resolve(false);
+      var store = __caches[k];
+      Object.keys(store).forEach(function(u) { __totalCacheBytes = Math.max(0, __totalCacheBytes - store[u].body.length); });
+      delete __caches[k];
+      return Promise.resolve(true);
+    },
+    keys: function() { return Promise.resolve(Object.keys(__caches)); },
+    match: function(req) {
+      var names = Object.keys(__caches);
+      for (var i = 0; i < names.length; i++) {
+        var key = __normUrl(req);
+        if (__caches[names[i]][key]) {
+          var entry = __caches[names[i]][key];
+          return Promise.resolve(__cloneResp(entry.status, entry.body, new Headers(entry.headers)));
+        }
+      }
+      return Promise.resolve(undefined);
+    }
+  };
+
+  var __rawFetch = globalThis.fetch;
+  var __swFetchListeners = [];
+  var __swRegs = {};
+
+  globalThis.fetch = function(input, opts) {
+    if (__swFetchListeners.length > 0 && !(opts && opts.__bypassSw)) {
+      var req = new globalThis.Request(input, opts);
+      var responded = null;
+      var ev = {
+        request: req,
+        respondWith: function(val) { if (responded === null) responded = Promise.resolve(val); }
+      };
+      for (var i = 0; i < __swFetchListeners.length; i++) {
+        try { __swFetchListeners[i](ev); } catch (_e) {}
+        if (responded !== null) return responded;
+      }
+    }
+    return __rawFetch(input, opts);
+  };
+
+  function __installSwCode(code, scopeUrl) {
+    var listeners = { install: [], activate: [], fetch: [] };
+    var swSelf = {
+      addEventListener: function(ev, fn) {
+        if (typeof fn === 'function' && listeners[ev]) listeners[ev].push(fn);
+      },
+      skipWaiting: function() { return Promise.resolve(); },
+      clients: { claim: function() { return Promise.resolve(); } },
+      location: new URL(scopeUrl)
+    };
+    var swFn = new Function('self', 'caches', 'fetch', 'Headers', 'Response', 'Request', 'URL', 'skipWaiting', 'clients', String(code || ''));
+    swFn(swSelf, globalThis.caches, function(u, o) { var next = Object.assign({}, o || {}, { __bypassSw: true }); return __rawFetch(u, next); }, globalThis.Headers, globalThis.Response, globalThis.Request, globalThis.URL, swSelf.skipWaiting, swSelf.clients);
+    var waits = [];
+    var mkEv = function() { return { waitUntil: function(p) { waits.push(Promise.resolve(p)); } }; };
+    listeners.install.forEach(function(fn) { try { fn(mkEv()); } catch (_e) {} });
+    listeners.activate.forEach(function(fn) { try { fn(mkEv()); } catch (_e) {} });
+    listeners.fetch.forEach(function(fn) { __swFetchListeners.push(fn); });
+    return Promise.all(waits).then(function() {
+      return { scope: scopeUrl, active: { state: 'activated', scriptURL: scopeUrl }, installing: null, waiting: null };
+    });
+  }
+
+  if (globalThis.navigator) {
+    globalThis.navigator.serviceWorker = {
+      register: function(scriptUrl, opts) {
+        var u;
+        try { u = new URL(String(scriptUrl), globalThis.location.href); }
+        catch (e) { return Promise.reject(e); }
+        if (u.origin !== globalThis.location.origin) {
+          return Promise.reject(new Error('SecurityError: cross-origin ServiceWorker registration blocked'));
+        }
+        var scope = (opts && opts.scope) ? new URL(String(opts.scope), globalThis.location.href).href : globalThis.location.origin + '/';
+        if (__swRegs[u.href]) return Promise.resolve(__swRegs[u.href]);
+        return __rawFetch(u.href).then(function(r) { return r.text(); }).then(function(code) {
+          return __installSwCode(code, scope).then(function(reg) {
+            __swRegs[u.href] = reg;
+            return reg;
+          });
+        });
+      },
+      __registerInlineForSameOrigin: function(code) {
+        return __installSwCode(code, globalThis.location.origin + '/');
+      },
+      getRegistrations: function() { return Promise.resolve(Object.keys(__swRegs).map(function(k) { return __swRegs[k]; })); },
+      get ready() { return Promise.resolve({ scope: globalThis.location.origin + '/', active: { state: 'activated' } }); }
+    };
+  }
+})();
+"##;
+
+const BOOTSTRAP_JS_WEBRTC: &str = r##"
+(function() {
+  var __pendingMicWaiters = [];
+  var __peers = {};
+
+  globalThis.MediaStream = function(tracks) {
+    this.id = 'nih-stream-' + Math.floor(Math.random() * 1e6);
+    this._tracks = Array.isArray(tracks) ? tracks.slice() : [{ kind: 'audio', enabled: true, stop: function() { this.enabled = false; } }];
+    this.getTracks = function() { return this._tracks.slice(); };
+    this.getAudioTracks = function() { return this._tracks.filter(function(t) { return t.kind === 'audio'; }); };
+  };
+
+  globalThis.__nih_resolve_mic = function(allowed) {
+    var waiters = __pendingMicWaiters.splice(0, __pendingMicWaiters.length);
+    for (var i = 0; i < waiters.length; i++) {
+      if (allowed) waiters[i].resolve(new globalThis.MediaStream());
+      else waiters[i].reject(new Error('NotAllowedError: Microphone permission denied by user'));
+    }
+  };
+
+  if (globalThis.navigator) {
+    globalThis.navigator.mediaDevices = {
+      getUserMedia: function(constraints) {
+        if (!constraints || !constraints.audio) {
+          return Promise.reject(new Error('NotSupportedError: only audio capture supported'));
+        }
+        var status = __nih_mic_request();
+        if (status === 'granted') return Promise.resolve(new globalThis.MediaStream());
+        if (status === 'denied') return Promise.reject(new Error('NotAllowedError: Microphone permission denied'));
+        return new Promise(function(resolve, reject) {
+          __pendingMicWaiters.push({ resolve: resolve, reject: reject });
+        });
+      }
+    };
+  }
+
+  globalThis.RTCSessionDescription = function(init) {
+    this.type = init && init.type ? String(init.type) : 'offer';
+    this.sdp = init && init.sdp ? String(init.sdp) : '';
+  };
+  globalThis.RTCIceCandidate = function(init) {
+    this.candidate = init && init.candidate ? String(init.candidate) : '';
+    this.sdpMid = init && init.sdpMid ? String(init.sdpMid) : '0';
+  };
+
+  globalThis.__nih_rtc_event = function(peerId, kind, chId, payload) {
+    var pc = __peers[peerId];
+    if (!pc) return;
+    if (kind === 'dcopen') {
+      var ch = pc._channels[chId] || pc._ensureCh(chId, payload);
+      ch.readyState = 'open';
+      if (typeof ch.onopen === 'function') ch.onopen({ type: 'open' });
+      if (typeof pc.ondatachannel === 'function') pc.ondatachannel({ channel: ch });
+    } else if (kind === 'dcmsg') {
+      var ch2 = pc._channels[chId];
+      if (ch2 && typeof ch2.onmessage === 'function') ch2.onmessage({ data: payload });
+    } else if (kind === 'state') {
+      pc.connectionState = payload;
+      pc.iceConnectionState = payload;
+      if (typeof pc.onconnectionstatechange === 'function') pc.onconnectionstatechange({ type: 'connectionstatechange' });
+    }
+  };
+
+  globalThis.RTCPeerConnection = function() {
+    var pc = this;
+    var pid = __nih_rtc_create();
+    pc._pid = pid;
+    pc._channels = {};
+    pc.connectionState = 'new';
+    pc.iceConnectionState = 'new';
+    pc.localDescription = null;
+    pc.remoteDescription = null;
+    pc.onicecandidate = null;
+    pc.ondatachannel = null;
+    pc.onconnectionstatechange = null;
+    __peers[pid] = pc;
+
+    pc._ensureCh = function(cid, label) {
+      if (pc._channels[cid]) return pc._channels[cid];
+      var ch = {
+        label: label || 'data',
+        readyState: 'connecting',
+        onopen: null,
+        onmessage: null,
+        send: function(txt) { __nih_rtc_dc_send(pid, cid, String(txt)); }
+      };
+      pc._channels[cid] = ch;
+      return ch;
+    };
+
+    pc.createDataChannel = function(label) {
+      var cid = __nih_rtc_create_dc(pid, String(label || 'data'));
+      return pc._ensureCh(cid, label);
+    };
+    pc.addTrack = function() {};
+    pc.createOffer = function() {
+      try {
+        var sdp = __nih_rtc_create_offer(pid);
+        return Promise.resolve(new globalThis.RTCSessionDescription({ type: 'offer', sdp: sdp }));
+      } catch (e) { return Promise.reject(e); }
+    };
+    pc.createAnswer = function() {
+      if (pc._pendingAnswer) {
+        return Promise.resolve(new globalThis.RTCSessionDescription({ type: 'answer', sdp: pc._pendingAnswer }));
+      }
+      return Promise.reject(new Error('InvalidStateError: setRemoteDescription(offer) required first'));
+    };
+    pc.setLocalDescription = function(desc) {
+      pc.localDescription = desc;
+      return Promise.resolve();
+    };
+    pc.setRemoteDescription = function(desc) {
+      pc.remoteDescription = desc;
+      try {
+        if (desc && desc.type === 'offer') {
+          pc._pendingAnswer = __nih_rtc_accept_offer(pid, String(desc.sdp || ''));
+        } else if (desc && desc.type === 'answer') {
+          __nih_rtc_accept_answer(pid, String(desc.sdp || ''));
+        }
+        return Promise.resolve();
+      } catch (e) { return Promise.reject(e); }
+    };
+    pc.addIceCandidate = function(cand) {
+      try {
+        var line = cand && cand.candidate ? String(cand.candidate) : String(cand || '');
+        if (line) __nih_rtc_add_ice(pid, line);
+        return Promise.resolve();
+      } catch (e) { return Promise.reject(e); }
+    };
+    pc.close = function() {
+      pc.connectionState = 'closed';
+      delete __peers[pid];
+      __nih_rtc_close(pid);
+    };
   };
 })();
 "##;
@@ -3736,5 +4451,139 @@ mod tests {
             .pending_media_cmds
             .iter()
             .any(|c| matches!(c, JsMediaCommand::AudioCue { bytes, .. } if bytes.starts_with(b"RIFF"))));
+    }
+
+    #[test]
+    fn get_bounding_client_rect_and_intersection_observer_reflect_geometry() {
+        let mut rt = mk_runtime(r#"<html><body><div id="box">hi</div></body></html>"#);
+        let box_id = rt.host().borrow().doc.get_element_by_id("box").unwrap();
+        let mut rects = HashMap::new();
+        rects.insert(box_id, ([10.0, 120.0, 200.0, 40.0], false));
+        rt.set_style_context(Vec::new(), 800.0, 600.0);
+        rt.set_layout_geometry(rects, 20.0);
+        rt.eval_script(
+            r#"
+            var r = document.getElementById('box').getBoundingClientRect();
+            var seen = false;
+            var io = new IntersectionObserver(function(entries) {
+              if (entries.length > 0 && entries[0].isIntersecting) seen = true;
+            });
+            io.observe(document.getElementById('box'));
+            console.log('rect=' + r.top + ',' + r.width + ',seen=' + seen);
+            "#,
+        );
+        let h = rt.host().borrow();
+        assert!(h
+            .console_logs
+            .iter()
+            .any(|l| l.message == "rect=100,200,seen=true"));
+    }
+
+    #[test]
+    fn cache_storage_quota_and_same_origin_service_worker_work() {
+        let mut rt = mk_runtime("<html><body></body></html>");
+        rt.eval_script(
+            r#"
+            globalThis.__swOut = 'pending';
+            navigator.serviceWorker.register('https://evil.example/sw.js').then(
+              function() { globalThis.__swOut = 'BAD_CROSS_ORIGIN'; },
+              function(err) {
+                var blockedCross = String(err.message || err).indexOf('SecurityError') >= 0;
+                caches.open('v1').then(function(cache) {
+                  return cache.put('/huge.txt', new Response('x'.repeat(9 * 1024 * 1024))).then(
+                    function() { globalThis.__swOut = 'BAD_QUOTA'; },
+                    function() {
+                      return cache.put('/api/hello', new Response('cached-world')).then(function() {
+                        return navigator.serviceWorker.__registerInlineForSameOrigin(
+                          "self.addEventListener('fetch', function(e) { e.respondWith(caches.match(e.request)); });"
+                        );
+                      }).then(function() {
+                        return fetch('/api/hello').then(function(r) { return r.text(); });
+                      }).then(function(txt) {
+                        globalThis.__swOut = blockedCross + ':' + txt;
+                      });
+                    }
+                  );
+                });
+              }
+            );
+            "#,
+        );
+        rt.eval_script("console.log('8b=' + globalThis.__swOut);");
+        let h = rt.host().borrow();
+        assert!(
+            h.console_logs.iter().any(|l| l.message == "8b=true:cached-world"),
+            "unexpected SW/Cache logs: {:?}",
+            h.console_logs
+        );
+    }
+
+    #[test]
+    fn webrtc_mic_permission_gates_and_peer_offer_answer_work() {
+        let mut rt = mk_runtime("<html><body></body></html>");
+        rt.eval_script(
+            r#"
+            globalThis.__micStatus = 'waiting';
+            navigator.mediaDevices.getUserMedia({ audio: true }).then(
+              function(stream) { globalThis.__micStatus = 'granted:' + stream.getAudioTracks().length; },
+              function() { globalThis.__micStatus = 'denied'; }
+            );
+            "#,
+        );
+        assert!(matches!(rt.host().borrow().mic_permission, MicPermissionState::PromptPending(_)));
+        assert!(!rt.resolve_mic_prompt(false));
+        rt.eval_script("console.log('mic1=' + globalThis.__micStatus);");
+        assert!(rt.host().borrow().console_logs.iter().any(|l| l.message == "mic1=denied"));
+
+        // Fresh runtime allows mic & tests RTCPeerConnection SDP offer/answer
+        let mut rt2 = mk_runtime("<html><body></body></html>");
+        rt2.eval_script(
+            r#"
+            globalThis.__rtcRes = 'pending';
+            navigator.mediaDevices.getUserMedia({ audio: true }).then(function(s) {
+              var pc1 = new RTCPeerConnection();
+              var pc2 = new RTCPeerConnection();
+              var dc = pc1.createDataChannel('voice-ctrl');
+              pc1.createOffer().then(function(offer) {
+                return pc2.setRemoteDescription(offer).then(function() { return pc2.createAnswer(); });
+              }).then(function(ans) {
+                return pc1.setRemoteDescription(ans);
+              }).then(function() {
+                globalThis.__rtcRes = 'ok:' + s.getAudioTracks().length + ':' + dc.label;
+              });
+            });
+            "#,
+        );
+        rt2.resolve_mic_prompt(true);
+        rt2.eval_script("console.log('8c=' + globalThis.__rtcRes);");
+        let h2 = rt2.host().borrow();
+        assert!(
+            h2.console_logs.iter().any(|l| l.message == "8c=ok:1:voice-ctrl"),
+            "unexpected WebRTC logs: {:?}",
+            h2.console_logs
+        );
+    }
+
+    #[test]
+    fn webgl_get_context_draws_clear_and_triangle_into_canvas_sprite() {
+        let mut rt = mk_runtime(r#"<html><body><canvas id="glc" width="40" height="40"></canvas></body></html>"#);
+        rt.eval_script(
+            r#"
+            var c = document.getElementById('glc');
+            var gl = c.getContext('webgl');
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            var b = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, b);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.6, -0.6, 0.6, -0.6, 0.0, 0.6]), gl.STATIC_DRAW);
+            gl.uniform4f(gl.getUniformLocation(gl.createProgram(), 'u_color'), 0.5, 0.2, 1.0, 1.0);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            "#,
+        );
+        let h = rt.host().borrow();
+        let nid = h.doc.get_element_by_id("glc").unwrap();
+        let sprite = h.canvas_sprites.get(&nid).expect("expected WebGL canvas sprite");
+        let center_idx = (20 * 40 + 20) * 4;
+        assert!(sprite.rgba[center_idx + 2] > 200);
     }
 }

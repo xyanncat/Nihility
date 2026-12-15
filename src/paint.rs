@@ -88,7 +88,7 @@ pub struct TextStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
-    slot: u8,
+    slot: u16,
     ch: char,
     size_tenths: u16,
 }
@@ -97,6 +97,7 @@ pub struct FontEngine {
     sans: Option<fontdue::Font>,
     sans_bold: Option<fontdue::Font>,
     mono: Option<fontdue::Font>,
+    web_fonts: RefCell<HashMap<String, (u16, fontdue::Font)>>,
     cache: RefCell<HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>>,
 }
 
@@ -129,28 +130,90 @@ impl FontEngine {
             sans,
             sans_bold,
             mono,
+            web_fonts: RefCell::new(HashMap::new()),
             cache: RefCell::new(HashMap::new()),
         }
     }
 
-    fn pick_font(&self, bold: bool, mono: bool) -> (u8, Option<&fontdue::Font>) {
-        if mono {
-            (2, self.mono.as_ref())
-        } else if bold {
-            (1, self.sans_bold.as_ref())
-        } else {
-            (0, self.sans.as_ref())
+    pub fn sync_web_fonts(&self, entries: &[(String, Vec<u8>)]) {
+        self.web_fonts.borrow_mut().clear();
+        self.cache.borrow_mut().clear();
+        for (family, bytes) in entries.iter().take(32) {
+            let _ = self.register_web_font(family, bytes);
         }
     }
 
+    pub fn register_web_font(&self, family: &str, bytes: &[u8]) -> Result<(), String> {
+        let key = family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        if key.is_empty() || bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+            return Err("Invalid web font family or payload size".to_string());
+        }
+        let sfnt = if bytes.starts_with(b"wOF2") {
+            wuff::decompress_woff2(bytes).map_err(|e| format!("WOFF2 decode error: {e:?}"))?
+        } else if bytes.starts_with(b"wOFF") {
+            wuff::decompress_woff1(bytes).map_err(|e| format!("WOFF decode error: {e:?}"))?
+        } else {
+            bytes.to_vec()
+        };
+        let font = fontdue::Font::from_bytes(sfnt, fontdue::FontSettings::default())
+            .map_err(|e| format!("Font parse error: {e}"))?;
+        let mut map = self.web_fonts.borrow_mut();
+        if let Some(existing) = map.get_mut(&key) {
+            existing.1 = font;
+            self.cache.borrow_mut().clear();
+            return Ok(());
+        }
+        if map.len() >= 32 {
+            return Err("Web font registry limit reached".to_string());
+        }
+        let slot = (3 + map.len()) as u16;
+        map.insert(key, (slot, font));
+        Ok(())
+    }
+
+    fn pick_font(&self, bold: bool, mono: bool) -> (u16, Option<fontdue::Font>) {
+        if mono {
+            (2, self.mono.clone())
+        } else if bold {
+            (1, self.sans_bold.clone())
+        } else {
+            (0, self.sans.clone())
+        }
+    }
+
+    fn pick_font_for(
+        &self,
+        custom_family: Option<&str>,
+        bold: bool,
+        mono: bool,
+    ) -> (u16, Option<fontdue::Font>) {
+        if let Some(name) = custom_family {
+            let key = name.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            if let Some((slot, font)) = self.web_fonts.borrow().get(&key) {
+                return (*slot, Some(font.clone()));
+            }
+        }
+        self.pick_font(bold, mono)
+    }
+
     pub fn ascent(&self, font_size: f32, bold: bool, mono: bool) -> f32 {
-        let (_, font) = self.pick_font(bold, mono);
+        self.ascent_for(font_size, bold, mono, None)
+    }
+
+    pub fn ascent_for(
+        &self,
+        font_size: f32,
+        bold: bool,
+        mono: bool,
+        custom_family: Option<&str>,
+    ) -> f32 {
+        let (_, font) = self.pick_font_for(custom_family, bold, mono);
         font.and_then(|f| f.horizontal_line_metrics(font_size))
             .map(|lm| lm.ascent)
             .unwrap_or(font_size * 0.8)
     }
 
-    fn rasterize_char(&self, slot: u8, font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, Vec<u8>) {
+    fn rasterize_char(&self, slot: u16, font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, Vec<u8>) {
         let key = GlyphKey {
             slot,
             ch,
@@ -177,7 +240,18 @@ impl Default for FontEngine {
 
 impl TextMeasurer for FontEngine {
     fn measure(&self, text: &str, font_size: f32, bold: bool, mono: bool) -> f32 {
-        let (_, Some(font)) = self.pick_font(bold, mono) else {
+        self.measure_family(text, font_size, bold, mono, None)
+    }
+
+    fn measure_family(
+        &self,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        mono: bool,
+        custom_family: Option<&str>,
+    ) -> f32 {
+        let (_, Some(font)) = self.pick_font_for(custom_family, bold, mono) else {
             return text.chars().count() as f32 * (font_size * 0.55);
         };
         text.chars()
@@ -480,6 +554,18 @@ impl<'a> Canvas<'a> {
         y: f32,
         style: TextStyle,
     ) -> f32 {
+        self.draw_text_for_family(fonts, text, x, y, style, None)
+    }
+
+    pub fn draw_text_for_family(
+        &mut self,
+        fonts: &FontEngine,
+        text: &str,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        custom_family: Option<&str>,
+    ) -> f32 {
         if style.color.a == 0
             || text.is_empty()
             || !x.is_finite()
@@ -492,16 +578,16 @@ impl<'a> Canvas<'a> {
         {
             return 0.0;
         }
-        let (slot, Some(font)) = fonts.pick_font(style.bold, style.mono) else {
+        let (slot, Some(font)) = fonts.pick_font_for(custom_family, style.bold, style.mono) else {
             return self.draw_fallback_text(text, x, y, style.font_size, style.color);
         };
 
-        let ascent = fonts.ascent(style.font_size, style.bold, style.mono);
+        let ascent = fonts.ascent_for(style.font_size, style.bold, style.mono, custom_family);
         let baseline_y = y + ascent;
         let mut pen_x = x;
 
         for ch in text.chars() {
-            let (metrics, bitmap) = fonts.rasterize_char(slot, font, ch, style.font_size);
+            let (metrics, bitmap) = fonts.rasterize_char(slot, &font, ch, style.font_size);
             if metrics.width > 0 && metrics.height > 0 && pen_x.is_finite() {
                 let gx = (pen_x.round() as i32).saturating_add(metrics.xmin);
                 let gy = (baseline_y.round() as i32)
@@ -1168,7 +1254,7 @@ pub fn paint_document(
                 canvas.set_clip(clip);
             }
             let draw_x = viewport.x + text_frag.x;
-            let drawn_w = canvas.draw_text(
+            let drawn_w = canvas.draw_text_for_family(
                 fonts,
                 &text_frag.text,
                 draw_x,
@@ -1179,6 +1265,7 @@ pub fn paint_document(
                     bold: text_frag.bold,
                     mono: text_frag.mono,
                 },
+                text_frag.custom_font.as_deref(),
             );
             if text_frag.underline {
                 canvas.fill_rect(
@@ -1276,5 +1363,24 @@ mod tests {
             .filter(|p| p[3] > 200)
             .count();
         assert!(opaque_pixels > 100, "expected visible purple logo pixels");
+    }
+
+    #[test]
+    fn validates_web_font_registration_and_woff_headers() {
+        let fonts = FontEngine::new();
+        assert!(fonts.register_web_font("CustomSans", b"wOF2bad").is_err());
+        assert!(fonts.register_web_font("", b"bad").is_err());
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if let Some(face) = db.faces().next() {
+            if let fontdb::Source::File(path) = &face.source {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if fontdue::Font::from_bytes(bytes.clone(), fontdue::FontSettings::default()).is_ok() {
+                        fonts.register_web_font("NihilityTestSans", &bytes).unwrap();
+                        assert!(fonts.measure_family("Hello", 16.0, false, false, Some("NihilityTestSans")) > 0.0);
+                    }
+                }
+            }
+        }
     }
 }
