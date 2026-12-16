@@ -36,6 +36,7 @@ jobs:
       - run: cargo clippy --features h264 --all-targets -- -D warnings
       - run: cargo test
       - run: cargo test --features h264
+      - run: (cd installer && cargo clippy --all-targets -- -D warnings && cargo test)
 
   build-release:
     needs: verify
@@ -55,7 +56,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* || true
           sudo apt-get update -qq
           sudo apt-get install -y -qq pkg-config libasound2-dev nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
-      - name: Build pure-Rust and H.264-opt-in Linux/Windows release binaries
+      - name: Build pure-Rust, H.264, and Installer release binaries
         run: |
           cargo build --release
           cargo build --release --target x86_64-pc-windows-gnu
@@ -66,7 +67,34 @@ jobs:
           cargo build --release --features h264 --target x86_64-pc-windows-gnu
           cp target/release/nihility dist/nihility-linux-x86_64-h264
           cp target/x86_64-pc-windows-gnu/release/nihility.exe dist/nihility-windows-x86_64-h264.exe
-          (cd dist && sha256sum nihility-linux-x86_64 nihility-windows-x86_64.exe nihility-linux-x86_64-h264 nihility-windows-x86_64-h264.exe > SHA256SUMS.txt)
+          (cd installer && cargo build --release && cargo build --release --target x86_64-pc-windows-gnu)
+          cp installer/target/release/nihility-installer dist/nihility-installer-linux-x86_64
+          cp installer/target/x86_64-pc-windows-gnu/release/nihility-installer.exe dist/nihility-installer-windows-x86_64.exe
+          DEB_ROOT="dist/deb_pkg"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/local/bin" "$DEB_ROOT/usr/share/applications"
+          cp installer/target/release/nihility-installer "$DEB_ROOT/usr/local/bin/nihility-installer"
+          chmod 0755 "$DEB_ROOT/usr/local/bin/nihility-installer"
+          cat > "$DEB_ROOT/usr/share/applications/nihility-installer.desktop" <<'DESK'
+          [Desktop Entry]
+          Name=Install Nihility Browser
+          Comment=Install and auto-update Nihility pure-Rust browser
+          Exec=/usr/local/bin/nihility-installer
+          Terminal=true
+          Type=Application
+          Categories=Network;WebBrowser;
+          DESK
+          cat > "$DEB_ROOT/DEBIAN/control" <<'CTRL'
+          Package: nihility-installer
+          Version: 1.0.0
+          Section: web
+          Priority: optional
+          Architecture: amd64
+          Maintainer: xyanncat
+          Description: Official Nihility pure-Rust browser installer and automatic updater
+          CTRL
+          dpkg-deb --build "$DEB_ROOT" dist/nihility-installer-linux-x86_64.deb
+          rm -rf "$DEB_ROOT"
+          (cd dist && sha256sum nihility-linux-x86_64 nihility-windows-x86_64.exe nihility-linux-x86_64-h264 nihility-windows-x86_64-h264.exe nihility-installer-linux-x86_64 nihility-installer-windows-x86_64.exe nihility-installer-linux-x86_64.deb > SHA256SUMS.txt)
       - name: Attach artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

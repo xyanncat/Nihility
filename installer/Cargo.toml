@@ -1,0 +1,23 @@
+[package]
+name = "nihility-installer"
+version = "1.0.0"
+edition = "2021"
+authors = ["xyanncat"]
+description = "Official installer and automatic updater for the Nihility pure-Rust browser"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+ureq = { version = "3", features = ["gzip"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+opt-level = "s"
+codegen-units = 1

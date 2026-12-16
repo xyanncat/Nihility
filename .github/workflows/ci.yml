@@ -31,6 +31,7 @@ jobs:
       - run: cargo check --features h264 --target x86_64-pc-windows-gnu
       - run: cargo test
       - run: cargo test --features h264
+      - run: (cd installer && cargo clippy --all-targets -- -D warnings && cargo check --target x86_64-pc-windows-gnu && cargo test)
       - run: cargo run -- --headless-check about:nihility
       - run: cargo run -- --headless-check https://example.com
       - run: cargo run -- --headless-check https://doubleclick.net/pixel
