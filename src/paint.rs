@@ -94,27 +94,34 @@ struct GlyphKey {
     size_tenths: u16,
 }
 
+type SharedFont = Arc<fontdue::Font>;
+type CachedGlyph = (fontdue::Metrics, Arc<Vec<u8>>);
+
+struct FastSystemFonts {
+    sans: Option<SharedFont>,
+    sans_bold: Option<SharedFont>,
+    mono: Option<SharedFont>,
+}
+
 pub struct FontEngine {
-    sans: Option<Arc<fontdue::Font>>,
-    sans_bold: Option<Arc<fontdue::Font>>,
-    mono: Option<Arc<fontdue::Font>>,
-    web_fonts: RefCell<HashMap<String, (u16, Arc<fontdue::Font>)>>,
-    cache: RefCell<HashMap<GlyphKey, (fontdue::Metrics, Arc<Vec<u8>>)>>,
+    sans: Option<SharedFont>,
+    sans_bold: Option<SharedFont>,
+    mono: Option<SharedFont>,
+    web_fonts: RefCell<HashMap<String, (u16, SharedFont)>>,
+    cache: RefCell<HashMap<GlyphKey, CachedGlyph>>,
 }
 
 impl FontEngine {
     pub fn new() -> Self {
         let fast = try_load_fast_system_fonts();
-        if let (Some(sans), bold_opt, mono_opt) = fast {
-            if let (Some(sans_bold), Some(mono)) = (bold_opt, mono_opt) {
-                return Self {
-                    sans: Some(sans),
-                    sans_bold: Some(sans_bold),
-                    mono: Some(mono),
-                    web_fonts: RefCell::new(HashMap::new()),
-                    cache: RefCell::new(HashMap::new()),
-                };
-            }
+        if let (Some(sans), Some(sans_bold), Some(mono)) = (fast.sans, fast.sans_bold, fast.mono) {
+            return Self {
+                sans: Some(sans),
+                sans_bold: Some(sans_bold),
+                mono: Some(mono),
+                web_fonts: RefCell::new(HashMap::new()),
+                cache: RefCell::new(HashMap::new()),
+            };
         }
 
         let mut db = fontdb::Database::new();
@@ -267,7 +274,7 @@ impl TextMeasurer for FontEngine {
 }
 
 #[cfg(target_os = "windows")]
-fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<Arc<fontdue::Font>> {
+fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<SharedFont> {
     for file in files {
         let path = dir.join(file);
         if let Ok(bytes) = std::fs::read(&path) {
@@ -279,12 +286,7 @@ fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<
     None
 }
 
-fn try_load_fast_system_fonts(
-) -> (
-    Option<Arc<fontdue::Font>>,
-    Option<Arc<fontdue::Font>>,
-    Option<Arc<fontdue::Font>>,
-) {
+fn try_load_fast_system_fonts() -> FastSystemFonts {
     #[cfg(target_os = "windows")]
     {
         let root = std::env::var_os("SystemRoot")
@@ -298,11 +300,19 @@ fn try_load_fast_system_fonts(
         let mono =
             load_direct_font_candidates(&fonts_dir, &["consola.ttf", "cour.ttf", "lucon.ttf"])
                 .or_else(|| sans.as_ref().map(Arc::clone));
-        return (sans, sans_bold, mono);
+        return FastSystemFonts {
+            sans,
+            sans_bold,
+            mono,
+        };
     }
     #[cfg(not(target_os = "windows"))]
     {
-        (None, None, None)
+        FastSystemFonts {
+            sans: None,
+            sans_bold: None,
+            mono: None,
+        }
     }
 }
 
