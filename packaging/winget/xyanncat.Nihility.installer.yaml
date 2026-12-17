@@ -8,7 +8,7 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/xyanncat/Nihility/releases/download/v3.0.3/nihility-windows-x86_64.exe
-    InstallerSha256: PENDING_V3_0_3_SHA256
+    InstallerSha256: 181a4bce968ba26ae574d90b8efc329eac4d450a468e87a59081b623f2ca0512
     PortableCommandAlias: nihility
 ManifestType: installer
 ManifestVersion: 1.9.0
