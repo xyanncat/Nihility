@@ -269,6 +269,7 @@ impl TextMeasurer for FontEngine {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<fontdue::Font> {
     for file in files {
         let path = dir.join(file);
