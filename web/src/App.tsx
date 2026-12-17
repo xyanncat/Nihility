@@ -8,7 +8,7 @@ import { IconArrowDown, IconCheck, IconCopy, IconDownload } from './components/I
 
 gsap.registerPlugin(ScrollTrigger);
 
-const INSTALLER_BASE = 'https://github.com/xyanncat/Nihility/releases/download/v3.0.2';
+const INSTALLER_BASE = 'https://github.com/xyanncat/Nihility/releases/download/v3.0.3';
 
 type OsTarget = 'windows' | 'linux' | 'source';
 
@@ -214,7 +214,7 @@ export function App() {
 
           <button type="button" className="top-cta" onClick={() => jumpTo('download')}>
             <IconDownload />
-            <span>Get v3.0.2</span>
+            <span>Get v3.0.3</span>
           </button>
         </div>
       </header>
@@ -225,7 +225,7 @@ export function App() {
             <div>
               <div className="tag-line hero-anim">
                 <span className="pulse-dot" aria-hidden="true" />
-                <span>Release v3.0.2 · Pure Rust · Zero Disk Logs</span>
+                <span>Release v3.0.3 · Pure Rust · Zero Disk Logs</span>
               </div>
 
               <h1 className="hero-h1 hero-anim">
@@ -241,7 +241,7 @@ export function App() {
               <div className="cta-group hero-anim">
                 <button type="button" className="btn btn-rust" onClick={() => jumpTo('download')}>
                   <IconDownload />
-                  <span>Download v3.0.2</span>
+                  <span>Download v3.0.3</span>
                 </button>
                 <button type="button" className="btn btn-outline" onClick={() => jumpTo('browser')}>
                   <span>Inspect Live Browser</span>
@@ -253,7 +253,7 @@ export function App() {
             <aside className="hero-spec-panel hero-anim" aria-label="Nihility Engine Specification">
               <div className="panel-bar">
                 <span>nihility // build manifest</span>
-                <span>v3.0.2</span>
+                <span>v3.0.3</span>
               </div>
               <div className="spec-row">
                 <span className="spec-k">Engine Core</span>
@@ -334,7 +334,7 @@ export function App() {
                 <div className="matrix-head">
                   <div className="matrix-cell">Dimension</div>
                   <div className="matrix-cell">Conventional Browsers</div>
-                  <div className="matrix-cell">Nihility v3.0.2</div>
+                  <div className="matrix-cell">Nihility v3.0.3</div>
                 </div>
                 {MATRIX_ROWS.map((r) => (
                   <div key={r.metric} className="matrix-row">
@@ -508,7 +508,7 @@ export function App() {
               <div className="dossier-panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '1rem' }}>
                 <div className="spec-row" style={{ padding: '0 0 0.85rem' }}>
                   <span className="spec-k">Version Shipped</span>
-                  <span className="spec-v">v3.0.2</span>
+                  <span className="spec-v">v3.0.3</span>
                 </div>
                 <div className="spec-row" style={{ padding: '0 0 0.85rem' }}>
                   <span className="spec-k">GitHub Profile</span>
@@ -615,7 +615,7 @@ export function App() {
           </section>
 
           <footer className="footer">
-            <span>Nihility v3.0.2 · Built by @xyanncat</span>
+            <span>Nihility v3.0.3 · Built by @xyanncat</span>
             <span>Zero Disk Logs · Pure Rust · MIT License</span>
           </footer>
         </div>

@@ -47,7 +47,7 @@ test.afterEach(async () => {
   expect(consoleErrors, 'Expected zero console errors').toEqual([]);
 });
 
-test.describe('Nihility v3.0.2 Swiss-Editorial Live Motion E2E', () => {
+test.describe('Nihility v3.0.3 Swiss-Editorial Live Motion E2E', () => {
   test('renders motive field canvas, hero specs, and logo without errors', async ({ page }) => {
     await page.goto('/');
 
@@ -140,7 +140,7 @@ test.describe('Nihility v3.0.2 Swiss-Editorial Live Motion E2E', () => {
     const winInstaller = page.getByRole('link', { name: /Download Installer \(\.exe\)/i });
     await expect(winInstaller).toHaveAttribute(
       'href',
-      'https://github.com/xyanncat/Nihility/releases/download/v3.0.2/nihility-installer-windows-x86_64.exe'
+      'https://github.com/xyanncat/Nihility/releases/download/v3.0.3/nihility-installer-windows-x86_64.exe'
     );
 
     await expect(page.locator('a[href="https://github.com/xyanncat/Nihility"]')).toHaveCount(0);
@@ -149,12 +149,12 @@ test.describe('Nihility v3.0.2 Swiss-Editorial Live Motion E2E', () => {
     const debInstaller = page.getByRole('link', { name: /Download Installer \(\.deb\)/i });
     await expect(debInstaller).toHaveAttribute(
       'href',
-      'https://github.com/xyanncat/Nihility/releases/download/v3.0.2/nihility-installer-linux-x86_64.deb'
+      'https://github.com/xyanncat/Nihility/releases/download/v3.0.3/nihility-installer-linux-x86_64.deb'
     );
     const elfInstaller = page.getByRole('link', { name: /Universal Linux Binary/i });
     await expect(elfInstaller).toHaveAttribute(
       'href',
-      'https://github.com/xyanncat/Nihility/releases/download/v3.0.2/nihility-installer-linux-x86_64'
+      'https://github.com/xyanncat/Nihility/releases/download/v3.0.3/nihility-installer-linux-x86_64'
     );
 
     await page.getByRole('tab', { name: 'Build From Source' }).click();

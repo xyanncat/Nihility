@@ -1,6 +1,6 @@
 [package]
 name = "nihility"
-version = "3.0.2"
+version = "3.0.3"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Nihility: a lightweight, zero-log, pure-Rust private web browser"

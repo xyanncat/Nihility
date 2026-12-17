@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: xyanncat.Nihility
-PackageVersion: 3.0.2
+PackageVersion: 3.0.3
 PackageLocale: en-US
 Publisher: xyanncat
 PublisherUrl: https://nihility-web.web.app

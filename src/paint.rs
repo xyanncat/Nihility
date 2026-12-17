@@ -4,6 +4,7 @@ use crate::media::{format_time_mmss, MediaKind};
 use crate::style::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const EMBEDDED_LOGO_JPEG: &[u8] = include_bytes!("../assets/nihility_logo.jpg");
 
@@ -94,11 +95,11 @@ struct GlyphKey {
 }
 
 pub struct FontEngine {
-    sans: Option<fontdue::Font>,
-    sans_bold: Option<fontdue::Font>,
-    mono: Option<fontdue::Font>,
-    web_fonts: RefCell<HashMap<String, (u16, fontdue::Font)>>,
-    cache: RefCell<HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>>,
+    sans: Option<Arc<fontdue::Font>>,
+    sans_bold: Option<Arc<fontdue::Font>>,
+    mono: Option<Arc<fontdue::Font>>,
+    web_fonts: RefCell<HashMap<String, (u16, Arc<fontdue::Font>)>>,
+    cache: RefCell<HashMap<GlyphKey, (fontdue::Metrics, Arc<Vec<u8>>)>>,
 }
 
 impl FontEngine {
@@ -168,11 +169,13 @@ impl FontEngine {
         } else {
             bytes.to_vec()
         };
-        let font = fontdue::Font::from_bytes(sfnt, fontdue::FontSettings::default())
-            .map_err(|e| format!("Font parse error: {e}"))?;
+        let font = Arc::new(
+            fontdue::Font::from_bytes(sfnt, fontdue::FontSettings::default())
+                .map_err(|e| format!("Font parse error: {e}"))?,
+        );
         let mut map = self.web_fonts.borrow_mut();
         if let Some(existing) = map.get_mut(&key) {
-            existing.1 = font;
+            existing.1 = Arc::clone(&font);
             self.cache.borrow_mut().clear();
             return Ok(());
         }
@@ -184,13 +187,13 @@ impl FontEngine {
         Ok(())
     }
 
-    fn pick_font(&self, bold: bool, mono: bool) -> (u16, Option<fontdue::Font>) {
+    fn pick_font(&self, bold: bool, mono: bool) -> (u16, Option<Arc<fontdue::Font>>) {
         if mono {
-            (2, self.mono.clone())
+            (2, self.mono.as_ref().map(Arc::clone))
         } else if bold {
-            (1, self.sans_bold.clone())
+            (1, self.sans_bold.as_ref().map(Arc::clone))
         } else {
-            (0, self.sans.clone())
+            (0, self.sans.as_ref().map(Arc::clone))
         }
     }
 
@@ -199,45 +202,39 @@ impl FontEngine {
         custom_family: Option<&str>,
         bold: bool,
         mono: bool,
-    ) -> (u16, Option<fontdue::Font>) {
+    ) -> (u16, Option<Arc<fontdue::Font>>) {
         if let Some(name) = custom_family {
             let key = name.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
             if let Some((slot, font)) = self.web_fonts.borrow().get(&key) {
-                return (*slot, Some(font.clone()));
+                return (*slot, Some(Arc::clone(font)));
             }
         }
         self.pick_font(bold, mono)
     }
 
-    pub fn ascent_for(
+    fn rasterize_char(
         &self,
-        font_size: f32,
-        bold: bool,
-        mono: bool,
-        custom_family: Option<&str>,
-    ) -> f32 {
-        let (_, font) = self.pick_font_for(custom_family, bold, mono);
-        font.and_then(|f| f.horizontal_line_metrics(font_size))
-            .map(|lm| lm.ascent)
-            .unwrap_or(font_size * 0.8)
-    }
-
-    fn rasterize_char(&self, slot: u16, font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, Vec<u8>) {
+        slot: u16,
+        font: &fontdue::Font,
+        ch: char,
+        size: f32,
+    ) -> (fontdue::Metrics, Arc<Vec<u8>>) {
         let key = GlyphKey {
             slot,
             ch,
             size_tenths: (size * 10.0).round() as u16,
         };
-        if let Some(cached) = self.cache.borrow().get(&key) {
-            return cached.clone();
+        if let Some((metrics, bitmap)) = self.cache.borrow().get(&key) {
+            return (*metrics, Arc::clone(bitmap));
         }
-        let result = font.rasterize(ch, size);
+        let (metrics, raw) = font.rasterize(ch, size);
+        let bitmap = Arc::new(raw);
         let mut cache = self.cache.borrow_mut();
         if cache.len() > 8192 {
             cache.clear();
         }
-        cache.insert(key, result.clone());
-        result
+        cache.insert(key, (metrics, Arc::clone(&bitmap)));
+        (metrics, bitmap)
     }
 }
 
@@ -270,19 +267,24 @@ impl TextMeasurer for FontEngine {
 }
 
 #[cfg(target_os = "windows")]
-fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<fontdue::Font> {
+fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<Arc<fontdue::Font>> {
     for file in files {
         let path = dir.join(file);
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
-                return Some(font);
+                return Some(Arc::new(font));
             }
         }
     }
     None
 }
 
-fn try_load_fast_system_fonts() -> (Option<fontdue::Font>, Option<fontdue::Font>, Option<fontdue::Font>) {
+fn try_load_fast_system_fonts(
+) -> (
+    Option<Arc<fontdue::Font>>,
+    Option<Arc<fontdue::Font>>,
+    Option<Arc<fontdue::Font>>,
+) {
     #[cfg(target_os = "windows")]
     {
         let root = std::env::var_os("SystemRoot")
@@ -292,10 +294,10 @@ fn try_load_fast_system_fonts() -> (Option<fontdue::Font>, Option<fontdue::Font>
         let sans = load_direct_font_candidates(&fonts_dir, &["segoeui.ttf", "arial.ttf"]);
         let sans_bold =
             load_direct_font_candidates(&fonts_dir, &["segoeuib.ttf", "arialbd.ttf"])
-                .or_else(|| sans.clone());
+                .or_else(|| sans.as_ref().map(Arc::clone));
         let mono =
             load_direct_font_candidates(&fonts_dir, &["consola.ttf", "cour.ttf", "lucon.ttf"])
-                .or_else(|| sans.clone());
+                .or_else(|| sans.as_ref().map(Arc::clone));
         return (sans, sans_bold, mono);
     }
     #[cfg(not(target_os = "windows"))]
@@ -304,7 +306,11 @@ fn try_load_fast_system_fonts() -> (Option<fontdue::Font>, Option<fontdue::Font>
     }
 }
 
-fn load_font(db: &fontdb::Database, families: &[fontdb::Family], bold: bool) -> Option<fontdue::Font> {
+fn load_font(
+    db: &fontdb::Database,
+    families: &[fontdb::Family],
+    bold: bool,
+) -> Option<Arc<fontdue::Font>> {
     let query = fontdb::Query {
         families,
         weight: if bold {
@@ -325,6 +331,7 @@ fn load_font(db: &fontdb::Database, families: &[fontdb::Family], bold: bool) -> 
             },
         )
         .ok()
+        .map(Arc::new)
     })
     .flatten()
 }
@@ -626,7 +633,10 @@ impl<'a> Canvas<'a> {
             return self.draw_fallback_text(text, x, y, style.font_size, style.color);
         };
 
-        let ascent = fonts.ascent_for(style.font_size, style.bold, style.mono, custom_family);
+        let ascent = font
+            .horizontal_line_metrics(style.font_size)
+            .map(|lm| lm.ascent)
+            .unwrap_or(style.font_size * 0.8);
         let baseline_y = y + ascent;
         let mut pen_x = x;
 
@@ -1397,6 +1407,11 @@ mod tests {
         let bg = layout.page_bg.to_u32_rgb();
         let non_bg_pixels = pixels.iter().filter(|&&p| p != bg).count();
         assert!(non_bg_pixels > 500, "expected rendered cards and text");
+        let (_, f1) = fonts.pick_font(false, false);
+        let (_, f2) = fonts.pick_font(false, false);
+        if let (Some(a), Some(b)) = (f1, f2) {
+            assert!(Arc::ptr_eq(&a, &b), "FontEngine::pick_font must reuse shared Arc<Font>");
+        }
     }
 
     #[test]
