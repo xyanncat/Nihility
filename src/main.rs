@@ -53,8 +53,31 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Cursor, CursorIcon, Icon, Window, WindowId};
 
+struct StartupTrace {
+    started: Option<Instant>,
+}
+
+impl StartupTrace {
+    fn new(enabled: bool) -> Self {
+        let env_enabled = matches!(
+            std::env::var("NIHILITY_STARTUP_TRACE").as_deref(),
+            Ok("1" | "true" | "yes")
+        );
+        Self {
+            started: (enabled || env_enabled).then(Instant::now),
+        }
+    }
+
+    fn mark(&self, stage: &str) {
+        if let Some(t0) = self.started {
+            eprintln!("[startup-trace +{}ms] {stage}", t0.elapsed().as_millis());
+        }
+    }
+}
+
 struct NihilityApp {
     proxy: EventLoopProxy<AppEvent>,
+    trace: StartupTrace,
     fonts: FontEngine,
     toolbar_logo: Option<RgbaSprite>,
     browser: BrowserState,
@@ -62,6 +85,7 @@ struct NihilityApp {
     devtools: DevToolsState,
     modifiers: ModifiersState,
     was_in_chrome: bool,
+    first_present_logged: bool,
     window: Option<Arc<Window>>,
     compositor: Option<CompositorSurface>,
 }
@@ -69,11 +93,13 @@ struct NihilityApp {
 impl NihilityApp {
     fn new(
         proxy: EventLoopProxy<AppEvent>,
+        trace: StartupTrace,
         initial_url: Url,
         import_logins_csv: Option<String>,
         import_bookmarks_json: Option<String>,
     ) -> Self {
         let initial_str = initial_url.as_str().to_string();
+        trace.mark("browser_state_start");
         let mut browser = BrowserState::new(initial_url);
         if let Some(bm_path) = import_bookmarks_json {
             browser.import_bookmarks_file_path(&bm_path);
@@ -81,16 +107,21 @@ impl NihilityApp {
         if let Some(csv_path) = import_logins_csv {
             browser.import_logins_csv_path(&csv_path);
         }
+        trace.mark("font_engine_start");
+        let fonts = FontEngine::new();
+        trace.mark("font_engine_done");
 
         Self {
             proxy,
-            fonts: FontEngine::new(),
+            trace,
+            fonts,
             toolbar_logo: RgbaSprite::load_embedded_logo(28, true),
             browser,
             ui: UiState::new(&initial_str),
             devtools: DevToolsState::default(),
             modifiers: ModifiersState::default(),
             was_in_chrome: false,
+            first_present_logged: false,
             window: None,
             compositor: None,
         }
@@ -294,6 +325,37 @@ impl NihilityApp {
             .navigate_async(url, push_history, &self.proxy, &self.fonts, vw);
         self.sync_window_and_redraw();
     }
+
+    fn present_current_frame(&mut self) {
+        let (Some(window), Some(compositor)) = (&self.window, &mut self.compositor) else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let fonts = &self.fonts;
+        let logo = self.toolbar_logo.as_ref();
+        let browser = &self.browser;
+        let ui = &self.ui;
+        let devtools = &self.devtools;
+        compositor.render_and_present(size.width, size.height, |buffer| {
+            render_browser_frame(
+                buffer,
+                size.width as usize,
+                size.height as usize,
+                fonts,
+                logo,
+                browser,
+                ui,
+                devtools,
+            );
+        });
+        if !self.first_present_logged {
+            self.first_present_logged = true;
+            self.trace.mark("first_present_done");
+        }
+    }
 }
 
 fn load_window_icon() -> Option<Icon> {
@@ -306,23 +368,33 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
         if self.window.is_some() {
             return;
         }
+        self.trace.mark("resumed_start");
         let attrs = Window::default_attributes()
             .with_title("Nihility")
             .with_inner_size(LogicalSize::new(1120.0, 760.0))
+            .with_visible(false)
             .with_window_icon(load_window_icon());
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("failed to create Nihility window"),
         );
+        self.trace.mark("create_window_done");
         let compositor =
             CompositorSurface::new(Arc::clone(&window)).expect("failed to init compositor");
+        self.trace
+            .mark(&format!("compositor_done:{}", compositor.backend_name()));
 
-        self.window = Some(window);
+        self.window = Some(Arc::clone(&window));
         self.compositor = Some(compositor);
 
         let initial = self.browser.active().current_url.clone();
         self.navigate_to(initial, true);
+        self.trace.mark("initial_navigate_done");
+        self.present_current_frame();
+        window.set_visible(true);
+        self.trace.mark("window_visible_done");
+        window.request_redraw();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -1322,30 +1394,7 @@ impl ApplicationHandler<AppEvent> for NihilityApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(window), Some(compositor)) = (&self.window, &mut self.compositor) else {
-                    return;
-                };
-                let size = window.inner_size();
-                if size.width == 0 || size.height == 0 {
-                    return;
-                }
-                let fonts = &self.fonts;
-                let logo = self.toolbar_logo.as_ref();
-                let browser = &self.browser;
-                let ui = &self.ui;
-                let devtools = &self.devtools;
-                compositor.render_and_present(size.width, size.height, |buffer| {
-                    render_browser_frame(
-                        buffer,
-                        size.width as usize,
-                        size.height as usize,
-                        fonts,
-                        logo,
-                        browser,
-                        ui,
-                        devtools,
-                    );
-                });
+                self.present_current_frame();
             }
             _ => {}
         }
@@ -1519,10 +1568,14 @@ fn main() {
     let mut initial_url = Url::parse("about:nihility").unwrap();
     let mut import_logins_csv = None;
     let mut import_bookmarks_json = None;
+    let mut startup_trace = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--startup-trace" => {
+                startup_trace = true;
+            }
             "--import-logins" => {
                 if let Some(p) = args.get(i + 1) {
                     import_logins_csv = Some(p.clone());
@@ -1546,11 +1599,19 @@ fn main() {
         i += 1;
     }
 
+    let trace = StartupTrace::new(startup_trace);
+    trace.mark("main_start");
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
     let proxy = event_loop.create_proxy();
-    let mut app = NihilityApp::new(proxy, initial_url, import_logins_csv, import_bookmarks_json);
+    let mut app = NihilityApp::new(
+        proxy,
+        trace,
+        initial_url,
+        import_logins_csv,
+        import_bookmarks_json,
+    );
     event_loop
         .run_app(&mut app)
         .expect("event loop terminated with error");

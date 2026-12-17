@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: xyanncat.Nihility
+PackageVersion: 3.0.2
+PackageLocale: en-US
+Publisher: xyanncat
+PublisherUrl: https://nihility-web.web.app
+PublisherSupportUrl: https://github.com/xyanncat/Nihility/issues
+PackageName: Nihility
+PackageUrl: https://nihility-web.web.app
+License: MIT
+LicenseUrl: https://github.com/xyanncat/Nihility/blob/main/LICENSE
+ShortDescription: Lightweight, zero-log, pure-Rust private web browser.
+Description: >-
+  Nihility is a lightweight pure-Rust web browser featuring volatile-RAM tabs
+  with zero disk history/logs, DoH/Tor routing, FilterEngine ad & tracker blocking,
+  sandboxed MV2/MV3 extensions, Argon2id + AES-256-GCM E2EE sync, and automatic updates.
+Tags:
+  - browser
+  - privacy
+  - rust
+  - security
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

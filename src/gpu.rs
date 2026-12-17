@@ -32,6 +32,40 @@ pub struct GlProgramSlot {
     pub link_log: String,
 }
 
+pub fn resolve_wgpu_backends(is_windows: bool, env_override: Option<&str>) -> wgpu::Backends {
+    match env_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gl" | "opengl") => wgpu::Backends::GL,
+        Some("vulkan" | "vk") => wgpu::Backends::VULKAN,
+        Some("dx12" | "d3d12") => wgpu::Backends::DX12,
+        Some("all" | "primary+gl") => wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+        _ if is_windows => wgpu::Backends::DX12,
+        _ => wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+    }
+}
+
+pub fn should_prefer_softbuffer(
+    is_windows: bool,
+    gpu_opt_in: Option<&str>,
+    software_opt_in: Option<&str>,
+) -> bool {
+    let is_truthy = |val: Option<&str>| {
+        matches!(
+            val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "true" | "yes" | "dx12" | "on")
+        )
+    };
+    if is_truthy(software_opt_in) {
+        return true;
+    }
+    if is_windows {
+        return !is_truthy(gpu_opt_in);
+    }
+    false
+}
+
 /// Isolated headless wgpu device dedicated to WebGL offscreen verification (separate from compositor).
 pub struct WebGlGpuDevice {
     pub device: wgpu::Device,
@@ -51,8 +85,9 @@ impl WebGlGpuDevice {
         {
             return None;
         }
+        let backend_env = std::env::var("NIHILITY_WGPU_BACKEND").ok();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            backends: resolve_wgpu_backends(cfg!(target_os = "windows"), backend_env.as_deref()),
             ..Default::default()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -278,8 +313,9 @@ pub struct WgpuPresenter {
 
 impl WgpuPresenter {
     pub fn try_new(window: Arc<Window>, width: u32, height: u32) -> Option<Self> {
+        let backend_env = std::env::var("NIHILITY_WGPU_BACKEND").ok();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            backends: resolve_wgpu_backends(cfg!(target_os = "windows"), backend_env.as_deref()),
             ..Default::default()
         });
         let surface = instance.create_surface(Arc::clone(&window)).ok()?;
@@ -316,12 +352,17 @@ impl WgpuPresenter {
             })
             .or_else(|| caps.formats.first().copied())?;
         let alpha_mode = caps.alpha_modes.first().copied()?;
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
@@ -526,22 +567,10 @@ pub struct CompositorSurface {
 }
 
 impl CompositorSurface {
-    pub fn new(window: Arc<Window>) -> Result<Self, String> {
-        let size = window.inner_size();
-        if let Some(gpu) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            WgpuPresenter::try_new(Arc::clone(&window), size.width, size.height)
-        }))
-        .ok()
-        .flatten()
-        {
-            return Ok(Self {
-                backend: CompositorBackend::Wgpu(Box::new(gpu)),
-                cpu_pixels: Vec::new(),
-            });
-        }
-        let context = softbuffer::Context::new(Arc::clone(&window))
+    fn try_softbuffer(window: &Arc<Window>) -> Result<Self, String> {
+        let context = softbuffer::Context::new(Arc::clone(window))
             .map_err(|e| format!("softbuffer context init failed: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window)
+        let surface = softbuffer::Surface::new(&context, Arc::clone(window))
             .map_err(|e| format!("softbuffer surface init failed: {e}"))?;
         Ok(Self {
             backend: CompositorBackend::Softbuffer {
@@ -550,6 +579,50 @@ impl CompositorSurface {
             },
             cpu_pixels: Vec::new(),
         })
+    }
+
+    fn try_wgpu(window: &Arc<Window>) -> Option<Self> {
+        let size = window.inner_size();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            WgpuPresenter::try_new(Arc::clone(window), size.width, size.height)
+        }))
+        .ok()
+        .flatten()
+        .map(|gpu| Self {
+            backend: CompositorBackend::Wgpu(Box::new(gpu)),
+            cpu_pixels: Vec::new(),
+        })
+    }
+
+    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+        let gpu_opt_in = std::env::var("NIHILITY_GPU_PRESENTER").ok();
+        let sw_opt_in = std::env::var("NIHILITY_SOFTWARE").ok();
+        if should_prefer_softbuffer(
+            cfg!(target_os = "windows"),
+            gpu_opt_in.as_deref(),
+            sw_opt_in.as_deref(),
+        ) {
+            match Self::try_softbuffer(&window) {
+                Ok(sb) => return Ok(sb),
+                Err(sb_err) => {
+                    if let Some(gpu) = Self::try_wgpu(&window) {
+                        return Ok(gpu);
+                    }
+                    return Err(sb_err);
+                }
+            }
+        }
+        if let Some(gpu) = Self::try_wgpu(&window) {
+            return Ok(gpu);
+        }
+        Self::try_softbuffer(&window)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            CompositorBackend::Wgpu(_) => "wgpu",
+            CompositorBackend::Softbuffer { .. } => "softbuffer",
+        }
     }
 
     pub fn render_and_present<F>(&mut self, width: u32, height: u32, draw: F)
@@ -1237,5 +1310,21 @@ void main() {
 
         let bad_loop = "void main() { ".to_string() + &"for(int i=0;i<1;i++){}".repeat(20) + " }";
         assert!(compile_and_validate_glsl_es(&bad_loop, naga::ShaderStage::Fragment).is_err());
+    }
+
+    #[test]
+    fn windows_compositor_defaults_to_softbuffer_and_dx12_safe_backends() {
+        assert!(should_prefer_softbuffer(true, None, None));
+        assert!(!should_prefer_softbuffer(true, Some("1"), None));
+        assert!(should_prefer_softbuffer(true, Some("1"), Some("1")));
+        assert!(!should_prefer_softbuffer(false, None, None));
+        assert!(should_prefer_softbuffer(false, None, Some("true")));
+
+        assert_eq!(resolve_wgpu_backends(true, None), wgpu::Backends::DX12);
+        assert_eq!(resolve_wgpu_backends(true, Some("gl")), wgpu::Backends::GL);
+        assert_eq!(
+            resolve_wgpu_backends(false, None),
+            wgpu::Backends::PRIMARY | wgpu::Backends::GL
+        );
     }
 }

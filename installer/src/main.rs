@@ -110,6 +110,7 @@ fn build_agent_with_proxy(use_env_proxy: bool) -> ureq::Agent {
     let builder = builder.tls_config(
         ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build(),
     );
     builder.build().into()

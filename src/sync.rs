@@ -200,6 +200,7 @@ fn build_sync_agent_with_env_proxy(
     let cfg = cfg.tls_config(
         ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build(),
     );
     if let Some(proxy_uri) = policy.proxy.socks_uri() {

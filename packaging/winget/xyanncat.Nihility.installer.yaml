@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: xyanncat.Nihility
+PackageVersion: 3.0.2
+InstallerType: portable
+Commands:
+  - nihility
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/xyanncat/Nihility/releases/download/v3.0.2/nihility-windows-x86_64.exe
+    InstallerSha256: PLACEHOLDER_UPDATE_FROM_RELEASE_SHA256SUMS
+    PortableCommandAlias: nihility
+ManifestType: installer
+ManifestVersion: 1.9.0

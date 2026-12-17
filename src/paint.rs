@@ -103,6 +103,19 @@ pub struct FontEngine {
 
 impl FontEngine {
     pub fn new() -> Self {
+        let fast = try_load_fast_system_fonts();
+        if let (Some(sans), bold_opt, mono_opt) = fast {
+            if let (Some(sans_bold), Some(mono)) = (bold_opt, mono_opt) {
+                return Self {
+                    sans: Some(sans),
+                    sans_bold: Some(sans_bold),
+                    mono: Some(mono),
+                    web_fonts: RefCell::new(HashMap::new()),
+                    cache: RefCell::new(HashMap::new()),
+                };
+            }
+        }
+
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
@@ -253,6 +266,40 @@ impl TextMeasurer for FontEngine {
         text.chars()
             .map(|ch| font.metrics(ch, font_size).advance_width)
             .sum()
+    }
+}
+
+fn load_direct_font_candidates(dir: &std::path::Path, files: &[&str]) -> Option<fontdue::Font> {
+    for file in files {
+        let path = dir.join(file);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+fn try_load_fast_system_fonts() -> (Option<fontdue::Font>, Option<fontdue::Font>, Option<fontdue::Font>) {
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let fonts_dir = std::path::PathBuf::from(root).join("Fonts");
+        let sans = load_direct_font_candidates(&fonts_dir, &["segoeui.ttf", "arial.ttf"]);
+        let sans_bold =
+            load_direct_font_candidates(&fonts_dir, &["segoeuib.ttf", "arialbd.ttf"])
+                .or_else(|| sans.clone());
+        let mono =
+            load_direct_font_candidates(&fonts_dir, &["consola.ttf", "cour.ttf", "lucon.ttf"])
+                .or_else(|| sans.clone());
+        return (sans, sans_bold, mono);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (None, None, None)
     }
 }
 

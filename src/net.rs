@@ -252,6 +252,7 @@ fn build_agent_with_env_proxy(
     let builder = builder.tls_config(
         ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build(),
     );
     if let Some(socks_url) = net_policy.proxy.socks_uri() {
