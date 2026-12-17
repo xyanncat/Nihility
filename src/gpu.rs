@@ -528,7 +528,12 @@ pub struct CompositorSurface {
 impl CompositorSurface {
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
-        if let Some(gpu) = WgpuPresenter::try_new(Arc::clone(&window), size.width, size.height) {
+        if let Some(gpu) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            WgpuPresenter::try_new(Arc::clone(&window), size.width, size.height)
+        }))
+        .ok()
+        .flatten()
+        {
             return Ok(Self {
                 backend: CompositorBackend::Wgpu(Box::new(gpu)),
                 cpu_pixels: Vec::new(),

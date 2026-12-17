@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Redirecting — Nihility v3.0.0</title>
+    <script>
+      (function () {
+        try {
+          sessionStorage.setItem(
+            'nihility_spa_redirect',
+            location.pathname + location.search + location.hash
+          );
+        } catch (e) {
+          // Ignore storage access errors in restricted environments.
+        }
+        location.replace('/');
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>

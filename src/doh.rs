@@ -267,6 +267,29 @@ impl Resolver for BootstrapIpResolver {
     }
 }
 
+fn build_doh_agent(bootstrap_ip: IpAddr) -> Agent {
+    build_doh_agent_with_env_proxy(bootstrap_ip, true)
+}
+
+fn build_doh_agent_with_env_proxy(bootstrap_ip: IpAddr, use_env_proxy: bool) -> Agent {
+    let builder = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .http_status_as_error(false);
+    let builder = if use_env_proxy {
+        builder
+    } else {
+        builder.proxy(None)
+    };
+    #[cfg(target_os = "windows")]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    let cfg = builder.build();
+    Agent::with_parts(cfg, DefaultConnector::default(), BootstrapIpResolver(bootstrap_ip))
+}
+
 fn query_doh_wire(provider: DohProvider, host: &str, qtype: u16) -> Result<(Vec<IpAddr>, u64), String> {
     let Some((endpoint_url, bootstrap_ip)) = provider.endpoint() else {
         return Err("System DNS active".to_string());
@@ -278,11 +301,7 @@ fn query_doh_wire(provider: DohProvider, host: &str, qtype: u16) -> Result<(Vec<
             return parse_dns_response(&h2_body);
         }
     }
-    let cfg = Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .http_status_as_error(false)
-        .build();
-    let agent = Agent::with_parts(cfg, DefaultConnector::default(), BootstrapIpResolver(bootstrap_ip));
+    let agent = build_doh_agent(bootstrap_ip);
     let resp = agent
         .post(endpoint_url)
         .header("Accept", "application/dns-message")
@@ -468,5 +487,36 @@ mod tests {
         let socks = ProxyMode::Socks5h("127.0.0.1:1080".to_string());
         assert_eq!(socks.socks_uri().as_deref(), Some("socks5h://127.0.0.1:1080"));
         assert_eq!(socks.host_port(), Some(("127.0.0.1".to_string(), 1080)));
+    }
+
+    #[test]
+    fn doh_https_agent_does_not_panic_on_missing_tls_provider() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            if let Ok((_s, _)) = listener.accept() {
+                accepted_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let agent = build_doh_agent_with_env_proxy(IpAddr::V4(Ipv4Addr::LOCALHOST), false);
+        let url = format!("https://127.0.0.1:{port}/");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.get(&url).call()));
+        let connected_by_client = accepted.load(Ordering::SeqCst);
+        if !connected_by_client {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let _ = server.join();
+        assert!(outcome.is_ok(), "ureq agent panicked on HTTPS call");
+        assert!(
+            connected_by_client,
+            "ureq client never connected to local test listener"
+        );
+        assert!(outcome.unwrap().is_err());
     }
 }

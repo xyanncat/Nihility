@@ -82,8 +82,8 @@ fn validate_https_download_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn expected_browser_asset_name(h264: bool) -> &'static str {
-    if cfg!(target_os = "windows") {
+fn browser_asset_name_for_os(is_windows: bool, h264: bool) -> &'static str {
+    if is_windows {
         if h264 {
             "nihility-windows-x86_64-h264.exe"
         } else {
@@ -96,11 +96,27 @@ fn expected_browser_asset_name(h264: bool) -> &'static str {
     }
 }
 
+fn expected_browser_asset_name(h264: bool) -> &'static str {
+    browser_asset_name_for_os(cfg!(target_os = "windows"), h264)
+}
+
+fn build_agent_with_proxy(use_env_proxy: bool) -> ureq::Agent {
+    let mut builder =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(180)));
+    if !use_env_proxy {
+        builder = builder.proxy(None);
+    }
+    #[cfg(target_os = "windows")]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    builder.build().into()
+}
+
 fn build_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .build()
-        .into()
+    build_agent_with_proxy(true)
 }
 
 fn fetch_latest_release(agent: &ureq::Agent, asset_name: &str) -> Result<(String, String, String), String> {
@@ -327,10 +343,12 @@ fn register_auto_updater_and_shortcuts(
             if let Some(parent) = shortcut.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            let browser_str = browser_bin.to_string_lossy().replace('\'', "''");
             let ps_script = format!(
-                "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.Description = 'Nihility Pure-Rust Private Browser'; $s.Save()",
+                "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.IconLocation = '{},0'; $s.WorkingDirectory = '{}'; $s.Description = 'Nihility Pure-Rust Private Browser'; $s.Save()",
                 shortcut.to_string_lossy().replace('\'', "''"),
-                browser_bin.to_string_lossy().replace('\'', "''"),
+                browser_str,
+                browser_str,
                 data_dir.to_string_lossy().replace('\'', "''")
             );
             let _ = Command::new("powershell")
@@ -500,7 +518,20 @@ fn run_installer() -> Result<(), String> {
             if io::stdin().read_line(&mut input).is_ok() {
                 let t = input.trim().to_ascii_lowercase();
                 if t.is_empty() || t == "y" || t == "yes" {
-                    let _ = Command::new(&browser_bin).spawn();
+                    let mut cmd = Command::new(&browser_bin);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const DETACHED_PROCESS: u32 = 0x0000_0008;
+                        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                    }
+                    if let Err(e) = cmd.spawn() {
+                        eprintln!("Failed launching {}: {e}", browser_bin.display());
+                        if !cfg.silent {
+                            pause_before_exit();
+                        }
+                    }
                 }
             }
         }
@@ -508,18 +539,36 @@ fn run_installer() -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
-    if let Err(err) = run_installer() {
-        eprintln!("Nihility Installer error: {err}");
-        let is_silent = env::args().any(|a| a == "--silent");
-        if !is_silent {
-            eprint!("Press Enter to close...");
-            let _ = io::stderr().flush();
-            let mut buf = String::new();
-            let _ = io::stdin().read_line(&mut buf);
-        }
-        std::process::exit(1);
+fn pause_before_exit() {
+    eprint!("Press Enter to close...");
+    let _ = io::stderr().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
+}
+
+fn main() {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_installer));
+    let err_msg = match outcome {
+        Ok(Ok(())) => return,
+        Ok(Err(err)) => err,
+        Err(payload) => format!("unexpected panic: {}", format_panic_payload(payload)),
+    };
+    eprintln!("Nihility Installer error: {err_msg}");
+    let is_silent = env::args().any(|a| a == "--silent");
+    if !is_silent {
+        pause_before_exit();
+    }
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -572,5 +621,91 @@ c54a63b799eb5207908ccb0fba773f07766569eeed9763773e720ad680486b5f *nihility-windo
             "c54a63b799eb5207908ccb0fba773f07766569eeed9763773e720ad680486b5f",
             "0000000000000000000000000000000000000000000000000000000000000000"
         ));
+    }
+
+    #[test]
+    fn build_agent_does_not_panic_on_https_request() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_clone = Arc::clone(&accepted);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                if !shutdown_clone.load(Ordering::SeqCst) {
+                    accepted_clone.store(true, Ordering::SeqCst);
+                }
+                drop(stream);
+            }
+        });
+
+        let agent = build_agent_with_proxy(false);
+        let url = format!("https://127.0.0.1:{port}/");
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.get(&url).call()));
+        if !accepted.load(Ordering::SeqCst) {
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let _ = handle.join();
+
+        assert!(
+            result.is_ok(),
+            "build_agent() panicked during HTTPS request (likely missing TLS provider)"
+        );
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "expected test listener to accept loopback connection from agent"
+        );
+        assert!(
+            result.unwrap().is_err(),
+            "HTTPS request against immediate-EOF loopback TLS server should return Err"
+        );
+    }
+
+    #[test]
+    fn asset_name_selection_matches_release_workflow() {
+        assert_eq!(
+            browser_asset_name_for_os(true, false),
+            "nihility-windows-x86_64.exe"
+        );
+        assert_eq!(
+            browser_asset_name_for_os(true, true),
+            "nihility-windows-x86_64-h264.exe"
+        );
+        assert_eq!(
+            browser_asset_name_for_os(false, false),
+            "nihility-linux-x86_64"
+        );
+        assert_eq!(
+            browser_asset_name_for_os(false, true),
+            "nihility-linux-x86_64-h264"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                expected_browser_asset_name(false),
+                "nihility-windows-x86_64.exe"
+            );
+            assert_eq!(
+                expected_browser_asset_name(true),
+                "nihility-windows-x86_64-h264.exe"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(expected_browser_asset_name(false), "nihility-linux-x86_64");
+            assert_eq!(
+                expected_browser_asset_name(true),
+                "nihility-linux-x86_64-h264"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nihility-installer"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["xyanncat"]
 description = "Official installer and automatic updater for the Nihility pure-Rust browser"

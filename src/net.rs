@@ -236,16 +236,34 @@ pub fn normalize_url(input: &str) -> Result<Url, String> {
 }
 
 fn build_agent(allow_private: bool) -> Result<ureq::Agent, String> {
+    build_agent_with_env_proxy(allow_private, true)
+}
+
+fn build_agent_with_env_proxy(
+    allow_private: bool,
+    use_env_proxy: bool,
+) -> Result<ureq::Agent, String> {
     let net_policy = get_net_policy();
     let builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(0)
         .http_status_as_error(false);
+    #[cfg(target_os = "windows")]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
     if let Some(socks_url) = net_policy.proxy.socks_uri() {
         let proxy = ureq::Proxy::new(&socks_url)
             .map_err(|e| format!("Invalid SOCKS5 proxy configuration ({socks_url}): {e}"))?;
         return Ok(builder.proxy(Some(proxy)).build().into());
     }
+    let builder = if use_env_proxy {
+        builder
+    } else {
+        builder.proxy(None)
+    };
     let config = builder.build();
     Ok(ureq::Agent::with_parts(
         config,
@@ -1788,5 +1806,36 @@ mod tests {
         assert!(!is_allowed_fetch_header("Cookie", "sid=1"));
         assert!(!is_allowed_fetch_header("Sec-Fetch-Site", "same-origin"));
         assert!(!is_allowed_fetch_header("X-Test", "ok\r\nEvil: 1"));
+    }
+
+    #[test]
+    fn net_https_agent_does_not_panic_on_missing_tls_provider() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            if let Ok((_s, _)) = listener.accept() {
+                accepted_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let agent = build_agent_with_env_proxy(true, false).unwrap();
+        let url = format!("https://127.0.0.1:{port}/");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.get(&url).call()));
+        let connected_by_client = accepted.load(Ordering::SeqCst);
+        if !connected_by_client {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let _ = server.join();
+        assert!(outcome.is_ok(), "ureq agent panicked on HTTPS call");
+        assert!(
+            connected_by_client,
+            "ureq client never connected to local test listener"
+        );
+        assert!(outcome.unwrap().is_err());
     }
 }

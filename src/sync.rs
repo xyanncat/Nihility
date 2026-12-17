@@ -183,11 +183,25 @@ pub fn validate_sync_url(raw: &str, allow_lan_http: bool) -> Result<Url, String>
 }
 
 fn build_sync_agent(allow_private: bool, is_lan_peer: bool) -> Result<ureq::Agent, String> {
+    build_sync_agent_with_env_proxy(allow_private, is_lan_peer, true)
+}
+
+fn build_sync_agent_with_env_proxy(
+    allow_private: bool,
+    is_lan_peer: bool,
+    use_env_proxy: bool,
+) -> Result<ureq::Agent, String> {
     let policy = get_net_policy();
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .max_redirects(0)
         .http_status_as_error(false);
+    #[cfg(target_os = "windows")]
+    let cfg = cfg.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
     if let Some(proxy_uri) = policy.proxy.socks_uri() {
         if is_lan_peer {
             return Err("LAN peer sync disabled while Tor/SOCKS5h proxy mode is active".to_string());
@@ -196,6 +210,7 @@ fn build_sync_agent(allow_private: bool, is_lan_peer: bool) -> Result<ureq::Agen
             .map_err(|e| format!("Invalid sync proxy URI: {e}"))?;
         return Ok(cfg.proxy(Some(proxy)).build().into());
     }
+    let cfg = if use_env_proxy { cfg } else { cfg.proxy(None) };
     Ok(ureq::Agent::with_parts(
         cfg.build(),
         ureq::unversioned::transport::DefaultConnector::default(),
@@ -548,5 +563,33 @@ mod tests {
             e.wipe_secret();
         }
         handle.stop();
+    }
+
+    #[test]
+    fn sync_https_agent_does_not_panic_on_missing_tls_provider() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            if let Ok((_s, _)) = listener.accept() {
+                accepted_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let agent = build_sync_agent_with_env_proxy(true, false, false).unwrap();
+        let url = format!("https://127.0.0.1:{port}/");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.get(&url).call()));
+        let connected_by_client = accepted.load(Ordering::SeqCst);
+        if !connected_by_client {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let _ = server.join();
+        assert!(outcome.is_ok(), "ureq agent panicked on HTTPS call");
+        assert!(
+            connected_by_client,
+            "ureq client never connected to local test listener"
+        );
+        assert!(outcome.unwrap().is_err());
     }
 }
